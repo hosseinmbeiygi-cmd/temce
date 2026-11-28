@@ -104,7 +104,7 @@ et-xmlfile==2.0.0
     # via openpyxl
 executing==2.2.1
     # via stack-data
-fastapi==0.139.2
+fastapi==0.165.0
     # via
     #   -r requirements.txt
     #   sentry-sdk
@@ -339,7 +339,7 @@ sqlalchemy==2.0.54
     #   tehran-stocks
 stack-data==0.6.3
     # via ipython
-starlette==0.52.1
+starlette==1.6.0
     # via
     #   -r requirements.txt
     #   fastapi
