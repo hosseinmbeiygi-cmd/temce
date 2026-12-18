@@ -55,6 +55,10 @@ class QuarantineReason(StrEnum):
     MISSING_UNDERLYING_DATA = "MISSING_UNDERLYING_DATA"
     MISSING_TOTAL_RETURN_INDEX = "MISSING_TOTAL_RETURN_INDEX"
     INVALID_MARKET_DATA = "INVALID_MARKET_DATA"
+    MISSING_CLOSE = "MISSING_CLOSE"
+    MISSING_VOLUME = "MISSING_VOLUME"
+    MISSING_TURNOVER = "MISSING_TURNOVER"
+    UNSUPPORTED_MARKET = "UNSUPPORTED_MARKET"
 
 
 class Observation(BaseModel):
@@ -120,7 +124,7 @@ class EligibilityPolicy(BaseModel):
 class QuarantinedSymbol(BaseModel):
     symbol: str
     instrument_id: str
-    market: Market
+    market: Market | None
     reason_codes: list[QuarantineReason]
 
 
@@ -175,15 +179,29 @@ def _finite(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def _candidate_datetimes(candidate: CandidateSnapshot) -> list[datetime]:
-    times: list[datetime] = []
+def _candidate_datetimes(candidate: CandidateSnapshot) -> tuple[list[datetime], list[datetime]]:
+    """Return every timestamp for validity checks and only current points for freshness.
+
+    Historical bars are expected to be older than the freshness window; only
+    each time series' latest dated observation is a currentness requirement.
+    """
+    all_times: list[datetime] = []
+    current_times: list[datetime] = []
     for observation in (candidate.quote, candidate.order_book_depth, candidate.real_net_flow, candidate.nav_per_unit):
         if observation is not None:
-            times.append(observation.observed_at)
-    times.extend(bar.observed_at for bar in candidate.bars)
-    times.extend(bar.observed_at for bar in candidate.underlying_bars)
-    times.extend(item.observed_at for item in candidate.total_return_index)
-    return times
+            all_times.append(observation.observed_at)
+            current_times.append(observation.observed_at)
+    all_times.extend(bar.observed_at for bar in candidate.bars)
+    all_times.extend(bar.observed_at for bar in candidate.underlying_bars)
+    all_times.extend(item.observed_at for item in candidate.total_return_index)
+    for series, key in (
+        (candidate.bars, lambda row: row.trade_date),
+        (candidate.underlying_bars, lambda row: row.trade_date),
+        (candidate.total_return_index, lambda row: row.observation_date),
+    ):
+        if series:
+            current_times.append(max(series, key=key).observed_at)
+    return all_times, current_times
 
 
 def _reasons(candidate: CandidateSnapshot, now: datetime, policy: EligibilityPolicy) -> set[QuarantineReason]:
@@ -250,11 +268,11 @@ def _reasons(candidate: CandidateSnapshot, now: datetime, policy: EligibilityPol
         if not item.source.strip():
             reasons.add(QuarantineReason.INVALID_MARKET_DATA)
 
-    times = _candidate_datetimes(candidate)
-    if any(not _aware(value) for value in times) or not _aware(now):
+    all_times, current_times = _candidate_datetimes(candidate)
+    if any(not _aware(value) for value in all_times) or not _aware(now):
         reasons.add(QuarantineReason.INVALID_TIMESTAMP)
     else:
-        for value in times:
+        for value in current_times:
             if value > now or now - value > policy.by_market[candidate.market].max_data_age:
                 reason = (
                     QuarantineReason.STALE_QUOTE
