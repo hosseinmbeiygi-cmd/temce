@@ -127,8 +127,20 @@ async def test_empty_batch_is_a_noop(session: AsyncSession) -> None:
     assert result.value == BulkWriteResult(attempted=0, written=0, chunks=0)
 
 
-async def test_in_memory_natural_key_upsert_replaces_same_daily_quote() -> None:
+@pytest.fixture
+def clean_memory_quote_repo():
     repo = QuoteRepository()
+    repo._mem.clear()
+    try:
+        yield repo
+    finally:
+        repo._mem.clear()
+
+
+async def test_in_memory_natural_key_upsert_replaces_same_daily_quote(
+    clean_memory_quote_repo: QuoteRepository,
+) -> None:
+    repo = clean_memory_quote_repo
     first = _quote("old-id", 100.0)
     second = _quote("new-id", 125.0)
 

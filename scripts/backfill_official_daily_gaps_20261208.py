@@ -5,7 +5,11 @@ import argparse
 import gzip
 import hashlib
 import json
-import msvcrt
+
+try:
+    import msvcrt
+except ImportError:  # POSIX
+    msvcrt = None
 import shutil
 import sqlite3
 import time
@@ -132,6 +136,18 @@ def select_requested(eligible, requested):
     return selected
 
 
+def _lock_nonblocking(stream) -> None:
+    """Acquire an exclusive non-blocking lock using the host OS API."""
+    if msvcrt is not None:
+        stream.seek(0)
+        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        return
+
+    import fcntl
+
+    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--apply", action="store_true")
@@ -152,7 +168,7 @@ def main():
     with (OUT / "active.lock").open("a+b") as lock:
         lock.seek(0)
         try:
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            _lock_nonblocking(lock)
         except OSError:
             event("stopped", reason="another_daily_worker")
             return 2

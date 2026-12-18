@@ -243,6 +243,18 @@ async def test_gold_pro_replaces_each_section_without_truncate(monkeypatch) -> N
     service = BrsApiSyncService(client=FakeClient(data), session=session)
     calls: dict[str, list] = {"delete": [], "truncate": [], "insert": []}
 
+    async def fake_fetch_iran_rates(self):
+        return [
+            {"section": "gold", "symbol": "G", "price": 1},
+            {"section": "currency", "symbol": "C", "price": 2},
+        ]
+
+    monkeypatch.setattr(
+        sync_service_module.IranRatesProvider,
+        "fetch_rows",
+        fake_fetch_iran_rates,
+    )
+
     async def fake_delete(self, column, value):
         calls["delete"].append((column, value))
         return 0
