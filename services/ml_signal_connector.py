@@ -9,7 +9,10 @@ provides bounded LRU caching so at most 20 hot models stay in memory.
 
 from __future__ import annotations
 
+import math
 from typing import Any
+
+import numpy as np
 
 from core.indicators import compute_atr, compute_macd_signal, compute_rsi
 from core.logging import get_logger
@@ -230,7 +233,7 @@ class MLSignalConnector:
             {direction, confidence, ml_score, model_breakdown}
         """
         models_config = self.DEFAULT_MODELS.get(market, self.DEFAULT_MODELS["stock"])
-        trained = self._trained_models.get(market, {})
+        trained = dict(self._trained_models.get(market, {}))
 
         if not trained:
             # Lazy-load from ModelLoader — try each configured algorithm.
@@ -248,7 +251,7 @@ class MLSignalConnector:
                     break
 
             if model_obj is not None and model_name is not None:
-                self._trained_models.setdefault(market, {})[model_name] = model_obj
+                # Per-symbol artifacts remain in ModelLoader's keyed LRU only.
                 logger.info(
                     "Lazy-loaded model %s for '%s' from ModelLoader cache",
                     model_name,
@@ -312,24 +315,32 @@ class MLSignalConnector:
             try:
                 result = model.predict(fm)
 
-                # Convert prediction to direction scores
-                pred_value = float(result.mean) if result.predictions is not None else 0.5
-
-                # Normalize to direction scores
+                # A hard 0/1 label is not a probability or a confidence value.
                 if model_cfg["task"] == "classification":
-                    # Binary: output is probability of UP
+                    proba = np.asarray(result.probabilities, dtype=float)
+                    if (proba.shape != (1, 2) or not np.isfinite(proba).all()
+                            or (proba < 0).any() or (proba > 1).any()
+                            or not math.isclose(float(proba.sum()), 1.0, abs_tol=1e-5)):
+                        continue
+                    pred_value = float(proba[0, 1])  # TEMCE binary direction target: 1 = up.
+                    confidence_val = abs(2 * pred_value - 1)
                     buy_scores.append(pred_value * weight)
                     sell_scores.append((1 - pred_value) * weight)
                     hold_scores.append(0.5 * weight * 0.5)
                 else:
                     # Regression: positive = buy, negative = sell
+                    if result.predictions is None:
+                        continue
+                    pred_value = float(result.mean)
+                    if not math.isfinite(pred_value):
+                        continue
+                    confidence_val = min(1.0, abs(pred_value))
                     norm_score = 0.5 + pred_value  # shift to 0-1 range
                     norm_score = max(0.0, min(1.0, norm_score))
                     buy_scores.append(norm_score * weight)
                     sell_scores.append((1 - norm_score) * weight)
                     hold_scores.append(0.5 * (1 - abs(norm_score - 0.5) * 2) * weight)
 
-                confidence_val = min(1.0, max(0.0, abs(pred_value)))
                 confidences.append(confidence_val * weight)
                 total_weight += weight
 

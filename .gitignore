@@ -276,3 +276,93 @@ obj/
 # Local test/lint verification logs (regenerated on demand)
 /final_l1_tests.txt
 /final_l2_lint.txt
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Added 2026-12-11 — what makes `git status` unusable in this checkout.
+#
+# `artifacts/` holds ~4.9 GB of run evidence and is NOT ignored today, so every
+# git command that scans untracked files stats all of it; combined with 31 linked
+# worktrees and ~37k loose objects, `git status` exceeded 90 s here and was killed.
+#
+# Everything in the first group below has **0 tracked files** (verified with
+# `git ls-files`), so ignoring it is safe and immediately effective.
+# ─────────────────────────────────────────────────────────────────────────────
+/artifacts/
+/audit/
+/_8_gate/
+/_7d_gate/
+/_audit_out/
+/de03_per_market_base/
+/de03_per_market_baseline/
+/de03_per_market_dev/
+/scratchpad/
+/.benchmarks/
+/.import_linter_cache/
+/.cdl_tse/
+/.zwork/
+/.kilo/
+/.local/
+
+# Root scratch scripts and shell-redirect accidents, still tracked.
+# Ignoring them does not untrack them — see the `git rm --cached` list at the end.
+/z.py
+/2.20
+/=2.0
+/unit_v6.exit
+/unit_v7.exit
+/pip_install.txt
+/ruff-report.txt
+/test_output.txt
+/partG_output.json
+/fund_rank.json
+/fund_start.json
+/metal_rank.json
+/analysis_context.json
+/crawler_state.json
+/audit_brsapi_report.json
+/audit_brsapi_cleaned_report.json
+/decision_engine_endpoint_*.py
+/.tmp_*_probe*.py
+/.tmp_*_probe*.txt
+
+# One-off deliverable dumps kept on disk only
+/DE-03-*
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Deliberately NOT ignored, because they are tracked and load-bearing:
+#   AUDIT_REPORTS/ (131 files), deep_dive/ (14), new_symbol_reports/ (169),
+#   symbol_trade_days/ (39), analysis_outputs/ (14), new_reports/ (5)
+# README.md:51-54 links into `audit/temce-full/*.md`, which has **0 tracked
+# files** — those evidence links point at paths that are not in the repository.
+# Either commit them or stop citing them; that is a documentation decision, not a
+# gitignore one, so it is left to the owner.
+#
+# Two trees are recommended for untracking but require an explicit commit, which
+# is the owner's call:
+#   .agents/                     536 tracked AI-assistant workspace files
+#   json/brsapi/symbol_details/  1442 tracked cached API responses (~1.6 GB)
+# To do it:
+#   git rm -r --cached .agents json/brsapi/symbol_details
+#   git rm --cached z.py partG_output.json fund_rank.json fund_start.json \
+#                   metal_rank.json analysis_context.json crawler_state.json \
+#                   unit_v6.exit unit_v7.exit pip_install.txt ruff-report.txt \
+#                   test_output.txt audit_brsapi_report.json \
+#                   audit_brsapi_cleaned_report.json 2.20
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Added 2026-12-17 before pushing to the PUBLIC github.com/hosseinmbeiygi-cmd/temce
+#
+# These are excluded from the commit on purpose:
+#   de03_per_market_dev.tar  79 MB scratch archive; GitHub warns >50 MB and it
+#                            would stay in history forever even if deleted later.
+#   json/brsapi/             ~22,836 untracked raw vendor API response dumps
+#                            (Persian-named per-symbol/per-day cache files).
+#                            NOTE: 1,442 files under json/brsapi/symbol_details/
+#                            are ALREADY tracked; .gitignore does not untrack them,
+#                            it only stops the remaining flood from being added.
+#   .claude/                 editor-local assistant settings, not project config.
+# ─────────────────────────────────────────────────────────────────────────────
+/de03_per_market_dev.tar
+/json/brsapi/
+/.claude/

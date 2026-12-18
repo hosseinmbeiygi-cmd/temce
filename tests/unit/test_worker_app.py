@@ -45,6 +45,13 @@ def test_worker_package_entrypoint_starts_worker_app():
     assert "WorkerApp" in source
 
 
+def test_worker_entrypoint_configures_safe_logging_before_startup():
+    """Queue workers also execute signal decisions and need Unicode-safe logs."""
+    source = (REPO_ROOT / "apps" / "worker" / "__main__.py").read_text(encoding="utf-8")
+    assert "from core.logging import get_logger, setup_logging" in source
+    assert "setup_logging()" in source
+
+
 def test_worker_registers_job_definitions():
     """A worker process must populate the same registries the scheduler does.
 

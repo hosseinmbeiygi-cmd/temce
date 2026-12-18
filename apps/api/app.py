@@ -12,7 +12,7 @@ from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, RedirectResponse
 
-from apps.api.dependencies import get_current_active_user, require_roles
+from apps.api.dependencies import require_roles
 from apps.api.error_handlers import register_error_handlers
 from apps.api.metrics import MetricsMiddleware, get_prometheus_exporter
 from apps.api.middleware import (
@@ -27,7 +27,7 @@ from apps.api.middleware import (
 from apps.api.openapi_security import install_openapi_security
 from apps.api.router import Router
 from core.cache import get_cache
-from core.config import settings
+from core.config import settings, should_start_embedded_scheduler
 from core.database import close_database, get_session, init_database
 from core.logging import get_logger, setup_logging
 from core.shared_state import RedisStateDocument, state_transaction
@@ -89,6 +89,23 @@ def _track_background_task(coro: Coroutine[Any, Any, Any], name: str) -> asyncio
 
     task.add_done_callback(_done)
     return task
+
+
+def _should_start_embedded_scheduler() -> bool:
+    """Keep heavy scheduled jobs off the API event loop by default in dev."""
+    return should_start_embedded_scheduler(
+        settings.environment,
+        os.environ.get("DISABLE_SCHEDULER_IN_API"),
+        os.environ.get("ENABLE_SCHEDULER_IN_API"),
+    )
+
+
+def _should_start_api_background_jobs(
+    *, db_ready: bool, scheduler_enabled: bool, schema_ready: bool = True
+) -> bool:
+    """Start API-owned scheduled work only when this process owns scheduling."""
+
+    return db_ready and scheduler_enabled and schema_ready
 
 
 async def _stop_background_tasks() -> None:
@@ -439,6 +456,8 @@ async def _orchestrator_hourly_cron() -> None:
     others skip the tick, so signals are generated once per hour no matter
     how many workers are deployed.
     """
+    # The scheduler owns hourly work; a process restart is not a scheduled tick.
+    await asyncio.sleep(3600)
     loop = asyncio.get_running_loop()
 
     while True:
@@ -635,6 +654,10 @@ async def _fund_sync_cron() -> None:
     """
     from services.fund_sync_service import FundSyncService, _is_market_open, _next_market_open_delay
 
+    # The first cycle fetches 150 funds (~4 min). Running it during boot made
+    # every page load compete with it; give the UI a quiet window first.
+    await asyncio.sleep(120)
+
     while True:
         try:
             # Lazy imports to avoid circular imports at module level
@@ -820,6 +843,10 @@ async def _brsapi_startup_sync() -> None:
     """
     if not await _with_startup_lock("brsapi_sync", "brsapi-sync"):
         return
+    # Give the first page loads a quiet window: the full sync hammers the DB and
+    # the BrsApi rate limiter, which made the dashboard/data pages crawl for the
+    # first minutes after every restart.
+    await asyncio.sleep(60)
     MAX_RETRIES = 3  # noqa: N806
     BASE_DELAY = 30  # seconds  # noqa: N806
 
@@ -909,9 +936,20 @@ async def _brsapi_startup_sync() -> None:
 # ── Lifespan ──
 
 
+async def _startup_maintenance() -> None:
+    """Give foreground requests the pool first, then run one-off work in sequence."""
+    await asyncio.sleep(30)
+    for job in (_decision_engine_startup_seed, _fetch_news_on_startup, _brsapi_startup_sync):
+        try:
+            await job()
+        except Exception:
+            logger.exception("Startup maintenance failed: %s", job.__name__)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     scheduler_app = None
+    embedded_scheduler_enabled = _should_start_embedded_scheduler()
     setup_logging()
 
     # Sentry first (optional, env-guarded) so startup failures are captured too.
@@ -1000,28 +1038,40 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     # (Dockerfile.scheduler) is the sole owner of the job triggers. Without this
     # guard all API replicas AND the scheduler each start the same 29+ APScheduler
     # jobs, causing every trigger to fire N+1 times per interval (EX-13).
-    if not os.environ.get("DISABLE_SCHEDULER_IN_API"):
+    # Development/test defaults keep heavy jobs out of the API event loop;
+    # set ENABLE_SCHEDULER_IN_API=1 only when this process is the job owner.
+    scheduler_schema_ready = True
+    if embedded_scheduler_enabled:
         try:
             from apps.scheduler.app import SchedulerApp
 
             scheduler_app = SchedulerApp()
-            scheduler_app.start()
-            job_count = len(scheduler_app.scheduler.get_jobs())
-            logger.info("BrsApi scheduler started with %d periodic jobs", job_count)
+            scheduler_schema_ready = await scheduler_app._schema_is_current()
+            if not scheduler_schema_ready:
+                scheduler_app = None
+                logger.critical(
+                    "Embedded scheduler startup blocked: database schema migration mismatch"
+                )
+            else:
+                scheduler_app.start()
+                job_count = len(scheduler_app.scheduler.get_jobs())
+                logger.info("BrsApi scheduler started with %d periodic jobs", job_count)
         except Exception:
+            scheduler_schema_ready = False
+            scheduler_app = None
             logger.exception("BrsApi scheduler startup failed — periodic syncs disabled")
 
-    if _db_ready:
-        # ── Initial full sync (ALL endpoints, ordered) ──
-        _track_background_task(_brsapi_startup_sync(), "brsapi-startup-sync")
-
-        # Auto-fetch news in background
-        _track_background_task(_fetch_news_on_startup(), "news-startup-ingest")
-
-        # Auto-seed Decision Engine architecture data in background
-        _track_background_task(_decision_engine_startup_seed(), "decision-engine-seed")
+    api_background_jobs_enabled = _should_start_api_background_jobs(
+        db_ready=_db_ready,
+        scheduler_enabled=embedded_scheduler_enabled,
+        schema_ready=scheduler_schema_ready,
+    )
+    if api_background_jobs_enabled:
+        _track_background_task(_startup_maintenance(), "startup-maintenance")
     else:
-        logger.warning("DB not ready — skipping brsapi-startup-sync, news-startup-ingest, decision-engine-seed")
+        logger.info(
+            "API does not own scheduled jobs — skipping startup maintenance and provider sync"
+        )
 
     # ── Start RealtimeService (WebSocket broadcasting) ──
     try:
@@ -1044,30 +1094,26 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     except Exception:
         logger.warning("Armor precompute event subscriber failed to start", exc_info=True)
 
-    if _db_ready:
+    if api_background_jobs_enabled:
         # ── Hourly orchestrator cron (signal generation + outcome tracking + auto-retrain) ──
         _track_background_task(_orchestrator_hourly_cron(), "orchestrator-hourly-cron")
         logger.info("Orchestrator hourly cron started — generating signals every 3600s")
 
-        # ── Pre-warm the multi-market signals cache so the first page load is
-        #    instant instead of blocking on a ~60s pipeline rebuild ──
-        try:
-            from apps.api.endpoints.multi_market_signals import warm_signal_cache
-
-            _track_background_task(warm_signal_cache(), "signal-cache-warmup")
-            logger.info("Signal cache warm-up scheduled at startup")
-        except Exception:
-            logger.exception("Failed to schedule signal cache warm-up")
-
-        # ── Fund sync cron (every 15 min during market hours, daily at 2 AM) ──
         _track_background_task(_fund_sync_cron(), "fund-sync-cron")
         logger.info("Fund sync cron started — updating fund data every 15 min")
 
-        # ── Warm the ModelLoader LRU cache for active watchlist/screener symbols ──
-        _track_background_task(_ml_model_preload(), "ml-model-preload")
-        logger.info("ML model preload scheduled at startup — warming cache for active symbols")
+        # Signals and models load on demand. Eager rebuilding the full market
+        # in every API process competes with the first dashboard requests.
+        if settings.api_eager_warmup:
+            from apps.api.endpoints.multi_market_signals import warm_signal_cache
+
+            _track_background_task(warm_signal_cache(), "signal-cache-warmup")
+            _track_background_task(_ml_model_preload(), "ml-model-preload")
     else:
-        logger.warning("DB not ready — skipping orchestrator-cron, signal-cache-warmup, fund-sync-cron, ml-model-preload")
+        logger.info(
+            "API does not own scheduled jobs — skipping orchestrator-cron, "
+            "signal-cache-warmup, fund-sync-cron, ml-model-preload"
+        )
 
     logger.info("Starting %s", settings.app_name)
     yield
@@ -1075,11 +1121,22 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     # Stop producers before closing their DB/Redis dependencies. This also
     # handles CancelledError explicitly through gather(return_exceptions=True).
     await _stop_background_tasks()
-    with suppress(Exception):
+
+    # Audit I2: shutdown must never abort on the first failure, but a blanket
+    # ``suppress(Exception)`` also hid real close errors (leaked pools, sockets).
+    # Each step logs its own failure and shutdown continues.
+    async def _shutdown_step(name: str, close: Any) -> None:
+        try:
+            await close()
+        except Exception:
+            logger.exception("Shutdown step failed: %s", name)
+
+    async def _close_armor_ws() -> None:
         from api.ws_manager import get_armor_ws_manager
 
         await get_armor_ws_manager().shutdown()
-    with suppress(Exception):
+
+    async def _close_scheduler() -> None:
         if scheduler_app is not None:
             # EX-15: APScheduler.shutdown() is synchronous; wait=False lets the
             # event loop continue closing its remaining async resources instead
@@ -1088,27 +1145,36 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
             # triggers in production, so the API replica carries no long-running
             # jobs that need a graceful drain.
             scheduler_app.scheduler.shutdown(wait=False)
-    with suppress(Exception):
+
+    async def _close_realtime() -> None:
         from services.realtime_service import get_realtime_service
 
         rt_service = get_realtime_service()
         await rt_service.stop()
-    with suppress(Exception):
-        await cache.close()
-    with suppress(Exception):
+
+    async def _close_brsapi_client() -> None:
         from brsapi.client import close_client
 
         await close_client()
-    with suppress(Exception):
+
+    async def _close_usage_recorder() -> None:
         from brsapi.usage_recorder import get_usage_recorder
 
         await get_usage_recorder().stop()
-    with suppress(Exception):
+
+    async def _close_outcome_queue() -> None:
         from services.accuracy_outcome_queue import get_accuracy_outcome_queue
 
         await get_accuracy_outcome_queue().stop()
-    with suppress(Exception):
-        await close_database()
+
+    await _shutdown_step("armor-ws-manager", _close_armor_ws)
+    await _shutdown_step("scheduler", _close_scheduler)
+    await _shutdown_step("realtime-service", _close_realtime)
+    await _shutdown_step("cache", cache.close)
+    await _shutdown_step("brsapi-client", _close_brsapi_client)
+    await _shutdown_step("usage-recorder", _close_usage_recorder)
+    await _shutdown_step("accuracy-outcome-queue", _close_outcome_queue)
+    await _shutdown_step("database", close_database)
     logger.info("Shutting down %s", settings.app_name)
 
 
@@ -1217,12 +1283,12 @@ def create_app() -> FastAPI:
 
         Returns the full orchestrator report including signals, accuracy, and retrain status.
         """
-        from schemas.common.responses import ApiResponse
-        from services.quant_signal_orchestrator import QuantSignalOrchestrator
-
         # Acquire the same distributed lock the hourly tick uses so a manual
         # run cannot overlap an in-progress cron tick on any worker.
         from fastapi import HTTPException as _HTTPException
+
+        from schemas.common.responses import ApiResponse
+        from services.quant_signal_orchestrator import QuantSignalOrchestrator
 
         locker = _get_job_locker()
         if locker is not None:

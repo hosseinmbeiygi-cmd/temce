@@ -79,6 +79,17 @@ const CALIBRATION_LABELS: Record<string, string> = {
   low: "پایین",
 };
 
+const EXECUTION_STATUS_LABELS: Record<string, string> = {
+  locked_buy_queue: "صف خرید قفل؛ قابل اجرا نیست",
+  locked_sell_queue: "صف فروش قفل؛ قابل اجرا نیست",
+  halted: "نماد متوقف؛ قابل اجرا نیست",
+  unknown: "وضعیت قابلیت معامله تأیید نشده",
+};
+
+const DECISION_STATUS_LABELS: Record<string, string> = {
+  decision_blocked: "تصمیم نهایی آزاد نشده",
+};
+
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 function fmtPrice(n: number): string {
@@ -143,8 +154,56 @@ export default function SignalCard({ signal, variant = "compact", onClick }: Sig
   const marketColor = MARKET_COLORS[signal.market] || "#94A3B8";
   const marketLabel = MARKET_LABELS[signal.market] || signal.market;
   const marketIcon = MARKET_ICONS[signal.market] || "📊";
-  const dirColor = DIRECTION_COLORS[signal.direction] || DIRECTION_COLORS.hold;
-  const dirLabel = DIRECTION_LABELS[signal.direction] || signal.direction;
+  const stale = signal.actionability_reason === "stale_snapshot";
+  const dirColor = stale ? DIRECTION_COLORS.hold : DIRECTION_COLORS[signal.direction] || DIRECTION_COLORS.hold;
+  const dirLabel = stale ? "بدون سیگنال" : DIRECTION_LABELS[signal.direction] || signal.direction;
+  const isDirectional = signal.direction === "buy" || signal.direction === "sell";
+  const executionBlocked = isDirectional && signal.execution_status !== "tradable";
+  // Keep compatibility with older API payloads that only exposed
+  // ``is_actionable=true``. New payloads also carry the explicit candle fields.
+  const candleConfirmed = signal.confirmation_status === "confirmed"
+    || signal.bar_confirmed === true
+    || signal.is_actionable === true;
+  const hasExplicitExecutionBlock = isDirectional
+    && signal.execution_status != null
+    && candleConfirmed
+    && signal.execution_status !== "tradable";
+  const decisionBlocked = isDirectional
+    && candleConfirmed
+    && signal.decision_verdict === "decision_blocked";
+  const executionUnknown = isDirectional && candleConfirmed && signal.execution_status == null;
+  // The API is fail-closed: a directional signal must explicitly carry
+  // is_actionable=true after a server-side closed-candle confirmation and a
+  // server-confirmed executable market state.
+  const canAddAlert = !stale && (!isDirectional || (signal.is_actionable === true && !executionBlocked));
+  const confirmationPending = isDirectional && !candleConfirmed;
+  const executionBadge = executionBlocked ? (
+    <span className="text-[10px] px-1.5 py-0.5 rounded border border-accent-rose/30 text-accent-rose">
+      {EXECUTION_STATUS_LABELS[signal.execution_status || "unknown"] || EXECUTION_STATUS_LABELS.unknown}
+    </span>
+  ) : null;
+  const decisionBadge = decisionBlocked ? (
+    <span className="text-[10px] px-1.5 py-0.5 rounded border border-accent-amber/30 text-accent-amber">
+      {DECISION_STATUS_LABELS.decision_blocked}
+    </span>
+  ) : null;
+  const lifecycleBadge = stale ? <span className="text-xs text-accent-amber">دادهٔ قدیمی</span> : hasExplicitExecutionBlock || executionUnknown ? executionBadge : (decisionBadge || (confirmationPending ? (
+    <span className="text-[10px] px-1.5 py-0.5 rounded border border-accent-amber/30 text-accent-amber">
+      در انتظار تأیید کندل
+    </span>
+  ) : null));
+
+  const alertButton = canAddAlert ? (
+    <AddAlertButton
+      symbol={signal.symbol}
+      market={signal.market}
+      timeframe={signal.timeframe}
+      entry={signal.price}
+      takeProfit={parseLevel(signal.targets)}
+      stopLoss={parseLevel(signal.stop_loss)}
+      direction={signal.direction}
+    />
+  ) : lifecycleBadge;
 
   if (variant === "hero") {
     return (
@@ -173,6 +232,7 @@ export default function SignalCard({ signal, variant = "compact", onClick }: Sig
                   {signal.decision_grade}
                 </span>
               )}
+              {lifecycleBadge}
               <span className={`text-[10px] ${CALIBRATION_COLORS[signal.calibration_level] || "text-surface-500"}`}>
                 اطمینان: {CALIBRATION_LABELS[signal.calibration_level] || signal.calibration_level}
               </span>
@@ -180,15 +240,7 @@ export default function SignalCard({ signal, variant = "compact", onClick }: Sig
           </div>
           <div className="flex flex-col items-center gap-2">
             <ConfidenceGauge value={signal.confidence} size={80} strokeWidth={8} />
-            <AddAlertButton
-              symbol={signal.symbol}
-              market={signal.market}
-              timeframe={signal.timeframe}
-              entry={signal.price}
-              takeProfit={parseLevel(signal.targets)}
-              stopLoss={parseLevel(signal.stop_loss)}
-              direction={signal.direction}
-            />
+            {alertButton}
           </div>
         </div>
 
@@ -262,6 +314,7 @@ export default function SignalCard({ signal, variant = "compact", onClick }: Sig
               {signal.decision_grade && (
                 <span className={`text-[10px] px-1.5 py-0.5 rounded border font-bold ${GRADE_COLORS[signal.decision_grade] || GRADE_COLORS.B}`}>{signal.decision_grade}</span>
               )}
+              {lifecycleBadge}
             </div>
           </div>
           <ConfidenceGauge value={signal.confidence} size={56} strokeWidth={6} />
@@ -293,16 +346,18 @@ export default function SignalCard({ signal, variant = "compact", onClick }: Sig
           <span className={`font-mono ${signal.change_pct >= 0 ? "text-accent-emerald" : "text-accent-rose"}`}>{fmtPct(signal.change_pct)}</span>
           <span className="mr-auto text-surface-400 truncate max-w-[200px]">{signal.reason}</span>
           <span className="text-primary-300 font-mono font-bold">{signal.boosted_score.toFixed(0)}</span>
-          <AddAlertButton
-            compact
-            symbol={signal.symbol}
-            market={signal.market}
-            timeframe={signal.timeframe}
-            entry={signal.price}
-            takeProfit={parseLevel(signal.targets)}
-            stopLoss={parseLevel(signal.stop_loss)}
-            direction={signal.direction}
-          />
+          {canAddAlert ? (
+            <AddAlertButton
+              compact
+              symbol={signal.symbol}
+              market={signal.market}
+              timeframe={signal.timeframe}
+              entry={signal.price}
+              takeProfit={parseLevel(signal.targets)}
+              stopLoss={parseLevel(signal.stop_loss)}
+              direction={signal.direction}
+            />
+          ) : lifecycleBadge}
         </div>
       </div>
     );
@@ -322,14 +377,16 @@ export default function SignalCard({ signal, variant = "compact", onClick }: Sig
         <ConfidenceGauge value={signal.confidence} size={40} strokeWidth={5} />
         <span className="text-xs text-surface-400 mr-auto truncate max-w-[150px]">{signal.reason}</span>
         <span className="text-xs font-mono text-primary-300 font-bold">{signal.boosted_score.toFixed(0)}</span>
-        <AddAlertButton
-          compact
-          symbol={signal.symbol}
-          market={signal.market}
-          timeframe={signal.timeframe}
-          entry={signal.price}
-          direction={signal.direction}
-        />
+        {canAddAlert ? (
+          <AddAlertButton
+            compact
+            symbol={signal.symbol}
+            market={signal.market}
+            timeframe={signal.timeframe}
+            entry={signal.price}
+            direction={signal.direction}
+          />
+        ) : lifecycleBadge}
       </div>
     </div>
   );

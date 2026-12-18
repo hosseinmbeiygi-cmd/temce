@@ -69,6 +69,10 @@ def _make_candidate(overrides: dict | None = None) -> SignalCandidate:
         "signal_type": "rule",
         "best_class_probability": 0.72,
         "second_class_probability": 0.12,
+        "market_open": True,
+        "bar_confirmed": True,
+        "bar_close_at": "2026-12-06T09:15:00+03:30",
+        "execution_status": "tradable",
     }
     if overrides:
         base.update(overrides)
@@ -719,6 +723,52 @@ class TestGatePortfolio:
 
 
 class TestGateExecution:
+    @pytest.mark.asyncio
+    async def test_unconfirmed_directional_candidate_is_rejected(self):
+        """A directional candidate without a closed source bar cannot release."""
+        engine = _make_engine()
+        candidate = _make_candidate()
+        # Keep this test compatible with the pre-lifecycle candidate contract;
+        # the production dataclass will make these fields explicit in the fix.
+        candidate.bar_confirmed = False
+        candidate.bar_close_at = None
+
+        result = await engine._gate_execution(candidate, "stock")
+
+        assert result.verdict == GateVerdict.BLOCK
+        assert "کندل" in result.reason
+
+    @pytest.mark.asyncio
+    async def test_locked_or_halted_execution_state_is_rejected(self):
+        """A queue lock or provider halt must not be released as executable."""
+        engine = _make_engine()
+        for status in ("locked_buy_queue", "halted"):
+            candidate = _make_candidate()
+            candidate.execution_status = status
+
+            result = await engine._gate_execution(candidate, "stock")
+
+            assert result.verdict == GateVerdict.BLOCK
+            assert status in result.details["execution_status"]
+
+    @pytest.mark.asyncio
+    async def test_unknown_stock_execution_state_is_rejected(self):
+        engine = _make_engine()
+        candidate = _make_candidate({"execution_status": "unknown"})
+
+        result = await engine._gate_execution(candidate, "stock")
+
+        assert result.verdict == GateVerdict.BLOCK
+        assert result.details["execution_status"] == "unknown"
+
+    @pytest.mark.asyncio
+    async def test_unknown_tehran_market_status_blocks_execution(self):
+        engine = _make_engine()
+        candidate = _make_candidate({"market_open": None, "spread_pct": 0.001, "price": 50000})
+        assert candidate.market_open is None
+        result = await engine._gate_execution(candidate, "stock")
+        assert result.verdict == GateVerdict.BLOCK
+
     @pytest.mark.asyncio
     async def test_pass(self):
         engine = _make_engine()

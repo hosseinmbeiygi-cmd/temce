@@ -1,6 +1,7 @@
 "use client";
 import React, { useState } from "react";
 import { createAlertRule } from "@/lib/goldApi";
+import { describeApiError } from "@/lib/api-errors";
 
 interface Props {
   onCreated?: () => void;
@@ -26,10 +27,12 @@ export function AlertRuleForm({ onCreated, className = "" }: Props) {
   const [chatId, setChatId] = useState("");
   const [cooldown, setCooldown] = useState(30);
   const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitting(true);
+    setError(null);
     try {
       await createAlertRule({
         name,
@@ -44,7 +47,7 @@ export function AlertRuleForm({ onCreated, className = "" }: Props) {
       setSymbol("");
       onCreated?.();
     } catch (err) {
-      console.error(err);
+      setError(describeApiError(err, "ثبت قانون هشدار ناموفق بود."));
     } finally {
       setSubmitting(false);
     }
@@ -53,6 +56,11 @@ export function AlertRuleForm({ onCreated, className = "" }: Props) {
   return (
     <form onSubmit={onSubmit} className={`space-y-3 p-4 border border-zinc-700 rounded-lg bg-zinc-900 ${className}`}>
       <div className="text-sm font-semibold text-zinc-300 mb-2">قانون جدید</div>
+      {error && (
+        <div role="alert" className="rounded border border-rose-800/40 bg-rose-950/20 px-3 py-2 text-xs text-rose-300">
+          {error}
+        </div>
+      )}
       <input
         type="text"
         placeholder="نام قانون"

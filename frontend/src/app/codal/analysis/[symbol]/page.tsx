@@ -1,8 +1,8 @@
 "use client";
 
 import { useParams } from "next/navigation";
-import { useState } from "react";
 import Link from "next/link";
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import AppLayout from "@/components/layout/AppLayout";
 import Skeleton from "@/components/Skeleton";
@@ -125,6 +125,146 @@ function FinancialHealthCard({ value, label, healthy, unhealthy }: { value: numb
 
 // ── Main Page ──────────────────────────────────────────────────────
 
+interface VerifiedCodalFiling {
+  filing_key?: string;
+  tracing_no?: number | null;
+  published_on?: string;
+  issuer?: string;
+  title: string;
+  category_fa?: string;
+  report_url?: string;
+  attachment_url?: string | null;
+  amended?: boolean;
+  audit_status?: "audited" | "unaudited" | "not_stated";
+}
+
+interface VerifiedCodalAnalysis {
+  status?: string;
+  source?: string;
+  source_url?: string;
+  as_of?: string;
+  refresh_state?: string;
+  official_pages_read?: number;
+  filings?: VerifiedCodalFiling[];
+  matched_count?: number;
+  conflicting_count?: number;
+  amendment_count?: number;
+  category_counts?: Record<string, number>;
+}
+
+const CODAL_SOURCES = new Map([
+  ["official_local_archive", "آرشیو محلی از کدال رسمی"],
+  ["stored_codal_links", "پیوندهای کدال از داده‌های ذخیره‌شده"],
+  ["official_search", "جست‌وجوی رسمی کدال"],
+  ["official_search_with_local_archive", "جست‌وجوی رسمی کدال و آرشیو محلی"],
+]);
+const CODAL_CATEGORIES = new Map([
+  ["financial_statement", "صورت مالی"], ["monthly_activity", "فعالیت ماهانه"],
+  ["portfolio", "پرتفوی"], ["material_disclosure", "افشای بااهمیت"],
+  ["capital_change", "افزایش سرمایه"], ["meeting", "مجامع"], ["other", "سایر"],
+]);
+const CODAL_EMPTY_STATES = new Map([
+  ["ambiguous_issuer", "چند ناشر با این نام پیدا شد؛ برای جلوگیری از انتساب اشتباه اطلاعیه‌ها نمایش داده نمی‌شوند."],
+  ["source_unavailable", "منبع کدال در دسترس نبود؛ این به معنی نبود اطلاعیه نیست."],
+  ["no_verified_filings", "در داده‌های در دسترس اطلاعیهٔ قابل انتساب پیدا نشد؛ این به معنی نبود اطلاعیه در کدال نیست."],
+  ["invalid_symbol", "نام نماد برای بررسی کدال معتبر نیست."],
+]);
+
+function codalPanelUrl(raw: string | null | undefined, source = false): string | null {
+  if (typeof raw !== "string" || !raw.trim() || raw.includes("\\") || Array.from(raw).some((c) => c.charCodeAt(0) < 32)) return null;
+  try {
+    const url = new URL(raw, "https://codal.ir/");
+    if (url.protocol !== "https:" || !["codal.ir", "www.codal.ir", "excel.codal.ir"].includes(url.hostname) ||
+      url.username || url.password || url.port) return null;
+    if (source ? /^\/ReportList\.aspx$/i.test(url.pathname)
+      : /^\/Reports?\//i.test(url.pathname) || (url.hostname === "excel.codal.ir" && /^\/service\//i.test(url.pathname))) return url.href;
+  } catch {
+    // Invalid source links are shown as plain text.
+  }
+  return null;
+}
+
+function VerifiedCodalPanel({ symbol }: { symbol: string }) {
+  const [asOf, setAsOf] = useState("");
+  const [limit, setLimit] = useState(12);
+  const { data: verified, isLoading, isError } = useQuery({
+    queryKey: ["codal-verified-analysis", symbol, asOf, limit],
+    queryFn: async () => {
+      const params = new URLSearchParams({ limit: String(limit) });
+      if (asOf) params.set("as_of", asOf);
+      const response = await apiGet<{ success: boolean; data?: VerifiedCodalAnalysis }>(
+        `/codal/symbol/${encodeURIComponent(symbol)}/verified-analysis?${params}`,
+      );
+      if (!response?.success || !response.data) throw new Error("Missing verified Codal response");
+      return response.data;
+    },
+    enabled: !!symbol,
+    retry: 1,
+  });
+  const unambiguous = verified?.status !== "ambiguous_issuer";
+  const filings = unambiguous && Array.isArray(verified?.filings) ? verified.filings : [];
+  const sourceUrl = codalPanelUrl(verified?.source_url, true);
+  const counted = verified?.category_counts ?? {};
+  const labels = Array.from(CODAL_CATEGORIES).filter(([key]) => Number.isSafeInteger(counted[key]) && counted[key] > 0);
+  return (
+    <section className="glass-card space-y-3 p-4" aria-label="بررسی مستند اطلاعیه‌های کدال" dir="rtl">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <h2 className="text-sm font-bold text-surface-100">بررسی مستند اطلاعیه‌های کدال</h2>
+        <div className="flex flex-wrap gap-3 text-xs text-surface-300">
+          <label>تا تاریخ میلادی <input className="rounded border border-surface-700 bg-surface-900 px-1" type="date" value={asOf} onChange={(e) => setAsOf(e.target.value)} /></label>
+          <label>تعداد نمایش <select className="rounded border border-surface-700 bg-surface-900 px-1" value={limit} onChange={(e) => setLimit(Number(e.target.value))}>
+            <option value={12}>۱۲</option><option value={20}>۲۰</option><option value={30}>۳۰</option>
+          </select></label>
+        </div>
+      </div>
+      <p className="text-xs text-accent-amber">پوشش کامل بازار یا همهٔ دوره‌ها تأیید نشده است. این بخش وجود و مشخصات اطلاعیه را نشان می‌دهد، نه تأیید ارقام مالی یا نسبت‌های بخش قدیمی.</p>
+      {isLoading ? <p role="status" className="text-xs text-surface-400">در حال بررسی منابع کدال…</p>
+        : isError || !verified ? <p role="status" className="text-xs text-surface-400">نتیجهٔ بررسی کدال فعلاً در دسترس نیست.</p>
+        : <>
+          <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-surface-400">
+            {verified.source && CODAL_SOURCES.has(verified.source) && <span>منبع: {CODAL_SOURCES.get(verified.source)}</span>}
+            {verified.as_of && <span>تا تاریخ: <bdi>{formatDateShamsi(verified.as_of)}</bdi></span>}
+            {verified.refresh_state === "network_not_requested" && <span>کدال به‌صورت زنده استعلام نشد.</span>}
+            {typeof verified.official_pages_read === "number" && verified.official_pages_read > 0 && <span>صفحات بررسی‌شده در جست‌وجوی رسمی: {verified.official_pages_read.toLocaleString("fa-IR")}</span>}
+            {sourceUrl && <a className="text-primary-400 underline" href={sourceUrl} target="_blank" rel="noopener noreferrer">منبع رسمی کدال</a>}
+          </div>
+          {filings.length === 0 ? <p className="text-xs text-surface-300">
+            {CODAL_EMPTY_STATES.get(verified.status ?? "") ?? "اطلاعیهٔ قابل نمایش در دسترس نیست."}
+          </p> : <>
+            <div className="flex flex-wrap gap-2 text-xs text-surface-300">
+              {typeof verified.matched_count === "number" && <span>{verified.matched_count.toLocaleString("fa-IR")} اطلاعیهٔ شناسایی‌شده</span>}
+              {typeof verified.amendment_count === "number" && <span>{verified.amendment_count.toLocaleString("fa-IR")} اصلاحیه در داده‌های بررسی‌شده</span>}
+              {labels.map(([key, label]) => <span className="rounded bg-surface-800 px-2 py-0.5" key={key}>{label}: {counted[key].toLocaleString("fa-IR")}</span>)}
+            </div>
+            <ul className="divide-y divide-surface-700/50">
+              {filings.map((filing, index) => {
+                const report = codalPanelUrl(filing.report_url) ?? codalPanelUrl(filing.attachment_url);
+                return (
+                  <li key={filing.filing_key ?? `filing-${index}`} className="space-y-1 py-2 text-xs">
+                    {report
+                      ? <a href={report} target="_blank" rel="noopener noreferrer" className="text-primary-400 underline">{filing.title}</a>
+                      : <span className="text-surface-200">{filing.title}</span>}
+                    <div className="flex flex-wrap gap-x-2 gap-y-1 text-surface-400">
+                      {filing.published_on && <span>انتشار: <bdi>{formatDateShamsi(filing.published_on)}</bdi></span>}
+                      {filing.issuer && <span>{filing.issuer}</span>}
+                      {filing.category_fa && <span>{filing.category_fa}</span>}
+                      {typeof filing.tracing_no === "number" && <span>پیگیری: <bdi>{filing.tracing_no}</bdi></span>}
+                      {filing.amended && <span className="text-accent-amber">اصلاحیه</span>}
+                      {filing.audit_status === "audited" && <span>طبق عنوان: حسابرسی‌شده</span>}
+                      {filing.audit_status === "unaudited" && <span>طبق عنوان: حسابرسی‌نشده</span>}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </>}
+          {typeof verified.conflicting_count === "number" && verified.conflicting_count > 0 &&
+            <p className="text-xs text-accent-amber">{verified.conflicting_count.toLocaleString("fa-IR")} اطلاعیه به‌علت تعارض در دادهٔ منبع نمایش داده نشد.</p>}
+        </>}
+    </section>
+  );
+}
+
 export default function CodalAnalysisPage() {
   const params = useParams();
   const symbol = (params?.symbol as string) || "";
@@ -141,11 +281,9 @@ export default function CodalAnalysisPage() {
     enabled: !!decodedSymbol,
   });
 
-  const analysis = data;
+  const analysis = data?.price ? data : null;
 
   // ── Accounting Data ──────────────────────────────────────────────────
-  const [tab, setTab] = useState<"market" | "accounting">("market");
-
   const { data: accountingData, isLoading: acctLoading } = useQuery({
     queryKey: ["codal-accounting", decodedSymbol],
     queryFn: async () => {
@@ -182,18 +320,6 @@ export default function CodalAnalysisPage() {
     );
   }
 
-  if (!isLoading && (!analysis || !analysis.price)) {
-    return (
-      <AppLayout title="تحلیل کدال" subtitle="داده‌ای یافت نشد">
-        <div className="max-w-5xl mx-auto py-20 text-center text-surface-500">
-          <span className="material-icons text-5xl mb-4 block">search_off</span>
-          <p className="text-lg font-bold">داده‌ای برای نماد «{decodedSymbol}» یافت نشد</p>
-          <p className="text-sm mt-2">ابتدا داده‌های بازار را همگام‌سازی کنید</p>
-          <Link href="/codal" className="text-primary-400 text-sm mt-4 inline-block hover:underline">بازگشت به کدال</Link>
-        </div>
-      </AppLayout>
-    );
-  }
 
   return (
     <AppLayout
@@ -201,6 +327,9 @@ export default function CodalAnalysisPage() {
       subtitle={`تحلیل جامع صورت‌های مالی و نسبت‌های بنیادی • ${analysis?.industry || decodedSymbol}`}
     >
       <div className="max-w-6xl mx-auto space-y-5">
+        <VerifiedCodalPanel symbol={decodedSymbol} />
+        {!isLoading && !analysis && !error && <p className="text-xs text-surface-400">داده‌های قدیمی تابلو یا تحلیل بازار برای این نماد در دسترس نیستند.</p>}
+        <p className="text-xs text-surface-500">بخش‌های پایین داده‌های قدیمی تابلو، برآورد یا فایل‌های حسابداری هستند؛ ارقام آن‌ها در بررسی مستند بالا تأیید نشده‌اند.</p>
         {/* ── Header ────────────────────────────────────────────────────── */}
         {isLoading ? (
           <Skeleton className="h-32 w-full rounded-xl" />

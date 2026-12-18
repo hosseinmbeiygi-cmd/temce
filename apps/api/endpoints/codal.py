@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import APIRouter, Body, Depends, File, Query, UploadFile
+from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from apps.api.dependencies import get_brsapi_query_service, get_codal_service, get_db_session, require_roles
 from apps.api.error_handlers import safe_error_message
@@ -17,6 +18,7 @@ from core.db_utils import safe_row_str
 from core.exceptions import NotFoundError
 from core.logging import get_logger
 from core.result import PaginatedResult
+from core.time.market_dates import parse_market_date
 from schemas.api.codal import CodalListResponse, CodalReportResponse, CodalSearchRequest
 
 logger = get_logger(__name__)
@@ -52,7 +54,7 @@ def _to_report_response(item: Any) -> CodalReportResponse:
             period=str(item.get("period", "")),
             audit_status=str(item.get("audit_status", "")),
             publish_date=str(item.get("publish_date", "")),
-            attachment_url=str(item.get("attachment_url", "")),
+            attachment_url=_list_link(item.get("attachment_url")),
             summary={"text": str(item.get("summary", ""))} if item.get("summary") else {},
             created_at=str(item.get("created_at", "")),
         )
@@ -75,13 +77,26 @@ def _to_report_response(item: Any) -> CodalReportResponse:
         period=getattr(item, "period", ""),
         audit_status=getattr(item, "audit_status", ""),
         publish_date=pub_date_str,
-        attachment_url=getattr(item, "attachment_url", "") or getattr(item, "url", ""),
+        attachment_url=_list_link(getattr(item, "attachment_url", "") or getattr(item, "url", "")),
         summary={"text": getattr(item, "summary", "")} if getattr(item, "summary", "") else {},
         created_at=str(getattr(item, "created_at", "")) if getattr(item, "created_at", None) else "",
     )
 
 
 router = APIRouter()
+
+
+@router.get("/symbol/{symbol}/verified-analysis")
+async def verified_symbol_analysis(
+    symbol: str, as_of: date | None = None,
+    ins_code: str | None = Query(None, pattern=r"^[1-9][0-9]{0,19}$"),
+    limit: int = Query(20, ge=1, le=30),
+) -> ApiResponse[dict[str, Any]]:
+    from services.codal_symbol_analysis import official_codal_symbol_analysis
+
+    data = await official_codal_symbol_analysis(symbol, as_of=as_of, limit=limit, ins_code=ins_code)
+    return ApiResponse[dict[str, Any]](success=True,data=data)
+
 
 
 @router.get("")
@@ -121,7 +136,7 @@ async def list_disclosures(
 @router.get("/brsapi-search")
 async def brsapi_search_announcements(
     symbol: str | None = Query(None, description="Symbol (l18)"),
-    category: str | None = Query(None, description="Category (1-11)"),
+    category: str | None = Query(None, description="Legacy category selector (not applied to the local archive)"),
     date_start: str | None = Query(None, description="Start date (YYYY-MM-DD)"),
     date_end: str | None = Query(None, description="End date (YYYY-MM-DD)"),
     audited: str | None = Query(None, description="Audited filter (true/false)"),
@@ -129,19 +144,26 @@ async def brsapi_search_announcements(
     page: int = Query(1, ge=1, le=100),
     session: AsyncSession = Depends(get_db_session),
 ) -> ApiResponse[dict[str, Any]]:
-    """Search codal announcements from local database."""
+    """Read the local Codal archive using the legacy response envelope."""
     conditions = []
     params: dict[str, Any] = {}
 
-    if symbol:
+    if clean_symbol := (symbol or "").strip():
         conditions.append("symbol = :symbol")
-        params["symbol"] = symbol
-    if date_start:
-        conditions.append("publish_date >= :date_start")
-        params["date_start"] = date_start
-    if date_end:
-        conditions.append("publish_date <= :date_end")
-        params["date_end"] = date_end
+        params["symbol"] = clean_symbol
+    start_text, end_text = (date_start or "").strip(), (date_end or "").strip()
+    start = parse_market_date(start_text)
+    end = parse_market_date(end_text)
+    if (start_text and start is None) or (end_text and end is None):
+        return ApiResponse[dict[str, Any]](success=False, error={"message": "Invalid Codal date filter"})
+    if start and end and start.gregorian_date > end.gregorian_date:
+        return ApiResponse[dict[str, Any]](success=False, error={"message": "Invalid Codal date range"})
+    if start:
+        conditions.append("gregorian_date >= :date_start")
+        params["date_start"] = start.gregorian_date
+    if end:
+        conditions.append("gregorian_date <= :date_end")
+        params["date_end"] = end.gregorian_date
     if audited == "true":
         conditions.append("audit_status = 'audited'")
     elif unaudited == "true":
@@ -166,9 +188,9 @@ async def brsapi_search_announcements(
         rows_r = await session.execute(
             text(f"""
             SELECT symbol, company_name, report_type, period, audit_status,
-                   publish_date, summary, attachment_url
+                   publish_date, summary, attachment_url, id, gregorian_date
             FROM codal_reports WHERE {where}
-            ORDER BY publish_date DESC
+            ORDER BY gregorian_date DESC NULLS LAST, publish_date DESC NULLS LAST, id DESC
             LIMIT :limit OFFSET :offset
         """),
             page_params,
@@ -176,8 +198,11 @@ async def brsapi_search_announcements(
 
         announcements = []
         for row in rows_r.fetchall():
+            attachment = _list_link(safe_row_str(row, idx=7))
             announcements.append(
                 {
+                    "id": safe_row_str(row, idx=8),
+                    "gregorian_date": safe_row_str(row, idx=9),
                     "l18": row[0],
                     "l30": safe_row_str(row, idx=1),
                     "title": safe_row_str(row, idx=6) or safe_row_str(row, idx=2),
@@ -187,10 +212,10 @@ async def brsapi_search_announcements(
                     "time_send": "",
                     "date_publish": safe_row_str(row, idx=5),
                     "time_publish": "",
-                    "link": safe_row_str(row, idx=7),
+                    "link": attachment,
                     "link_pdf": "",
                     "link_excel": "",
-                    "link_attachment": safe_row_str(row, idx=7),
+                    "link_attachment": attachment,
                     "audit_status": safe_row_str(row, idx=4),
                 }
             )
@@ -206,6 +231,116 @@ async def brsapi_search_announcements(
     except Exception as exc:
         logger.exception("Codal search failed")
         return ApiResponse[dict[str, Any]](success=False, error={"message": safe_error_message(exc)})
+
+
+def _legacy_detail_id(filing_id: str) -> int | None:
+    if not (filing_id.isascii() and filing_id.isdecimal()) or filing_id.startswith("0") or len(filing_id) > 19:
+        return None
+    value = int(filing_id)
+    return value if value <= 9_223_372_036_854_775_807 else None
+
+
+def _detail_date(value: str | None, stored: date | None = None) -> str:
+    if stored is not None:
+        return stored.isoformat()
+    parsed = parse_market_date(value)
+    return parsed.gregorian_date.isoformat() if parsed else ""
+
+
+def _detail_link(value: str | None) -> str:
+    from urllib.parse import urlsplit
+
+    from services.codal_symbol_analysis import official_url
+
+    try:
+        link = official_url(value)
+        if not link:
+            return ""
+        url = urlsplit(link)
+        path = url.path.lower()
+        if url.hostname in ("codal.ir", "www.codal.ir") and path in (
+            "/reports/decision.aspx", "/reports/attachment.aspx", "/downloadfile.aspx"
+        ):
+            return link
+        if url.hostname == "excel.codal.ir" and path.startswith("/service/"):
+            return link
+    except ValueError:
+        pass
+    return ""
+
+
+def _list_link(value: object) -> str:
+    """Use the detail allowlist, preserving existing safe relative list links."""
+    if not isinstance(value, str):
+        return ""
+    link = _detail_link(value)
+    if not link:
+        return ""
+    relative = value.strip()
+    return relative if relative.startswith("/") and not relative.startswith("//") else link
+
+
+@router.get("/filings/detail")
+async def exact_filing_detail(
+    id: str = Query(..., min_length=1, max_length=50),
+    source: Literal["local", "legacy", "auto"] = "auto",
+    session: AsyncSession = Depends(get_db_session),
+) -> ApiResponse[dict[str, Any]]:
+    """Read only the requested stored PK; retain exact legacy numeric bookmarks."""
+    from brsapi.models.codal import CodalAnnouncementModel
+    from models.codal import CodalReportModel
+
+    if id != id.strip() or not id.strip("0") or any(ord(char) < 32 or ord(char) == 127 for char in id):
+        raise HTTPException(status_code=422, detail="Invalid filing identifier")
+    legacy_id = _legacy_detail_id(id)
+    if source == "legacy" and legacy_id is None:
+        raise HTTPException(status_code=422, detail="Invalid legacy filing identifier")
+
+    local = legacy = None
+    try:
+        if source in ("local", "auto"):
+            local_model = CodalReportModel
+            local = (await session.execute(
+                select(local_model).options(load_only(
+                    local_model.id, local_model.symbol, local_model.company_name, local_model.summary,
+                    local_model.report_type, local_model.publish_date, local_model.audit_status,
+                    local_model.attachment_url,
+                )).where(local_model.id == id)
+            )).scalar_one_or_none()
+        if source in ("legacy", "auto") and legacy_id is not None:
+            legacy_model = CodalAnnouncementModel
+            legacy = (await session.execute(
+                select(legacy_model).options(load_only(
+                    legacy_model.id, legacy_model.symbol, legacy_model.company_name, legacy_model.title,
+                    legacy_model.code, legacy_model.gregorian_date, legacy_model.date_publish,
+                    legacy_model.time_publish, legacy_model.audit_status, legacy_model.link,
+                    legacy_model.link_pdf, legacy_model.link_excel, legacy_model.link_attachment,
+                )).where(legacy_model.id == legacy_id)
+            )).scalar_one_or_none()
+    except Exception as exc:
+        logger.warning("Exact Codal filing read unavailable: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Codal detail unavailable") from None
+
+    if local is not None and legacy is not None:
+        raise HTTPException(status_code=409, detail="Filing identifier is ambiguous; specify its source")
+    if local is not None:
+        return ApiResponse[dict[str, Any]](success=True, data={
+            "id": local.id, "source": "local", "symbol": local.symbol or "",
+            "company_name": local.company_name or "", "title": local.summary or local.report_type or "",
+            "date_publish": _detail_date(local.publish_date), "audit_status": local.audit_status or "",
+            "time_publish": "", "code": "", "summary": "", "link_attachment": _detail_link(local.attachment_url),
+        })
+    if legacy is not None:
+        return ApiResponse[dict[str, Any]](success=True, data={
+            "id": str(legacy.id), "source": "legacy", "symbol": legacy.symbol or "",
+            "company_name": legacy.company_name or "", "title": legacy.title or "", "code": legacy.code or "",
+            "date_publish": _detail_date(legacy.date_publish, legacy.gregorian_date),
+            "time_publish": legacy.time_publish or "", "audit_status": legacy.audit_status or "", "summary": "",
+            "link": _detail_link(legacy.link), "link_pdf": _detail_link(legacy.link_pdf),
+            "link_excel": _detail_link(legacy.link_excel),
+            "link_attachment": _detail_link(legacy.link_attachment),
+        })
+    raise HTTPException(status_code=404, detail="Filing not found")
 
 
 @router.get("/announcements")
@@ -830,7 +965,11 @@ async def download_announcement_attachment(
 #    routes above: /brsapi-search, /announcements, /import-bulk, ...) ─────────
 
 
-@router.post("/{instrument_id}")
+@router.post(
+    "/{instrument_id}",
+    dependencies=[Depends(require_roles("admin"))],
+    summary="Create canonical Codal disclosure (admin only)",
+)
 async def create_disclosure(
     instrument_id: str,
     body: CodalCreateRequest = Body(...),

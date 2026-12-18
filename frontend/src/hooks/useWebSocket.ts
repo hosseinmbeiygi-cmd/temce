@@ -74,6 +74,7 @@ export function useMarketWebSocket(symbols: string[]): UseMarketWebSocketReturn 
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastMessageAt, setLastMessageAt] = useState<number | null>(null);
+  const [now, setNow] = useState(() => Date.now());
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -86,19 +87,20 @@ export function useMarketWebSocket(symbols: string[]): UseMarketWebSocketReturn 
   // reset each time a fresh message arrives (lastMessageAt changes).
   useEffect(() => {
     if (!connected) return;
+    const current = Date.now();
     const remaining = lastMessageAt === null
       ? MARKET_WS_STALE_MS
-      : MARKET_WS_STALE_MS - (Date.now() - lastMessageAt);
+      : MARKET_WS_STALE_MS - (current - lastMessageAt);
     if (remaining <= 0) return; // already stale — no timer needed
     const id = setTimeout(() => {
       // Force a re-render so the stale flag reflects the new state.
-      setLastMessageAt((prev) => prev);
+      setNow(Date.now());
     }, remaining);
     return () => clearTimeout(id);
   }, [connected, lastMessageAt]);
 
   const stale =
-    connected && (lastMessageAt === null || Date.now() - lastMessageAt > MARKET_WS_STALE_MS);
+    connected && (lastMessageAt === null || now - lastMessageAt >= MARKET_WS_STALE_MS);
 
   // Keep the latest subscribed symbols available to socket handlers and send
   // subscribe/unsubscribe deltas when the caller changes the symbol list.
@@ -225,7 +227,9 @@ export function useMarketWebSocket(symbols: string[]): UseMarketWebSocketReturn 
             const updates: MarketPrice[] = Array.isArray(data) ? data : data.prices || [data];
             const accepted = updates.filter((update) => update.symbol);
             if (accepted.length === 0) return;
-            setLastMessageAt(Date.now());
+            const receivedAt = Date.now();
+            setLastMessageAt(receivedAt);
+            setNow(receivedAt);
             setPrices((prev) => {
               const next = new Map(prev);
               for (const update of accepted) {

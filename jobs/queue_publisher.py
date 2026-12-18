@@ -1,27 +1,4 @@
-"""Job Queue Publisher — pushes scheduled jobs into a Redis queue.
-
-Architecture
-------------
-With multiple FastAPI replicas under Docker Swarm every replica runs its own
-APScheduler, so the same job would fire N times.  The fix is to make the
-scheduler *only push* job messages into a shared Redis queue (``job:queue``)
-and let dedicated ``worker`` replicas consume + execute them exactly once
-(protected by the distributed lock in ``jobs.locking``).
-
-This module implements the producer side:
-
-    scheduler (cron fires)
-        └── JobQueuePublisher.publish(job_name, params)
-                └── LPUSH job:queue  {job_name, params, job_id, token, ...}
-
-The payload carries a shared auth token so a worker can verify the message
-really came from our scheduler (see ``jobs/queue_consumer.py``).
-
-Fallback
---------
-When Redis is unavailable (or ``JOB_QUEUE_ENABLED=false``) callers keep using
-the existing in-process ``job_dispatcher`` — see ``docs/job-queue.md``.
-"""
+"""Publish scheduled work to a Redis consumer-group stream."""
 
 from __future__ import annotations
 
@@ -38,7 +15,7 @@ logger = get_logger(__name__)
 
 
 class JobQueuePublisher:
-    """Publish job messages to a Redis-backed queue (``LPUSH``)."""
+    """Publish job messages to a Redis-backed job queue."""
 
     def __init__(
         self,
@@ -88,6 +65,8 @@ class JobQueuePublisher:
         job_name: str,
         params: dict[str, Any] | None = None,
         ttl: int | None = None,
+        *,
+        occurrence_id: str | None = None,
     ) -> str | None:
         """Push a job message onto the queue.
 
@@ -105,7 +84,7 @@ class JobQueuePublisher:
             "type": "job",
             "job_name": job_name,
             "params": params or {},
-            "job_id": new_id("job"),
+            "job_id": occurrence_id or new_id("job"),
             "token": self._token,
             "ttl": ttl or settings.job_queue_lock_ttl,
             "published_at": datetime.now(UTC).isoformat(),
@@ -113,7 +92,10 @@ class JobQueuePublisher:
         serialized = json.dumps(payload, ensure_ascii=False, default=str)
 
         try:
-            await client.lpush(self._queue_name, serialized)
+            if hasattr(client, "xadd"):
+                await client.xadd(f"{self._queue_name}:stream", {"payload": serialized})
+            else:
+                await client.lpush(self._queue_name, serialized)
             logger.info("Published job %s to %s (%s)", job_name, self._queue_name, payload["job_id"])
             return payload["job_id"]
         except Exception as e:  # noqa: BLE001 — queue must never crash the scheduler
@@ -126,7 +108,8 @@ class JobQueuePublisher:
         if client is None:
             return 0
         try:
-            return int(await client.llen(self._queue_name) or 0)
+            legacy = int(await client.llen(self._queue_name) or 0)
+            return legacy + (int(await client.xlen(f"{self._queue_name}:stream")) if hasattr(client, "xlen") else 0)
         except Exception:  # noqa: BLE001
             return 0
 

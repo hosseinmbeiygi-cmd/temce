@@ -18,6 +18,8 @@ interface Commodity {
   time: string;
 }
 
+const EMPTY_COMMODITIES: Commodity[] = [];
+
 const CATEGORIES = [
   { key: "all", label: "همه", icon: "🌐" },
   { key: "precious_metal", label: "فلزات گرانبها", icon: "💎" },
@@ -109,7 +111,7 @@ export default function CommoditiesMarketPage() {
     refetchInterval: 30_000,
   });
 
-  const filtered = data ?? [];
+  const filtered = data ?? EMPTY_COMMODITIES;
 
   const summary = useMemo(() => {
     const total = filtered.length;

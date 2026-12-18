@@ -27,6 +27,8 @@ interface MarketSummary {
   avg_change_pct: number;
 }
 
+const EMPTY_SNAPSHOTS: Snapshot[] = [];
+
 export default function MarketsPage() {
   const [tab, setTab] = useState<"overview" | "gainers" | "losers" | "active" | "sectors">("overview");
 
@@ -48,7 +50,7 @@ export default function MarketsPage() {
 
   const snapshots: Snapshot[] = (heatmapData && typeof heatmapData === "object" && "data" in heatmapData)
     ? extractArray((heatmapData as { data?: unknown }).data) as Snapshot[]
-    : [];
+    : EMPTY_SNAPSHOTS;
 
   // ── Batch sparkline data for top symbols ──
   const topSymbolsForSpark = useMemo(() => {

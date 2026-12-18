@@ -100,6 +100,8 @@ curl-cffi==0.16.3
     # via yfinance
 datetime==6.0
     # via finpy-tse
+defusedxml==0.7.1
+    # via -r requirements.txt
 et-xmlfile==2.0.0
     # via openpyxl
 executing==2.2.1
@@ -110,6 +112,10 @@ fastapi==0.165.0
     #   sentry-sdk
 finpy-tse==1.2.10
     # via -r requirements.txt
+feedparser==6.0.14
+    # via -r requirements.txt
+feedparser-sgmllib==2.1.0
+    # via feedparser
 frozenlist==1.8.0
     # via
     #   aiohttp
@@ -326,6 +332,8 @@ requests==2.34.2
 scipy==1.17.1
     # via -r requirements.txt
 sentry-sdk==2.70.0
+    # via -r requirements.txt
+segno==1.6.6
     # via -r requirements.txt
 six==1.17.0
     # via python-dateutil

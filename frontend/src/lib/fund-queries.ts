@@ -144,7 +144,7 @@ export const useFundNavHistory = (symbol: string) =>
   );
 
 export const useFundV2NavHistory = (symbol: string) =>
-  useFundQuery<{ points?: { date: string; nav_issue?: number | null; nav_redemption?: number | null; nav_statistical?: number | null }[]; freshness?: Freshness }>(
+  useFundQuery<{ points?: { date: string; nav_issue?: number | null; nav_redemption?: number | null; nav_statistical?: number | null }[]; freshness?: Freshness; status?: "available" | "missing" | "not_applicable" }>(
     ["funds", "v2", "nav", symbol],
     `/funds/v2/${enc(fundIdOf(symbol))}/nav-history`,
     { staleTime: 300_000 }

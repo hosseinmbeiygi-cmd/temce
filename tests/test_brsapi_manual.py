@@ -20,6 +20,17 @@
 import argparse
 import asyncio
 import os
+import sys
+from pathlib import Path
+
+# When executed as ``python tests/test_brsapi_manual.py`` Python puts only the
+# tests directory on sys.path.  Add the repository root so this documented
+# operator tool resolves the same packages as the application and pytest.
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 from dotenv import load_dotenv
 

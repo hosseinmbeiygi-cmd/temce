@@ -18,6 +18,7 @@ class CodalFinancialStatementModel(TimestampMixin, Base):
     )
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbol: Mapped[str] = mapped_column(String(50), index=True)
     report_type: Mapped[str | None] = mapped_column(String(20), index=True)
     report_date: Mapped[str | None] = mapped_column(String(20), index=True)

@@ -10,11 +10,9 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
-
 from apps.api.endpoints.data_admin import (
-    PIPELINE_REGISTRY,
     _FRESHNESS_COLUMNS,
+    PIPELINE_REGISTRY,
     _get_job_stats_24h,
     _get_last_job_runs,
     _get_recent_failures,
@@ -26,7 +24,6 @@ from apps.api.endpoints.data_admin import (
     data_sources,
     table_freshness,
 )
-
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
@@ -378,7 +375,13 @@ def test_data_sources_enriches_with_last_run():
     assert quotes_src["pipeline_status"] == "ok"
 
 
-def test_data_sources_marks_unknown_when_no_history():
+def test_data_sources_marks_scheduled_when_no_history():
+    """Registered/active jobs with no recorded run are 'scheduled', not 'unknown'.
+
+    'unknown' is reserved for jobs that are not registered at all (or whose
+    source is inactive); conflating the two hid daily-cron jobs that simply had
+    not fired yet since the last restart.
+    """
     result_obj = MagicMock()
     result_obj.fetchall.return_value = []
     session = AsyncMock()
@@ -388,7 +391,8 @@ def test_data_sources_marks_unknown_when_no_history():
 
     for src in resp.data["sources"]:
         if src["job_name"] != "BrsApi registry jobs":
-            assert src["pipeline_status"] == "unknown"
+            expected = "scheduled" if src.get("status") == "active" else "unknown"
+            assert src["pipeline_status"] == expected
             assert src["last_run"] is None
 
 
@@ -471,7 +475,7 @@ def test_all_model_modules_imported_in_init():
         # Check whether any ORM class from this module is in metadata.
         # We detect ORM classes by duck-typing for __tablename__.
         mod_tables = {
-            getattr(cls, "__tablename__")
+            cls.__tablename__
             for cls in vars(mod).values()
             if isinstance(cls, type) and hasattr(cls, "__tablename__")
         }

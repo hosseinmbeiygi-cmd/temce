@@ -9,6 +9,7 @@ endpoint-import tax on every test module that needs a real app.
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from typing import Any
 
 import pytest
@@ -45,7 +46,17 @@ def app() -> FastAPI:
     With ``scope=session`` that cost is paid exactly once.
     """
     from apps.api.app import create_app
-    return create_app()
+    application = create_app()
+
+    @asynccontextmanager
+    async def _unit_lifespan(_app: FastAPI):
+        # Unit tests may use ``TestClient(app)`` as a context manager.  The
+        # production lifespan starts DB/Redis workers; that belongs to the
+        # isolated integration suite, not the default unit suite.
+        yield
+
+    application.router.lifespan_context = _unit_lifespan
+    return application
 
 
 @pytest_asyncio.fixture

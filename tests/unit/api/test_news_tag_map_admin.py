@@ -22,6 +22,16 @@ from sqlalchemy import text
 _MARK = "test_mapadm"
 
 
+def _admin_context():
+    from product_platform.tenancy.context import TenantContext
+
+    return TenantContext(
+        tenant_id="tenant-test",
+        subject_id="admin-test",
+        roles=frozenset({"admin"}),
+    )
+
+
 def _engine():
     url = os.environ.get("DATABASE_URL") or ""
     if not url:
@@ -93,6 +103,7 @@ class TestMappingAdminDb:
                     {"resolved_type": "symbol", "resolved_id": str(target_id)},
                     session=session,
                     user={"sub": "admin-test"},
+                    context=_admin_context(),
                 )
                 assert resp.success and resp.data["match_type"] == "manual"
 
@@ -109,7 +120,12 @@ class TestMappingAdminDb:
 
             # fresh session: delete + audit
             async with maker() as session:
-                del_resp = await delete_mapping(marker, session=session, user={"sub": "admin-test"})
+                del_resp = await delete_mapping(
+                    marker,
+                    session=session,
+                    user={"sub": "admin-test"},
+                    context=_admin_context(),
+                )
                 assert del_resp.success and del_resp.data["deleted"] is True
                 gone = (
                     await session.execute(
@@ -143,13 +159,13 @@ class TestMappingAdminDb:
                 with pytest.raises(HTTPException) as exc:
                     await set_manual_mapping(
                         marker, {"resolved_type": "symbol", "resolved_id": "999999999"},
-                        session=session, user={"sub": "admin-test"},
+                        session=session, user={"sub": "admin-test"}, context=_admin_context(),
                     )
                 assert exc.value.status_code == 404
                 with pytest.raises(HTTPException) as exc2:
                     await set_manual_mapping(
                         marker, {"resolved_type": "bond", "resolved_id": "1"},
-                        session=session, user={"sub": "admin-test"},
+                        session=session, user={"sub": "admin-test"}, context=_admin_context(),
                     )
                 assert exc2.value.status_code == 422
                 await session.rollback()

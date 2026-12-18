@@ -1,16 +1,4 @@
-"""Unit tests for ``BrsApiSyncService._get_fund_symbols``.
-
-Covers:
-  - Only fund/ETF sector symbols are returned (stocks excluded)
-  - Insurance/pension sectors excluded even when they contain "صندوق"
-  - Arabic yeh/kaf normalised so same fund is never listed twice
-  - Curated ``BRSAPI_ETF_SYMBOLS`` list is merged when symbols exist in DB
-  - Curated entries NOT present in DB snapshots are dropped
-  - DB exception gracefully falls back to curated list
-  - Empty DB returns only curated symbols that happen to exist
-
-No network or real database — everything is mocked.
-"""
+"""NAV universe discovery and sector/name helper regressions."""
 
 from __future__ import annotations
 
@@ -29,225 +17,44 @@ from brsapi.services.sync_service import (
 # ── Helpers ────────────────────────────────────────────────────────────────
 
 
-def _make_session(rows: list[tuple[str]]) -> MagicMock:
-    """Create a mock ``AsyncSession`` that returns *rows* from ``session.execute``."""
+@pytest.mark.asyncio
+async def test_catalog_and_snapshot_candidates_must_pass_canonical_eligibility(monkeypatch):
     session = MagicMock()
-    result = MagicMock()
-    result.fetchall.return_value = rows
-    session.execute = AsyncMock(return_value=result)
-    return session
+    session.execute = AsyncMock(side_effect=[
+        iter([("CATALOG-FUND",), ("NO-ID",)]),
+        iter([("NEW-ETF",), ("NO-ID",), ("NOT-A-FUND",), ("",)]),
+    ])
+    eligibility = AsyncMock(return_value={"CATALOG-FUND", "NEW-ETF"})
+    monkeypatch.setattr("brsapi.nav_policy.fund_nav_symbols", eligibility)
+
+    result = await BrsApiSyncService()._get_fund_symbols(session)
+
+    assert result == ["CATALOG-FUND", "NEW-ETF"]
+    eligibility.assert_awaited_once_with(session, ["CATALOG-FUND", "NO-ID", "NEW-ETF", "NOT-A-FUND"])
 
 
-def _make_broken_session() -> MagicMock:
-    """Session whose ``execute`` always raises (simulates missing table, etc.)."""
+@pytest.mark.asyncio
+async def test_fund_discovery_uses_small_instrument_master_not_large_snapshots(monkeypatch):
     session = MagicMock()
-    session.execute = AsyncMock(side_effect=RuntimeError("table not found"))
-    return session
+    session.execute = AsyncMock(side_effect=[iter([("CATALOG-FUND",)]), iter([("MASTER-ETF",)])])
+    eligibility = AsyncMock(return_value={"CATALOG-FUND", "MASTER-ETF"})
+    monkeypatch.setattr("brsapi.nav_policy.fund_nav_symbols", eligibility)
 
+    result = await BrsApiSyncService()._get_fund_symbols(session)
 
-def _service() -> BrsApiSyncService:
-    return BrsApiSyncService(client=MagicMock(), session=MagicMock())
-
-
-# ── Tests ──────────────────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_returns_only_fund_sector_symbols():
-    """Symbols whose sector matches صندوق/fund/etf are returned."""
-    session = _make_session(
-        [
-            ("آگاس",),
-            ("سهامدار",),
-            ("horizon",),
-        ]
-    )
-    result = await _service()._get_fund_symbols(session)
-    assert "آگاس" in result
-    assert "سهامدار" in result
-    assert "horizon" in result
+    assert result == ["CATALOG-FUND", "MASTER-ETF"]
+    sql = str(session.execute.await_args_list[1].args[0])
+    assert "instrument_master" in sql
+    assert "brsapi_symbol_snapshots" not in sql
 
 
 @pytest.mark.asyncio
-async def test_excludes_insurance_pension_sectors():
-    """Insurance sectors containing 'بیمه' must be excluded even if sector also has 'صندوق'.
+async def test_discovery_unavailable_does_not_invent_funds():
+    from sqlalchemy.exc import SQLAlchemyError
 
-    The SQL ``WHERE`` clause uses ``~sector_col.ilike('%بیمه%')`` to drop
-    insurance/pension rows at the DB level.  Our mock can't evaluate SQL,
-    so we simulate what the DB would return *after* the filter is applied:
-    only genuine fund symbols come back.
-    """
-    # After the DB-level filter, only fund symbols remain:
-    session = _make_session(
-        [
-            ("صندوق_سهامی",),
-            ("صندوق_طلا",),
-            ("سهامدار",),
-        ]
-    )
-    result = await _service()._get_fund_symbols(session)
-    # All returned symbols must be present
-    assert "صندوق_سهامی" in result
-    assert "صندوق_طلا" in result
-    assert "سهامدار" in result
-    # Confirm no insurance symbol leaked in (the mock already simulates
-    # the filtered result, so this assertion documents the expectation)
-    assert all("بیمه" not in s for s in result), f"Insurance symbol leaked: {[s for s in result if 'بیمه' in s]}"
-
-
-@pytest.mark.asyncio
-async def test_arabic_persian_dedup():
-    """Same fund written with Arabic ي (U+064A) or Persian ی (U+06CC) appears only once."""
-    # Arabic yeh: بيدار  |  Persian yeh: بیدار
-    arabic = "بيدار"  # \u0628\u064a\u062f\u0627\u0631
-    persian = "بیدار"  # \u0628\u06cc\u062f\u0627\u0631
-
-    # DB returns the Persian form
-    session = _make_session([(persian,)])
-    # Curated list has the Arabic form (as it historically does)
-    with patch(
-        "brsapi.services.sync_service.BRSAPI_ETF_SYMBOLS",
-        [arabic, "some_other_fund"],
-    ):
-        result = await _service()._get_fund_symbols(session)
-
-    # Only one occurrence of بیدار should exist (not both forms)
-    normalized = [_normalize_persian(s) for s in result]
-    assert normalized.count(_normalize_persian(persian)) == 1, (
-        f"Fund appears {normalized.count(_normalize_persian(persian))} times — expected exactly 1"
-    )
-
-
-@pytest.mark.asyncio
-async def test_curated_list_filtered_to_known_symbols():
-    """Curated symbols NOT in DB snapshots are excluded."""
-    session = _make_session(
-        [
-            ("آگاس",),
-            ("سهامدار",),
-        ]
-    )
-    with patch(
-        "brsapi.services.sync_service.BRSAPI_ETF_SYMBOLS",
-        ["آگاس", "سهامدار", "نماد_خیالی_که_در_دیتابیس_نیست"],
-    ):
-        result = await _service()._get_fund_symbols(session)
-
-    assert "آگاس" in result
-    assert "سهامدار" in result
-    assert "نماد_خیالی_که_در_دیتابیس_نیست" not in result
-
-
-@pytest.mark.asyncio
-async def test_curated_list_supplements_db_results():
-    """Curated ETF symbols present in the DB (via sector query) are included.
-
-    The curated list acts as a union: symbols from BRSAPI_ETF_SYMBOLS that
-    also exist in the DB snapshot results are added to the output.  This
-    ensures newly-listed funds whose sector might be slightly different
-    still get synced as long as they appear in the snapshots table.
-    """
-    session = _make_session(
-        [
-            ("آگاس",),
-        ]
-    )
-    with patch(
-        "brsapi.services.sync_service.BRSAPI_ETF_SYMBOLS",
-        ["آگاس", "سهامدار"],
-    ):
-        result = await _service()._get_fund_symbols(session)
-
-    assert "آگاس" in result
-    # "سهامدار" is NOT in DB results → not in db_set → not in curated_known
-    assert "سهامدار" not in result, "Symbol only in curated list but not in DB should be excluded"
-
-
-@pytest.mark.asyncio
-async def test_curated_list_includes_symbol_also_in_db():
-    """A curated symbol that also appears in DB results is included."""
-    session = _make_session(
-        [
-            ("آگاس",),
-            ("سهامدار",),
-        ]
-    )
-    with patch(
-        "brsapi.services.sync_service.BRSAPI_ETF_SYMBOLS",
-        ["آگاس", "سهامدار"],
-    ):
-        result = await _service()._get_fund_symbols(session)
-
-    assert "آگاس" in result
-    assert "سهامدار" in result
-
-
-@pytest.mark.asyncio
-async def test_db_exception_falls_back_to_empty():
-    """If the DB query fails, the method should not crash and return an empty list
-    (no curated symbols match because the DB set is empty)."""
-    session = _make_broken_session()
-    result = await _service()._get_fund_symbols(session)
-    # No DB symbols → db_set is empty → curated list has nothing to match
-    assert result == []
-
-
-@pytest.mark.asyncio
-async def test_empty_db_returns_empty():
-    """When DB has no fund symbols and curated list has no match, result is empty."""
-    session = _make_session([])
-    with patch(
-        "brsapi.services.sync_service.BRSAPI_ETF_SYMBOLS",
-        ["some_symbol_not_in_db"],
-    ):
-        result = await _service()._get_fund_symbols(session)
-    assert result == []
-
-
-@pytest.mark.asyncio
-async def test_none_and_empty_symbols_filtered():
-    """None or empty-string symbols from DB are silently dropped."""
-    session = _make_session(
-        [
-            ("آگاس",),
-            (None,),
-            ("",),
-            ("   ",),
-            ("سهامدار",),
-        ]
-    )
-    result = await _service()._get_fund_symbols(session)
-    assert "" not in result
-    assert None not in result
-    # Whitespace-only is stripped to "" by _dedupe_symbols, which drops it
-    assert "آگاس" in result
-    assert "سهامدار" in result
-
-
-@pytest.mark.asyncio
-async def test_dedup_preserves_first_occurrence():
-    """When a symbol appears in both DB and curated lists, only the first
-    (DB-discovered) occurrence is kept, preserving order."""
-    session = _make_session(
-        [
-            ("نماد_اول",),
-            ("نماد_دوم",),
-        ]
-    )
-    with patch(
-        "brsapi.services.sync_service.BRSAPI_ETF_SYMBOLS",
-        ["نماد_اول", "نماد_دوم"],
-    ):
-        result = await _service()._get_fund_symbols(session)
-
-    # Both symbols should appear exactly once despite being in both sources
-    assert result.count("نماد_اول") == 1
-    assert result.count("نماد_دوم") == 1
-    # DB order preserved
-    assert result.index("نماد_اول") < result.index("نماد_دوم")
-
-
-# ── Helper unit tests ──────────────────────────────────────────────────────
+    session = MagicMock()
+    session.execute = AsyncMock(side_effect=SQLAlchemyError("catalog unavailable"))
+    assert await BrsApiSyncService()._get_fund_symbols(session) == []
 
 
 class TestNormalizePersian:
@@ -372,7 +179,7 @@ class TestFundSectorSqlCondition:
         result.fetchall.return_value = []
 
         async def execute(stmt, *args, **kwargs):
-            captured.setdefault("stmt", stmt)
+            captured["stmt"] = stmt
             return result
 
         session.execute = execute
@@ -381,7 +188,7 @@ class TestFundSectorSqlCondition:
             "brsapi.services.sync_service.fund_sector_sql_condition",
             wraps=fund_sector_sql_condition,
         ) as spy:
-            await _service()._get_fund_symbols(session)
+            await BrsApiSyncService()._get_fund_symbols(session)
 
         assert spy.called, "NAV symbol query must use the shared fund-sector condition"
         sql = str(

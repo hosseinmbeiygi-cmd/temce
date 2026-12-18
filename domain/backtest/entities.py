@@ -24,6 +24,7 @@ class BacktestRun(BaseEntity):
     win_rate: float = 0.0
     total_trades: int = 0
     status: str = "draft"
+    created_by: str | None = None
     parameters: dict[str, Any] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -44,6 +45,7 @@ class BacktestRun(BaseEntity):
         win_rate: float = 0.0,
         total_trades: int = 0,
         status: str = "draft",
+        created_by: str | None = None,
         parameters: dict[str, Any] | None = None,
         extra: dict[str, Any] | None = None,
         created_at: datetime | None = None,
@@ -64,6 +66,7 @@ class BacktestRun(BaseEntity):
         self.win_rate = win_rate
         self.total_trades = total_trades
         self.status = status
+        self.created_by = created_by
         self.parameters = parameters or {}
         self.extra = extra or {}
 

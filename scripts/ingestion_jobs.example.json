@@ -1,0 +1,5 @@
+[
+  {"script": "import_all_intraday_archives.py", "args": ["--preview"]},
+  {"script": "import_webmellat_archived_trades.py", "args": ["--preview"]},
+  {"script": "import_transactions_data.py", "args": ["--dry-run"]}
+]

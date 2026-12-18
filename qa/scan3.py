@@ -1,6 +1,7 @@
 import json
 import pathlib
 import sys
+
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
 from core.trading_constants import TRADING_DAYS_PER_YEAR_GLOBAL
 

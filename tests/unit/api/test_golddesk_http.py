@@ -31,6 +31,7 @@ from apps.api.dependencies import get_gold_live_service
 from apps.api.middleware import RateLimitMiddleware
 from core.config import settings as app_settings
 from core.rate_limit.limiter import RateLimiter
+from core.rate_limit.tokens import TokenBucket
 from core.security.saas import (
     TIERS,
     TieredTokenBucketLimiter,
@@ -165,9 +166,15 @@ class TestTierMiddlewareIntegration:
         # pro tier's 120 burst, so the coarse IP window would fire first and
         # this suite could not assert anything about the tier layer. Pin the
         # shipped default so the tier bucket is genuinely the binding limit.
+        # Freeze only the bucket clock: a long full-suite run must not refill
+        # tokens while this test is hammering the probe app.
+        import time
+
+        fixed_now = time.monotonic()
         with patch.object(app_settings, "provider_rate_limit_per_minute", 300), \
             patch("apps.api.middleware.get_rate_limiter", return_value=RateLimiter()), \
             patch("apps.api.middleware.get_tier_limiter", return_value=TieredTokenBucketLimiter()), \
+            patch.object(TokenBucket, "_now", return_value=fixed_now), \
             patch.object(app_settings, "environment", "development"):
             yield
 

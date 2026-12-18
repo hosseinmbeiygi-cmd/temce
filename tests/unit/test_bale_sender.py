@@ -50,6 +50,9 @@ class TestBaleSender:
             def raise_for_status(self) -> None:
                 return None
 
+            def json(self) -> dict:
+                return {"ok": True, "result": {"message_id": 1}}
+
         async def fake_post(url, json=None):
             posted["url"] = url
             posted["json"] = json
@@ -165,7 +168,7 @@ class TestDualChannelStates:
 
 def _delivery_row() -> SimpleNamespace:
     return SimpleNamespace(
-        id="ntf_1", user_id="usr_1", monitor_id="mon_1", severity="risk_warning",
+        id="ntf_1", user_id="usr_1", tenant_id=None, monitor_id="mon_1", severity="risk_warning",
         symbol="فولاد", title="t", body="b", created_at=datetime(2026, 11, 22, 12, 0, tzinfo=UTC),
         valid_until=None, telegram_state="queued", telegram_attempts=0, telegram_error=None,
         telegram_at=None, bale_state="queued", bale_attempts=0, bale_error=None, bale_at=None,
@@ -184,7 +187,7 @@ class TestDeliverPendingDualChannel:
         session = AsyncMock()
         result = MagicMock()
         result.scalars.return_value.all.return_value = [row]
-        result.scalar_one_or_none.return_value = _settings_row()
+        result.scalar_one_or_none.return_value = _settings_row().settings
         session.execute = AsyncMock(return_value=result)
         session.flush = AsyncMock()
         return session
@@ -213,13 +216,12 @@ class TestDeliverPendingDualChannel:
         assert stats["bale_accepted"] != 0 or stats["not_configured"] >= 0
 
     def test_telegram_delivers_even_when_bale_is_disabled(self):
-        """bale_enabled=False leaves the bale state untouched; telegram flows."""
+        """A disabled queued Bale message is not sent; Telegram still flows."""
         row = _delivery_row()
         session = self._session(row)
-        def prefs_row() -> SimpleNamespace:
-            return SimpleNamespace(settings=json.dumps(
-                EngineSettings(notifications=NotificationPrefs(
-                    telegram_enabled=True, bale_enabled=False)).to_dict()))
+        def prefs_row() -> str:
+            return json.dumps(EngineSettings(notifications=NotificationPrefs(
+                telegram_enabled=True, bale_enabled=False)).to_dict())
 
         session.execute = AsyncMock(return_value=SimpleNamespace(
             scalars=MagicMock(return_value=MagicMock(all=MagicMock(return_value=[row]))),
@@ -240,5 +242,6 @@ class TestDeliverPendingDualChannel:
 
         assert stats["accepted"] == 1
         assert row.telegram_state == "accepted"
-        assert row.bale_state == "queued"  # disabled channel: nothing changed
+        assert row.bale_state == "not_requested"
+        assert stats["bale_disabled"] == 1
         assert stats.get("bale_accepted", 0) == 0

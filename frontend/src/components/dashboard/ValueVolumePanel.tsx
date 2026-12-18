@@ -90,7 +90,7 @@ export default function ValueVolumePanel() {
           value={volumeM != null ? `${fmtInt(volumeM)} میلیون` : "—"}
           hint="میلیون سهم"
         />
-        <MiniMetric label="تعداد معاملات" value="—" hint="منبع داده متصل نیست" />
+        <MiniMetric label="تعداد معاملات" value="—" hint="در دسترس نیست" />
       </div>
       <div className="mt-5 grid gap-5 md:grid-cols-2">
         <Top5Table rows={top5Tse} market="tse" />

@@ -222,17 +222,6 @@ function Sparkline({ data, width = 120, height = 40, color = "#22c55e" }: { data
   );
 }
 
-function generateSparkline(seed: number, count = 30) {
-  let v = seed;
-  const out: number[] = [];
-  for (let i = 0; i < count; i++) {
-    v += (Math.random() - 0.48) * 0.05 * v;
-    v = Math.max(v, seed * 0.7);
-    out.push(v);
-  }
-  return out;
-}
-
 function deriveQuoteFromProfile(p: CompanyProfile): QuoteData {
   const close = p.price_close ?? p.price_last ?? 0;
   const yesterday = p.price_yesterday ?? close;
@@ -262,7 +251,7 @@ export default function SymbolPage() {
 
   const [tab, setTab] = useState<TabKey>("overview");
   const [profile, setProfile] = useState<CompanyProfile | null>(null);
-  const [quote, setQuote] = useState<QuoteData | null>(null);
+  const [quote] = useState<QuoteData | null>(null);
   const [codal, setCodal] = useState<CodalReport[]>([]);
   const [brsapiCodal, setBrsapiCodal] = useState<BrsapiCodalItem[]>([]);
   const [signals, setSignals] = useState<SignalItem[]>([]);
@@ -330,10 +319,11 @@ export default function SymbolPage() {
   const displayState = profile?.state;
 
   const sparkData = useMemo(() => {
-    if (sparkHistory.length > 0) return sparkHistory;
-    // Fallback to generated data if no real data available
-    return displayQuote ? generateSparkline(displayQuote.price_close, 40) : [];
-  }, [sparkHistory, displayQuote?.price_close]);
+    // Only real OHLCV closes from /market/history are drawn. When that request
+    // fails or returns nothing, Sparkline renders nothing instead of inventing a
+    // plausible-looking random walk from the current price.
+    return sparkHistory;
+  }, [sparkHistory]);
   const pct = displayQuote ? formatPct(displayQuote.price_change_pct) : { text: "—", color: "text-surface-500" };
 
   if (loading) {
@@ -415,7 +405,7 @@ export default function SymbolPage() {
         {tab === "prebuy" && <PreBuyTab symbol={decodedSymbol} />}
         {tab === "price" && (displayQuote ? <PriceTab symbol={decodedSymbol} quote={displayQuote} /> : <EmptyTab message="داده‌های قیمتی برای نمایش وجود ندارد" />)}
         {tab === "codal" && <CodalTab codal={codal} brsapiCodal={brsapiCodal} symbol={decodedSymbol} />}
-        {tab === "fundamental" && <FundamentalTab financials={financials} dividends={dividends} profile={profile} />}
+        {tab === "fundamental" && <FundamentalTab financials={financials} dividends={dividends} />}
         {tab === "signals" && <SignalsTab signals={signals} symbol={decodedSymbol} />}
         {tab === "news" && <NewsTab news={news} symbol={decodedSymbol} />}
         {tab === "holders" && <HoldersTab holders={holders} insider={insider} />}
@@ -1173,7 +1163,7 @@ function CodalTab({ codal, brsapiCodal, symbol }: { codal: CodalReport[]; brsapi
 }
 
 // ------ Fundamental Tab ---------------------------------------------------------------------------------------------------------------------------
-function FundamentalTab({ financials, dividends, profile }: { financials: FinancialQuarter[]; dividends: DividendRecord[]; profile: CompanyProfile | null }) {
+function FundamentalTab({ financials, dividends }: { financials: FinancialQuarter[]; dividends: DividendRecord[] }) {
   return (
     <div className="space-y-5">
       {financials.length > 0 && (
@@ -1375,7 +1365,6 @@ function TradesTab({ trades, symbol }: { trades: IntradayTrade[]; symbol: string
   const totalVolume = trades.reduce((s, t) => s + (t.volume || 0), 0);
   const totalValue = trades.reduce((s, t) => s + (t.price * t.volume || 0), 0);
   const canceledCount = trades.filter(t => t.canceled).length;
-  const avgPrice = trades.length > 0 ? trades.reduce((s, t) => s + t.price, 0) / trades.length : 0;
 
   return (
     <div className="space-y-4">

@@ -178,6 +178,25 @@ class TestCreateAlert:
         svc.session.add.assert_called_once()
         svc.session.flush.assert_called_once()
 
+    async def test_enabled_flag_is_honored_not_silently_dropped(self):
+        svc = _make_service()
+        svc.session.add = MagicMock()
+        svc.session.flush = AsyncMock()
+
+        result = await svc.create_alert(
+            user_id="user_001",
+            instrument_id="inst_001",
+            symbol="فولاد",
+            alert_type="price_above",
+            condition={},
+            channels=["console"],
+            description="",
+            enabled=False,
+        )
+        assert result.success
+        alert = svc.session.add.call_args[0][0]
+        assert alert.enabled is False
+
     async def test_create_generates_id(self):
         svc = _make_service()
         svc.session.add = MagicMock()
@@ -663,9 +682,11 @@ class TestDeliverNotification:
 
         orphan = _make_alert_model(id="alr_orphan", user_id=None)
         garbled = _make_alert_model(id="alr_garbled", user_id="user_001", symbol="?????")
+        arabic_mark = _make_alert_model(id="alr_arabic", user_id="user_001", symbol="؟؟؟")
         owned = _make_alert_model(id="alr_owned", user_id="user_001")
         assert quarantine_reason(orphan) == "no_owner"
         assert quarantine_reason(garbled) == "unrecoverable_symbol"
+        assert quarantine_reason(arabic_mark) == "unrecoverable_symbol"
         assert quarantine_reason(owned) is None
 
         session = AsyncMock()
@@ -693,43 +714,47 @@ class TestDeliverNotification:
 
     async def test_telegram_failure_is_failed_not_delivered(self):
         svc = _make_service()
-        with patch("integrations.notifications.telegram_sender.TelegramSender") as MockSender:
+        with patch.object(svc, "_owner_chat_id", new=AsyncMock(return_value="555000111")), \
+             patch("integrations.notifications.telegram_sender.TelegramSender") as MockSender:
             mock_sender = AsyncMock()
             mock_sender.send.return_value = Result.fail("HTTP 500")
             MockSender.return_value = mock_sender
-            statuses = await svc._deliver_by_channel("m", ["telegram", "console"])
-            delivered = await svc._deliver_notification("m", ["telegram", "console"])
+            statuses = await svc._deliver_by_channel("m", ["telegram", "console"], user_id="owner")
+            delivered = await svc._deliver_notification("m", ["telegram", "console"], user_id="owner")
         assert statuses == {"telegram": "failed", "console": "not_configured"}
         assert delivered is False
 
     async def test_telegram_not_configured_status(self):
         svc = _make_service()
-        with patch("integrations.notifications.telegram_sender.TelegramSender") as MockSender:
+        with patch.object(svc, "_owner_chat_id", new=AsyncMock(return_value="555000111")), \
+             patch("integrations.notifications.telegram_sender.TelegramSender") as MockSender:
             mock_sender = AsyncMock()
             mock_sender.send.return_value = Result.fail("Telegram bot token or chat ID not configured")
             MockSender.return_value = mock_sender
-            statuses = await svc._deliver_by_channel("m", ["telegram"])
+            statuses = await svc._deliver_by_channel("m", ["telegram"], user_id="owner")
         assert statuses == {"telegram": "not_configured"}
 
     async def test_duplicate_channel_sends_once(self):
         svc = _make_service()
-        with patch("integrations.notifications.telegram_sender.TelegramSender") as MockSender:
+        with patch.object(svc, "_owner_chat_id", new=AsyncMock(return_value="555000111")), \
+             patch("integrations.notifications.telegram_sender.TelegramSender") as MockSender:
             mock_sender = AsyncMock()
             mock_sender.send.return_value = Result.ok(True)
             MockSender.return_value = mock_sender
-            delivered = await svc._deliver_notification("m", ["telegram", "telegram"])
+            delivered = await svc._deliver_notification("m", ["telegram", "telegram"], user_id="owner")
         assert delivered is True
         mock_sender.send.assert_awaited_once()
 
     async def test_raised_exception_with_token_is_redacted_in_logs(self):
         token = "987654321:ZZsecretTOKENvalue_abcdefghijkl"
         svc = _make_service()
-        with patch("integrations.notifications.telegram_sender.TelegramSender") as MockSender, \
+        with patch.object(svc, "_owner_chat_id", new=AsyncMock(return_value="555000111")), \
+                patch("integrations.notifications.telegram_sender.TelegramSender") as MockSender, \
                 patch("services.alert_service.logger") as mock_logger:
             mock_sender = AsyncMock()
             mock_sender.send.side_effect = RuntimeError(f"boom https://api.telegram.org/bot{token}/sendMessage")
             MockSender.return_value = mock_sender
-            statuses = await svc._deliver_by_channel("m", ["telegram"])
+            statuses = await svc._deliver_by_channel("m", ["telegram"], user_id="owner")
         assert statuses == {"telegram": "failed"}
         logged = repr(mock_logger.mock_calls)
         assert mock_logger.error.called
@@ -742,13 +767,42 @@ class TestDeliverNotification:
 
     async def test_telegram_channel_uses_telegram_sender(self):
         svc = _make_service()
-        with patch("integrations.notifications.telegram_sender.TelegramSender") as MockSender:
+        with patch.object(svc, "_owner_chat_id", new=AsyncMock(return_value="555000111")), \
+             patch("integrations.notifications.telegram_sender.TelegramSender") as MockSender:
             mock_sender = AsyncMock()
             mock_sender.send.return_value = Result.ok(True)
             MockSender.return_value = mock_sender
-            delivered = await svc._deliver_notification("Test message", ["telegram"])
+            delivered = await svc._deliver_notification("Test message", ["telegram"], user_id="owner")
         assert delivered is True
         mock_sender.send.assert_awaited_once_with("Test message")
+
+    async def test_telegram_uses_the_alert_owner_chat_not_the_global_one(self):
+        svc = _make_service()
+        with patch.object(svc, "_owner_chat_id", new=AsyncMock(return_value="555000111")), \
+                patch("integrations.notifications.telegram_sender.TelegramSender") as MockSender:
+            mock_sender = AsyncMock()
+            mock_sender.send.return_value = Result.ok(True)
+            MockSender.return_value = mock_sender
+            statuses = await svc._deliver_by_channel("m", ["telegram"], user_id="usr_owner")
+        assert statuses == {"telegram": "delivered"}
+        assert MockSender.call_args.kwargs["chat_id"] == "555000111"
+
+    async def test_telegram_without_a_linked_owner_chat_is_never_sent_to_the_global_chat(self):
+        svc = _make_service()
+        with patch.object(svc, "_owner_chat_id", new=AsyncMock(return_value=None)), \
+                patch("integrations.notifications.telegram_sender.TelegramSender") as MockSender:
+            statuses = await svc._deliver_by_channel("m", ["telegram"], user_id="usr_owner")
+        assert statuses == {"telegram": "not_configured"}
+        MockSender.assert_not_called()  # the global chat_id fallback would leak other users' alerts
+
+    async def test_ownerless_alert_never_creates_a_chat_sender(self):
+        svc = _make_service()
+        with patch("integrations.notifications.telegram_sender.TelegramSender") as telegram, \
+             patch("integrations.notifications.bale_sender.BaleSender") as bale:
+            statuses = await svc._deliver_by_channel("private alert", ["telegram", "bale"])
+        assert statuses == {"telegram": "not_configured", "bale": "not_configured"}
+        telegram.assert_not_called()
+        bale.assert_not_called()
 
 
 # ════════════════════════════════════════════════════════════════

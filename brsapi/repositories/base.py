@@ -368,12 +368,15 @@ class BulkUpsertRepository(Generic[T]):
         table_name = self.model_class.__table__.name
         if not _SAFE_IDENTIFIER.fullmatch(table_name):
             raise ValueError(f"Invalid model table identifier: {table_name!r}")
-        cols = list(records[0].keys())
+        # Provider payloads may omit optional fields on some instruments (for
+        # example, AllSymbols types 1 and 4 do not expose the same valuation
+        # fields).  Build one stable union of columns and bind missing values
+        # as NULL so a heterogeneous provider batch remains atomic. Unknown
+        # columns still fail through _quote_model_identifier below.
+        cols = list(dict.fromkeys(key for record in records for key in record))
         if not cols:
             raise ValueError("bulk_insert requires at least one column")
-        expected_keys = frozenset(cols)
-        if any(frozenset(record.keys()) != expected_keys for record in records[1:]):
-            raise ValueError("All bulk_insert records must contain the same columns")
+        records = [{column: record.get(column) for column in cols} for record in records]
         quoted_cols = [_quote_model_identifier(self.model_class, col) for col in cols]
         cols_str = ", ".join(quoted_cols)
         placeholders = ", ".join([f":{c}" for c in cols])
@@ -456,6 +459,46 @@ class BulkUpsertRepository(Generic[T]):
             rc = result.rowcount  # type: ignore[attr-defined]  # CursorResult only; Result protocol omits it
         except (AttributeError, NotImplementedError) as exc:
             logger.debug("delete_where: driver did not report rowcount for %s: %s", table_name, exc)
+            return 0
+        return rc if isinstance(rc, int) and rc >= 0 else 0
+
+    async def delete_where_all(self, filters: dict[str, Any]) -> int:
+        """Delete one logical slice matched by all supplied column values.
+
+        A refresh may need more than one scope key (for example a symbol and
+        its candlestick type).  The predicates are deliberately combined with
+        ``AND``; sequential single-column deletes would have ``OR`` semantics
+        and could remove unrelated rows.  Empty filters are rejected so a
+        caller can never accidentally turn a scoped replace into a table-wide
+        delete.
+        """
+        if not isinstance(filters, dict) or not filters:
+            raise ValueError("delete_where_all requires at least one filter")
+
+        table_name = self.model_class.__table__.name
+        if not _SAFE_IDENTIFIER.fullmatch(table_name):
+            raise ValueError(f"Invalid model table identifier: {table_name!r}")
+
+        predicates: list[str] = []
+        params: dict[str, Any] = {}
+        for index, (column, value) in enumerate(filters.items()):
+            quoted_column = _quote_model_identifier(self.model_class, column)
+            if value is None:
+                predicates.append(f"{quoted_column} IS NULL")
+            else:
+                param_name = f"filter_{index}"
+                predicates.append(f"{quoted_column} = :{param_name}")
+                params[param_name] = value
+
+        result = await self.session.execute(
+            text(f'DELETE FROM "{table_name}" WHERE ' + " AND ".join(predicates)),
+            params,
+        )
+        await self.session.flush()
+        try:
+            rc = result.rowcount  # type: ignore[attr-defined]
+        except (AttributeError, NotImplementedError) as exc:
+            logger.debug("delete_where_all: driver did not report rowcount for %s: %s", table_name, exc)
             return 0
         return rc if isinstance(rc, int) and rc >= 0 else 0
 

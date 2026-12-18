@@ -65,7 +65,8 @@ class TestAdjustedPriceReaderRangeQuery:
         from services.adjusted_price_reader import RAW_SOURCE, build_range_query
 
         sql = build_range_query(RAW_SOURCE, adjusted=False)
-        assert "FROM daily_history d" in sql
+        assert "FROM brsapi_historical_daily d" in sql
+        assert "jalali_to_gregorian(d.date) BETWEEN :start AND :end" in sql
         assert "_adj" not in sql
 
     def test_unknown_source_is_a_programming_error(self):

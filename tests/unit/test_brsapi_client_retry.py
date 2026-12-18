@@ -11,7 +11,9 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from brsapi.budget import BrsApiBudgetGovernor
 from brsapi.client import BrsApiClient
+from brsapi.rate_limiter import RateLimiter
 
 
 @pytest.fixture(autouse=True)
@@ -61,7 +63,14 @@ class _FakeEndpoints:
 
 def _make_client() -> BrsApiClient:
     """Build a client with a started (mocked) httpx session."""
-    client = BrsApiClient(api_key="test", base_url="http://test.local")
+    limiter = RateLimiter(daily_limit=100, five_min_limit=100, fail_fast=True)
+    governor = BrsApiBudgetGovernor(rate_limiter=limiter, persist=False)
+    client = BrsApiClient(
+        api_key="test",
+        base_url="http://test.local",
+        rate_limiter=limiter,
+        budget_governor=governor,
+    )
     client._client = AsyncMock()
     client._max_retries = 3
     return client
@@ -118,9 +127,11 @@ async def test_502_exhausted_logs_full_attempt_count_and_skips_last_sleep(caplog
         result = await client.fetch(_FakeEndpoints.endpoint())
 
     assert result.success is False
-    # 1 attempt + 3 retries: sleep only *between* attempts (3x), never after
-    # the final failure where the caller gets the result immediately.
-    assert sleep_mock.await_count == 3
+    # Three network retry backoffs. The shared budget may also wait for
+    # dispatch spacing before those attempts because this test mocks sleep.
+    retry_backoffs = [call.args[0] for call in sleep_mock.await_args_list if call.args[0] > 1]
+    assert len(retry_backoffs) == 3
+    assert client._client.get.await_count == 4
     assert "attempt 4/4" in caplog.text
 
 

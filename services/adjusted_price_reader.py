@@ -48,7 +48,7 @@ from core.logging import get_logger
 logger = get_logger(__name__)
 
 ADJUSTED_VIEW = "vw_daily_history_adjusted"
-RAW_SOURCE = "daily_history"
+RAW_SOURCE = "brsapi_historical_daily"
 
 
 class AdjustedPriceSourceUnavailable(RuntimeError):
@@ -68,7 +68,7 @@ class AdjustedPriceSourceUnavailable(RuntimeError):
 _view_available: bool | None = None
 
 # Adjusted mode reads the view (true trade date in both calendars + factor);
-# raw mode stays byte-for-byte the pre-0108 loader. Both alias the price
+# raw mode keeps unadjusted prices but uses the same true trade date. Both alias the price
 # columns back to the raw names so ``build_candles`` is source-agnostic and
 # both return 8 columns in the same order.
 _ADJUSTED_CANDLE_SQL = """
@@ -84,12 +84,13 @@ LIMIT :lim
 """
 
 _RAW_CANDLE_SQL = """
-SELECT d.trade_date, NULL AS trade_date_shamsi,
+SELECT jalali_to_gregorian(d.date) AS trade_date, d.date AS trade_date_shamsi,
        d.price_first, d.price_max, d.price_min, d.price_last,
        d.trade_volume, d.trade_value
-FROM daily_history d
+FROM brsapi_historical_daily d
 WHERE d.symbol = :sym AND d.price_last IS NOT NULL
-ORDER BY d.trade_date DESC
+  AND jalali_to_gregorian(d.date) IS NOT NULL
+ORDER BY d.date DESC
 LIMIT :lim
 """
 
@@ -216,6 +217,7 @@ async def load_daily_candles_range(
     end: str | date,
     *,
     adjusted: bool | None = None,
+    require_complete_ohlc: bool = False,
 ) -> list[dict[str, Any]]:
     """OHLCV candles for one symbol over a date range, corporate-action adjusted by default.
 
@@ -244,6 +246,17 @@ async def load_daily_candles_range(
 
     sql = build_range_query(source, use_adjusted)
     rows = (await session.execute(text(sql), {"sym": symbol, "start": _to_date(start), "end": _to_date(end)})).fetchall()
+    if require_complete_ohlc:
+        import math
+
+        def valid(row):
+            try:
+                op, hi, lo, cl = (float(row[k]) for k in (2, 3, 4, 5))
+                return bool(row[0]) and all(math.isfinite(x) and x > 0 for x in (op, hi, lo, cl)) and lo <= min(op, cl) <= max(op, cl) <= hi
+            except (TypeError, ValueError, OverflowError):
+                return False
+        if any(not valid(r) for r in rows) or len({r[0] for r in rows}) != len(rows):
+            raise ValueError("Adjusted backtest candles are incomplete or ambiguous")
     return build_candles(rows)
 
 
@@ -257,19 +270,27 @@ def build_range_query(source: str, adjusted: bool) -> str:
         FROM vw_daily_history_adjusted d
         WHERE d.symbol = :sym
           AND d.price_last IS NOT NULL
+          AND d.price_first_adj > 0
+          AND d.price_max_adj > 0
+          AND d.price_min_adj > 0
+          AND d.price_last_adj > 0
           AND d.trade_date_shamsi IS NOT NULL
           AND d.trade_date >= :start AND d.trade_date <= :end
-        ORDER BY d.trade_date ASC
+        ORDER BY d.trade_date DESC
         """
     elif not adjusted and source == RAW_SOURCE:
         return """
-        SELECT d.trade_date, NULL AS trade_date_shamsi,
+        SELECT jalali_to_gregorian(d.date) AS trade_date, d.date AS trade_date_shamsi,
                d.price_first, d.price_max, d.price_min, d.price_last,
                d.trade_volume, d.trade_value
-        FROM daily_history d
+        FROM brsapi_historical_daily d
         WHERE d.symbol = :sym AND d.price_last IS NOT NULL
-          AND d.trade_date >= :start AND d.trade_date <= :end
-        ORDER BY d.trade_date ASC
+          AND d.price_first > 0
+          AND d.price_max > 0
+          AND d.price_min > 0
+          AND d.price_last > 0
+          AND jalali_to_gregorian(d.date) BETWEEN :start AND :end
+        ORDER BY d.date DESC
         """
     else:
         raise ValueError(f"no candle query for source={source!r} adjusted={adjusted}")

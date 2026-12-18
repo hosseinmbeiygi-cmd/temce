@@ -11,11 +11,12 @@ If these tests fail, the write-time validation or the default cooldown regressed
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from services.alert_service import AlertService
+from services.alert_service import AlertService, validate_condition
 
 
 def _mock_session(alerts: list[MagicMock]) -> MagicMock:
@@ -48,8 +49,11 @@ def _fake_alert(condition: dict) -> MagicMock:
         {"field": "price", "operator": "gtt", "threshold": 100},  # unknown operator
         {"field": "price", "operator": "gte", "threshold": "abc"},  # non-numeric threshold
         {"field": "no_such_field", "operator": "gte", "threshold": 1},  # unknown field
+        {"field": "price", "operator": "gte", "threshold": 0},  # always-on price rule
+        {"field": "volume", "operator": "gte", "threshold": -1},  # always-on volume rule
+        {"field": "rsi", "operator": "gte", "threshold": 101},  # outside RSI domain
     ],
-    ids=["bad_operator", "bad_threshold", "bad_field"],
+    ids=["bad_operator", "bad_threshold", "bad_field", "non_positive_price", "non_positive_volume", "rsi_out_of_range"],
 )
 async def test_create_alert_rejects_invalid_condition(bad_condition):
     """create_alert must refuse a condition it could never evaluate correctly."""
@@ -60,6 +64,18 @@ async def test_create_alert_rejects_invalid_condition(bad_condition):
         channels=["telegram"], description="",
     )
     assert not result.success
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("threshold", [0, 100])
+async def test_create_alert_accepts_inclusive_rsi_boundaries(threshold):
+    svc = AlertService(_mock_session([]))
+    result = await svc.create_alert(
+        user_id="usr_demo", instrument_id="", symbol="فولاد",
+        alert_type="rsi_overbought", condition={"field": "rsi", "operator": "gte", "threshold": threshold},
+        channels=["telegram"], description="",
+    )
+    assert result.success
 
 
 @pytest.mark.asyncio
@@ -104,6 +120,63 @@ async def test_create_alert_still_accepts_empty_condition():
         channels=["telegram"], description="",
     )
     assert result.success
+
+
+@pytest.mark.asyncio
+async def test_legacy_empty_condition_is_inert():
+    alert = _fake_alert({})
+    svc = AlertService(_mock_session([alert]))
+    with patch.object(svc, "_deliver_by_channel", AsyncMock()) as delivery:
+        assert await svc.evaluate_and_trigger("", alert.symbol, "price", 5200.0) == []
+    delivery.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("condition", [
+    {"field": "price", "operator": "gte"},
+    {"field": "price", "threshold": -1},
+    {"field": "price", "threshold": True},
+    {"threshold": 100, "operator": []},
+])
+async def test_invalid_legacy_rule_never_triggers(condition):
+    alert = _fake_alert(condition)
+    service = AlertService(_mock_session([alert]))
+    with patch.object(service, "_deliver_by_channel", AsyncMock()) as delivery:
+        assert await service.evaluate_and_trigger("", alert.symbol, "price", 5200.0) == []
+    delivery.assert_not_awaited()
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf"), 10 ** 400])
+def test_nonfinite_cooldown_and_threshold_rejected(value):
+    assert validate_condition({"cooldown_minutes": value}) is not None
+    assert validate_condition({"threshold": value}) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field,value", [("price", float("inf")), ("price", 0), ("rsi", 101)])
+async def test_invalid_live_sample_is_rejected_before_fetching_alerts(field, value):
+    session = _mock_session([])
+    assert await AlertService(session).evaluate_and_trigger("", "TEST", field, value) == []
+    session.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_legacy_missing_field_means_price_only():
+    alert = _fake_alert({"threshold": 100})
+    service = AlertService(_mock_session([alert]))
+    with patch.object(service, "_deliver_by_channel", AsyncMock()) as delivery:
+        assert await service.evaluate_and_trigger("", alert.symbol, "volume", 150) == []
+    delivery.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_last_triggered_with_negative_offset_is_compared_in_utc():
+    alert = _fake_alert({"field": "price", "threshold": 100})
+    alert.last_triggered = (datetime.now(UTC) - timedelta(minutes=5)).astimezone(timezone(-timedelta(hours=5)))
+    service = AlertService(_mock_session([alert]))
+    with patch.object(service, "_deliver_by_channel", AsyncMock()) as delivery:
+        assert await service.evaluate_and_trigger("", alert.symbol, "price", 150) == []
+    delivery.assert_not_awaited()
 
 
 @pytest.mark.asyncio

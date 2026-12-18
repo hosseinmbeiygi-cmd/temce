@@ -36,6 +36,8 @@ interface ScreenerResponse {
   total: number;
 }
 
+const EMPTY_SCREENED_ITEMS: ScreenedItem[] = [];
+
 // ── Helpers ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 function formatPrice(v: number): string {
@@ -182,7 +184,7 @@ export default function ScreenerPage() {
     refetchInterval: 120_000,
   });
 
-  const items = rawData?.items ?? [];
+  const items = rawData?.items ?? EMPTY_SCREENED_ITEMS;
 
   // ── Sparklines ──
   const sparkQuery = useMemo(() => {
@@ -474,7 +476,6 @@ export default function ScreenerPage() {
 
                 {/* Alert + Arrow */}
                 <div className="mr-auto flex items-center gap-2 shrink-0">
-                  {/* eslint-disable-next-line jsx-a11y/click-events-have-key-events */}
                   <div onClick={(e) => e.preventDefault()}>
                     <AddAlertButton symbol={item.symbol} market={item.market ?? ""} entry={item.last_price || undefined} compact />
                   </div>

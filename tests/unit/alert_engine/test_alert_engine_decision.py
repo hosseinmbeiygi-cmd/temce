@@ -81,6 +81,14 @@ def test_stale_or_missing_critical_data_blocks_entry_and_says_why() -> None:
     assert rec["state"] != "insufficient_data" and any("official_nav" in x for x in rec["missing"])
 
 
+def test_unhealed_data_gap_suspends_signal_even_when_snapshots_look_fresh() -> None:
+    rec = decision.build(ctx(data_gap_suspended=True, data_gap_reason="historical catch-up pending"))
+
+    assert rec["state"] == "insufficient_data"
+    assert rec["entry"] is None
+    assert "historical catch-up pending" in rec["reasons"][0]
+
+
 def test_conditional_entry_requires_every_condition_and_is_labelled_paper() -> None:
     rec = decision.build(ctx())
     assert rec["state"] == "conditional_entry" and rec["mode"] == "paper"

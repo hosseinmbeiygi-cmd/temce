@@ -1,12 +1,11 @@
-"""Unit tests for the BrsApi global quota (1,000 req / 5 min, 4,000 req / day).
+"""Unit tests for the BrsApi global quota (1,000 req / 5 min, 5,000 req / day).
 
-The user's BrsApi package allows at most:
+The app quota policy allows at most:
   - 1,000 requests per sliding 5-minute window
-  - ~5,000 requests per calendar day (Tehran time) — above that the key is
-    blocked. The limiter default of 4,000/day keeps a safety margin.
+  - 5,000 requests per calendar day (Tehran time).
 
 ``RateLimiter`` must enforce both for every request, including the ones made
-through ``HistoryFetchService`` (direct ``requests`` calls).
+through ``HistoryFetchService`` via the shared ``BrsApiClient``.
 """
 
 from __future__ import annotations
@@ -17,9 +16,8 @@ from brsapi.rate_limiter import DEFAULT_GLOBAL_5MIN_LIMIT, DEFAULT_GLOBAL_DAILY_
 
 
 def test_default_limits_match_quota() -> None:
-    # Daily default is deliberately BELOW the real plan cap (~5,000/day) so
-    # the limiter never lets the key get itself blocked.
-    assert DEFAULT_GLOBAL_DAILY_LIMIT == 4_000
+    # The local daily ceiling does not override stricter provider quotas.
+    assert DEFAULT_GLOBAL_DAILY_LIMIT == 5_000
     assert DEFAULT_GLOBAL_5MIN_LIMIT == 1_000
 
 
@@ -63,15 +61,15 @@ async def test_singleton_defaults_match_config() -> None:
     assert limiter._five_min_limit == brsapi_settings.global_5min_limit
 
 
-def test_history_fetch_service_uses_budget_governor() -> None:
+def test_history_fetch_service_uses_shared_budgeted_client() -> None:
     import inspect
 
     import brsapi.services.history_fetch_service as hfs
 
     src = inspect.getsource(hfs)
-    assert "get_budget_governor" in src, "HistoryFetchService bypasses the budget governor!"
-    assert "await get_budget_governor().acquire(" in src, \
-        "HistoryFetchService fetch methods must acquire() before calling the API!"
+    assert "BrsApiClient" in src, "HistoryFetchService bypasses the central client!"
+    assert "await client.fetch(" in src, "HistoryFetchService must use the shared fetch path!"
+    assert "requests.get(" not in src, "HistoryFetchService must not bypass the client!"
 
 
 @pytest.mark.asyncio

@@ -14,7 +14,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from apps.api.app import app
-from apps.api.dependencies import get_current_user, get_db_session
+from apps.api.dependencies import get_current_user, get_db_session, get_tenant_context
+from product_platform.tenancy.context import TenantContext
 
 MOCK_USER = {"sub": "u-1", "username": "tester", "roles": ["user"], "jti": "x", "exp": 9_999_999_999}
 
@@ -39,6 +40,9 @@ def client() -> TestClient:
 
     app.dependency_overrides[get_db_session] = _session
     app.dependency_overrides[get_current_user] = lambda: MOCK_USER
+    app.dependency_overrides[get_tenant_context] = lambda: TenantContext(
+        "tenant-risk-test", "u-1", frozenset({"user"})
+    )
     yield TestClient(app, raise_server_exceptions=False)
     app.dependency_overrides.clear()
 
@@ -78,3 +82,24 @@ def test_the_sharpe_refusal_is_still_announced(client: TestClient) -> None:
 
     assert by_key["sharpe"]["state"] == "unknown"
     assert "بدون ریسک" in by_key["sharpe"]["note"]
+
+
+@pytest.mark.asyncio
+async def test_risk_handler_uses_membership_tenant_not_token_claim(monkeypatch: pytest.MonkeyPatch) -> None:
+    from apps.api.endpoints import risk
+
+    seen: list[str | None] = []
+
+    async def _payload(_session, _user_id: str, tenant_id: str | None = None):
+        seen.append(tenant_id)
+        return {"metrics": []}
+
+    monkeypatch.setattr(risk, "_payload", _payload)
+    response = await risk.get_risk_metrics(
+        session=MagicMock(),
+        current_user={"sub": "u-1", "tenant_id": "forged-claim"},
+        context=TenantContext("tenant-from-membership", "u-1", frozenset({"user"})),
+    )
+
+    assert response.success is True
+    assert seen == ["tenant-from-membership"]

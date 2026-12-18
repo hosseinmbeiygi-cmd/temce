@@ -9,7 +9,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { clearAuth, getStoredAuth, hydrateSession, storeAuth } from "@/lib/api";
+import { clearAuth, getStoredAuth, hydrateSession, silentRefresh, storeAuth } from "@/lib/api";
 import { withCsrf } from "@/lib/csrf";
 
 // ── Types ───────────────────────────────────────────────────────
@@ -23,6 +23,16 @@ export interface AuthUser {
   [key: string]: unknown;
 }
 
+export type MfaMethod = "totp" | "email" | "telegram";
+
+/** Second-step payload from POST /auth/login when the account has MFA on. */
+export interface MfaChallenge {
+  mfaToken: string;
+  method: MfaMethod | null;
+  /** True when the account's role mandates MFA but enrollment has not finished. */
+  enrollmentRequired: boolean;
+}
+
 export interface AuthState {
   user: AuthUser | null;
   accessToken: string | null;
@@ -31,7 +41,8 @@ export interface AuthState {
 }
 
 export interface AuthContextValue extends AuthState {
-  login: (username: string, password: string) => Promise<void>;
+  /** Resolves false when the account requires a second MFA step (see mfaChallenge). */
+  login: (username: string, password: string) => Promise<boolean>;
   register: (data: {
     username: string;
     email: string;
@@ -40,6 +51,17 @@ export interface AuthContextValue extends AuthState {
   }) => Promise<void>;
   logout: () => Promise<void>;
   refreshAccessToken: () => Promise<string | null>;
+  /** Pending second MFA step after login() — render the code entry when set. */
+  mfaChallenge: MfaChallenge | null;
+  /** Complete the two-factor login: POST /auth/mfa/login, then store tokens. */
+  submitMfaCode: (code: string, opts?: { recovery?: boolean }) => Promise<void>;
+  /** AUTH-07: begin enforced TOTP enrollment with the pending mfaToken. */
+  startMfaEnrollment: (
+    password: string,
+  ) => Promise<{ method: MfaMethod | null; secret: string; uri: string }>;
+  /** AUTH-07: finish enrollment — enables MFA, stores tokens, returns codes. */
+  completeMfaEnrollment: (code: string) => Promise<string[]>;
+  cancelMfaChallenge: () => void;
   hasRole: (role: string) => boolean;
   hasAnyRole: (...roles: string[]) => boolean;
 }
@@ -62,6 +84,36 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "/api/v1";
 
+/**
+ * Human-readable message for a failed login POST.
+ *
+ * Two 429 shapes exist (the per-endpoint middleware envelope and the
+ * dependency's HTTPException detail) — both get the same Persian copy instead
+ * of the raw JSON body the form used to surface.
+ */
+export function loginFailureMessage(status: number, body: string): string {
+  if (status === 429) {
+    return "تعداد تلاش‌های ورود بیش از حد مجاز است — حدود یک دقیقه صبر کنید و دوباره تلاش کنید.";
+  }
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>;
+    const err = parsed?.error;
+    if (typeof err === "string") {
+      if (parsed?.code === "RATE_LIMIT") {
+        return "تعداد تلاش‌های ورود بیش از حد مجاز است — حدود یک دقیقه صبر کنید و دوباره تلاش کنید.";
+      }
+      return err;
+    }
+    if (err && typeof err === "object" && typeof (err as { message?: unknown }).message === "string") {
+      return (err as { message: string }).message;
+    }
+    if (typeof parsed?.detail === "string") return parsed.detail;
+  } catch {
+    // non-JSON body — show it verbatim (backend-authored text like "invalid credentials")
+  }
+  return body.trim() ? body.trim() : `ورود ناموفق بود (${status})`;
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<AuthState>({
     user: null,
@@ -69,6 +121,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     isAuthenticated: false,
     isLoading: true,
   });
+  const [mfaChallenge, setMfaChallenge] = useState<MfaChallenge | null>(null);
 
   // Hydrate the session on mount: the access token is in-memory only, so
   // after a page reload we must exchange the httpOnly refresh cookie for a
@@ -126,7 +179,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     if (!res.ok) {
       const text = await res.text();
-      throw new Error(text || `Login failed (${res.status})`);
+      throw new Error(loginFailureMessage(res.status, text));
     }
 
     const json = await res.json();
@@ -150,14 +203,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const data = json.data ?? json;
 
     if (data?.mfa_required) {
-      throw new Error(
-        JSON.stringify({
-          mfa_required: true,
-          mfa_token: data.mfa_token,
-          method: data.method ?? 'totp',
-          user: data.user,
-        })
-      );
+      // AUTH-02: the second step is a real UI state, not an error. Storing the
+      // challenge in context lets the login page render the code entry; the
+      // old behavior threw the raw payload as a JSON string and the login page
+      // printed it — a dead end that also displayed the one-time mfa_token.
+      setMfaChallenge({
+        mfaToken: String(data.mfa_token ?? ""),
+        method: (data.method as MfaMethod | null | undefined) ?? null,
+        enrollmentRequired: Boolean(data.enrollment_required),
+      });
+      return false;
     }
 
     if (!data?.access_token) {
@@ -177,7 +232,135 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     });
 
     setState(newState);
+    return true;
   }, []);
+
+  // ── second MFA step (two-factor login) ──────────────────────
+
+  const submitMfaCode = useCallback(async (code: string, opts?: { recovery?: boolean }) => {
+    if (!mfaChallenge?.mfaToken) {
+      throw new Error("چالش ورود دوملقی یافت نشد — دوباره وارد شوید.");
+    }
+    // AUTH-08: recovery codes are a valid second step for the password flow
+    // too (single-use, digest-stored server-side).
+    const payload = opts?.recovery
+      ? { mfa_token: mfaChallenge.mfaToken, recovery_code: code }
+      : { mfa_token: mfaChallenge.mfaToken, code };
+    const res = await fetch(`${API_BASE}/auth/mfa/login`, {
+      method: "POST",
+      headers: withCsrf({ "Content-Type": "application/json" }, "POST"),
+      body: JSON.stringify(payload),
+      credentials: "include",
+    });
+
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(loginFailureMessage(res.status, text));
+    }
+
+    const json = await res.json();
+    if (json?.success === false) {
+      const error = json.error;
+      const message =
+        (error && typeof error === "object" && typeof error.message === "string" && error.message) ||
+        (typeof error === "string" && error) ||
+        (typeof json.message === "string" && json.message) ||
+        `Verification failed (${res.status})`;
+      throw new Error(message);
+    }
+
+    const data = json.data ?? json;
+    if (!data?.access_token) {
+      throw new Error("ورود دوملقی ناموفق بود — توکنی دریافت نشد. دوباره وارد شوید.");
+    }
+
+    const newState: AuthState = {
+      user: data.user ?? {},
+      accessToken: data.access_token,
+      isAuthenticated: true,
+      isLoading: false,
+    };
+    storeAuth({ user: newState.user!, access_token: newState.accessToken! });
+    setState(newState);
+    // The one-time challenge is consumed — never leave it in state.
+    setMfaChallenge(null);
+  }, [mfaChallenge]);
+
+  const cancelMfaChallenge = useCallback(() => setMfaChallenge(null), []);
+
+  // ── enforced MFA enrollment (AUTH-07) ───────────────────────
+
+  const startMfaEnrollment = useCallback(
+    async (password: string) => {
+      if (!mfaChallenge?.mfaToken) {
+        throw new Error("چالش ورود یافت نشد — دوباره وارد شوید.");
+      }
+      const res = await fetch(`${API_BASE}/auth/mfa/enroll/start`, {
+        method: "POST",
+        headers: withCsrf({ "Content-Type": "application/json" }, "POST"),
+        body: JSON.stringify({ mfa_token: mfaChallenge.mfaToken, password }),
+        credentials: "include",
+      });
+      if (!res.ok) {
+        throw new Error(loginFailureMessage(res.status, await res.text()));
+      }
+      const json = await res.json();
+      if (json?.success === false) {
+        throw new Error(json?.error?.message || "شروع ثبت‌نام MFA ناموفق بود");
+      }
+      const data = json.data ?? json;
+      if (!data?.secret || !data?.mfa_token) {
+        throw new Error("پاسخ ثبت‌نام ناقص بود — دوباره تلاش کنید.");
+      }
+      // The finish step requires the FRESH single-use token — replace the
+      // pending one so completeMfaEnrollment submits the right credential.
+      setMfaChallenge({
+        mfaToken: data.mfa_token,
+        method: (data.method as MfaMethod | null | undefined) ?? "totp",
+        enrollmentRequired: true,
+      });
+      return {
+        method: (data.method as MfaMethod | null | undefined) ?? "totp",
+        secret: data.secret as string,
+        uri: data.uri as string,
+      };
+    },
+    [mfaChallenge],
+  );
+
+  const completeMfaEnrollment = useCallback(async (code: string) => {
+    if (!mfaChallenge?.mfaToken) {
+      throw new Error("چالش ورود یافت نشد — دوباره وارد شوید.");
+    }
+    const res = await fetch(`${API_BASE}/auth/mfa/enroll/finish`, {
+      method: "POST",
+      headers: withCsrf({ "Content-Type": "application/json" }, "POST"),
+      body: JSON.stringify({ mfa_token: mfaChallenge.mfaToken, code }),
+      credentials: "include",
+    });
+    if (!res.ok) {
+      throw new Error(loginFailureMessage(res.status, await res.text()));
+    }
+    const json = await res.json();
+    if (json?.success === false) {
+      throw new Error(json?.error?.message || "کد تأیید نامعتبر است");
+    }
+    const data = json.data ?? json;
+    if (!data?.access_token) {
+      throw new Error("ورود پس از ثبت‌نام ناموفق بود — دوباره وارد شوید.");
+    }
+    const newState: AuthState = {
+      user: data.user ?? {},
+      accessToken: data.access_token,
+      isAuthenticated: true,
+      isLoading: false,
+    };
+    storeAuth({ user: newState.user!, access_token: newState.accessToken! });
+    setState(newState);
+    setMfaChallenge(null);
+    // The backend returns the first recovery-code set exactly once.
+    return (data.recovery_codes as string[] | undefined) ?? [];
+  }, [mfaChallenge]);
 
   // ── register ────────────────────────────────────────────────
 
@@ -249,47 +432,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // The local state is already cleared; a failed request must not keep the
       // user stuck in the authenticated UI.
     }
+    setMfaChallenge(null);
   }, []);
 
   // ── refresh token ───────────────────────────────────────────
 
   const refreshAccessToken = useCallback(async (): Promise<string | null> => {
-    // The refresh token is an httpOnly cookie — the server reads it, so there
-    // is nothing to send in the body and nothing to check in memory.
-    try {
-      const res = await fetch(`${API_BASE}/auth/refresh`, {
-        method: "POST",
-        headers: withCsrf({ "Content-Type": "application/json" }, "POST"),
-        body: JSON.stringify({}),
-        credentials: "include",
-      });
-
-      if (!res.ok) {
-        // Refresh failed — force logout
-        logout();
-        return null;
-      }
-
-      const json = await res.json();
-      const data = json.data ?? json;
-      const newAccessToken = data.access_token;
-      if (!newAccessToken) {
-        logout();
-        return null;
-      }
-
-      const freshUser = (data.user as AuthUser | undefined) ?? (getStoredAuth()?.user as AuthUser | undefined) ?? {};
-      storeAuth({
-        user: freshUser,
-        access_token: newAccessToken,
-      });
-
-      setState((prev) => ({ ...prev, accessToken: newAccessToken, user: freshUser }));
-      return newAccessToken;
-    } catch {
-      logout();
+    // Delegate to the SHARED single-flight in lib/api.ts. This used to be an
+    // independent fetch: two uncoordinated refreshes rotate the cookie twice
+    // on the server and the loser gets 401 — which logged the user out
+    // mid-session (the "kicked out after a minute" bug).
+    const result = await silentRefresh();
+    if (!result.token) {
+      // Only a definitive cookie rejection ends the session. A transient
+      // failure (429 rate limit, network hiccup, backend restart) must keep
+      // it: the access token stays valid for its full TTL and a later request
+      // will retry the refresh.
+      if (result.definitive) await logout();
       return null;
     }
+    const freshUser = (getStoredAuth()?.user as AuthUser | undefined) ?? {};
+    setState((prev) => ({ ...prev, accessToken: result.token!, user: freshUser }));
+    return result.token;
   }, [logout]);
 
   // ── role helpers ───────────────────────────────────────────
@@ -320,10 +484,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       register,
       logout,
       refreshAccessToken,
+      mfaChallenge,
+      submitMfaCode,
+      startMfaEnrollment,
+      completeMfaEnrollment,
+      cancelMfaChallenge,
       hasRole,
       hasAnyRole,
     }),
-    [state, login, register, logout, refreshAccessToken, hasRole, hasAnyRole],
+    [state, login, register, logout, refreshAccessToken, mfaChallenge, submitMfaCode, startMfaEnrollment, completeMfaEnrollment, cancelMfaChallenge, hasRole, hasAnyRole],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

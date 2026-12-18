@@ -15,21 +15,27 @@ Supports dedup: skips re-fetching if a recent sync already exists.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import re
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
-from datetime import UTC, date as datetime_date, datetime
+from datetime import UTC, datetime
+from datetime import date as datetime_date
 from logging import getLogger
 from typing import Any, Literal
 
+from sqlalchemy import or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from brsapi.client import BrsApiClient, BrsApiResponse, get_client
-from brsapi.config import BrsApiEndpoints, EndpointConfig
-from brsapi.constants import BRSAPI_ETF_SYMBOLS
+from brsapi.config import (
+    ALL_SYMBOLS_MARKET_TYPES,
+    BrsApiEndpoints,
+    EndpointConfig,
+)
+from brsapi.config import (
+    settings as brsapi_settings,
+)
 from brsapi.models import (
     CandlestickModel,
     CodalAnnouncementModel,
@@ -56,6 +62,7 @@ from brsapi.models import (
     SymbolDetailModel,
     SymbolSnapshotModel,
 )
+from brsapi.models.tsetmc import build_intraday_source_key
 from brsapi.parsers import (
     CodalParser,
     CommodityParser,
@@ -67,14 +74,38 @@ from brsapi.parsers import (
     ImeParser,
     TsetmcParser,
 )
+from brsapi.providers.iran_rates import IranRatesProvider
 from brsapi.repositories import (
     BulkUpsertRepository,
     RawPayloadRepository,
     SyncLogRepository,
 )
+from brsapi.sync_report import SyncReport as SyncReport
 from core.time import now_tehran, today_jalali_tehran
+from services.instrument_master_sync import (
+    attach_existing_canonical_refs,
+    resolve_unique_instrument_refs,
+)
 
 logger = getLogger(__name__)
+
+
+def all_symbols_batch_params() -> list[dict[str, str]]:
+    """Return the configured, de-duplicated five-group AllSymbols requests."""
+    raw_types = getattr(brsapi_settings, "all_symbols_request_types", "")
+    configured = [item.strip() for item in raw_types.split(",") if item.strip()]
+    allowed = set(ALL_SYMBOLS_MARKET_TYPES)
+    selected = [item for item in configured if item in allowed]
+    if not selected:
+        selected = list(ALL_SYMBOLS_MARKET_TYPES)
+    return [{"type": item} for item in dict.fromkeys(selected)]
+
+
+def tag_all_symbols_records(
+    records: list[dict[str, Any]], symbol_type: str
+) -> list[dict[str, Any]]:
+    """Attach the provider's AllSymbols type without mutating parser output."""
+    return [{**record, "all_symbols_type": symbol_type} for record in records]
 
 
 def _to_jalali_date(value: str | None) -> str | None:
@@ -117,6 +148,8 @@ def _to_jalali_date(value: str | None) -> str | None:
 # and Arabic-Indic (٠-٩, U+0660-0669).
 _DIGIT_TRANS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
+CODAL_DATE_FIELDS = frozenset({"date_send", "date_publish", "date_title"})
+
 
 def _normalize_codal_date(value: str | None) -> str:
     """Normalize a Codal date string to ``YYYY-MM-DD`` for comparison.
@@ -130,6 +163,57 @@ def _normalize_codal_date(value: str | None) -> str:
     v = str(value).strip().translate(_DIGIT_TRANS)
     v = v.replace("/", "-")
     return v
+
+
+def validate_codal_query(
+    *,
+    date_start: str | None = None,
+    date_end: str | None = None,
+    date_field: str | None = None,
+    page: int | str = 1,
+) -> dict[str, str | int]:
+    """Validate and canonicalize the v2 Codal query contract.
+
+    BrsApi requires Jalali ``YYYY-MM-DD`` dates, one of three date fields and
+    a positive page number. Invalid input is rejected before spending quota.
+    """
+    if isinstance(page, bool) or not isinstance(page, (int, str)):
+        raise ValueError("page must be an integer greater than zero")
+    try:
+        page_number = int(page)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("page must be an integer greater than zero") from exc
+    if page_number <= 0:
+        raise ValueError("page must be greater than zero")
+
+    result: dict[str, str | int] = {"page": page_number}
+    for key, value in (("date_start", date_start), ("date_end", date_end)):
+        if value is None or not str(value).strip():
+            continue
+        canonical = _normalize_codal_date(str(value))
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", canonical):
+            raise ValueError(f"{key} must use Jalali YYYY-MM-DD")
+        import jdatetime
+
+        try:
+            year, month, day = map(int, canonical.split("-"))
+            if year < 1200 or year >= 1600:
+                raise ValueError("not a supported Jalali year")
+            jdatetime.date(year, month, day)
+        except ValueError as exc:
+            raise ValueError(f"{key} must be a valid Jalali date") from exc
+        result[key] = canonical
+
+    if date_field is not None:
+        if date_field not in CODAL_DATE_FIELDS:
+            raise ValueError("date_field must be one of date_send, date_publish, date_title")
+        result["date_field"] = date_field
+
+    start = result.get("date_start")
+    end = result.get("date_end")
+    if isinstance(start, str) and isinstance(end, str) and end < start:
+        raise ValueError("date_end cannot be earlier than date_start")
+    return result
 
 
 _PERSIAN_TRANS = str.maketrans(
@@ -306,29 +390,20 @@ def _naive_utc(value: datetime | None) -> datetime | None:
     return value.replace(microsecond=0)
 
 
-@dataclass
-class SyncReport:
-    """Outcome of a single sync operation."""
-    endpoint: str
-    success: bool
-    items_count: int = 0
-    duration_ms: float = 0.0
-    error: str | None = None
-    # One of :data:`SyncOutcome`. ``success`` says whether anything went wrong;
-    # ``outcome`` says what actually happened (empty vs unreadable vs blocked).
-    outcome: str = "unknown"
-    skipped: bool = False       # True when dedup prevented a fetch or a write
-    failed_symbols: list[str] = field(default_factory=list)  # Symbols that failed during batch sync
-    # Batch-only breakdown of the "nothing was written" outcomes. ``success``
-    # stays True for these (the fetch itself worked), but they must be
-    # distinguishable from a run that actually stored rows — otherwise a
-    # source that only serves stale/empty payloads looks like a healthy sync.
-    skipped_symbols: list[str] = field(default_factory=list)  # already had today's NAV
-    no_data_symbols: list[str] = field(default_factory=list)  # fetched OK, source returned nothing new
-    # TSETMC duplicate-name twins (``ابتکار2``) folded onto their base symbol
-    # (``ابتکار``) before any API call. They are not failures: the NAV source
-    # only knows the base name.
-    normalized_symbols: list[str] = field(default_factory=list)  # mapped onto a base symbol
+def _utc_stamp(value: datetime) -> datetime:
+    """Make a UTC wall clock explicit for a TIMESTAMPTZ column.
+
+    asyncpg reads a naive ``datetime`` bound to ``timestamptz`` as the *host's*
+    local time, which moved every stored instant by the host's UTC offset. The
+    producers of ``brsapi_symbol_snapshots.fetched_at`` write a naive UTC wall
+    clock (``TsetmcParser.parse_all_symbols`` and ``_naive_utc`` above), so the
+    UTC offset is attached here instead of being guessed by the driver.
+
+    An already-aware value is returned untouched, so its instant is preserved.
+    Never call ``astimezone()`` on a naive value - that is the local-time guess
+    this function exists to avoid.
+    """
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
 # ──────────────────────────────────────────────
@@ -385,6 +460,44 @@ class BrsApiSyncService:
             self._raw_payload = RawPayloadRepository(session)
         return self._sync_log, self._raw_payload
 
+    async def _attach_existing_master_ids(
+        self,
+        session: AsyncSession,
+        records: list[dict[str, Any]],
+    ) -> None:
+        """Resolve snapshot rows to known canonical identities by exact ID only."""
+
+        provider_ids = {
+            str(record.get("ins_id")).strip()
+            for record in records
+            if isinstance(record, dict) and str(record.get("ins_id") or "").strip()
+        }
+        if not provider_ids:
+            return
+
+        try:
+            from models.instrument_master import InstrumentMasterModel
+
+            statement = select(
+                InstrumentMasterModel.id,
+                InstrumentMasterModel.brsapi_id,
+            ).where(
+                or_(
+                    InstrumentMasterModel.id.in_(provider_ids),
+                    InstrumentMasterModel.brsapi_id.in_(provider_ids),
+                )
+            )
+            result = await session.execute(statement)
+            master_rows = result.mappings().all()
+        except Exception as exc:  # noqa: BLE001 — identity enrichment is fail-closed
+            logger.warning(
+                "Canonical instrument lookup skipped for snapshot batch (%s)",
+                type(exc).__name__,
+            )
+            return
+
+        attach_existing_canonical_refs(records, master_rows)
+
     # ── Generic sync ───────────────────────────────
 
     async def sync(
@@ -398,7 +511,10 @@ class BrsApiSyncService:
         dedup_seconds: int = 0,          # 0 = always fetch
         truncate_first: bool = False,     # True for full-refresh endpoints
         replace_filter: dict[str, Any] | None = None,  # scope a refresh to e.g. one symbol
+        on_conflict_update: bool | None = None,
+        conflict_target: list[str] | None = None,
         session: AsyncSession | None = None,
+        prefetched_result: Any | None = None,
     ) -> SyncReport:
         """
         Generic sync pipeline.
@@ -415,6 +531,16 @@ class BrsApiSyncService:
 
         if sess is None:
             raise RuntimeError("BrsApiSyncService: no session available")
+
+        nav_endpoint = endpoint.path.casefold() == BrsApiEndpoints.NAV.path.casefold()
+        if nav_endpoint:
+            from brsapi.nav_policy import fund_nav_symbol
+
+            if not await fund_nav_symbol(sess, (params or {}).get("l18", "")):
+                return SyncReport(
+                    endpoint=endpoint.path, success=True, skipped=True,
+                    outcome="not_applicable", error="NAV requires a confirmed fund symbol",
+                )
 
         sync_log, raw_payload = self._ensure_repos(sess)
 
@@ -434,10 +560,63 @@ class BrsApiSyncService:
                 )
 
         # 2. Fetch
-        result = await client.fetch(endpoint, params=params, category_override=category_override)
+        result = (
+            prefetched_result
+            if prefetched_result is not None
+            else await client.fetch(
+                endpoint, params=params, category_override=category_override,
+                **({"nav_session": sess} if nav_endpoint else {}),
+            )
+        )
         if not result.success:
             elapsed_ms = (time.monotonic() - start) * 1000
+            if (
+                nav_endpoint
+                and getattr(result, "error_code", None) == "nav_no_data"
+            ):
+                await sync_log.record(
+                    endpoint=endpoint.path,
+                    category=category_override or endpoint.category.value,
+                    status="success",
+                    items_count=0,
+                    duration_ms=elapsed_ms,
+                    params=params,
+                    error_message=result.error,
+                    outcome="empty",
+                )
+                await sess.commit()
+                return SyncReport(
+                    endpoint=endpoint.path,
+                    success=True,
+                    outcome="empty",
+                    items_count=0,
+                    error=result.error,
+                    duration_ms=elapsed_ms,
+                )
             outcome = _fetch_outcome(result)
+            gap_symbol = (params or {}).get("l18") or (params or {}).get("symbol")
+            if gap_symbol:
+                try:
+                    from services.data_gap_store import record_open_gap
+
+                    await record_open_gap(
+                        sess,
+                        gap_symbol,
+                        result.error or outcome,
+                        source=endpoint.path,
+                        # ``data_gaps.detected_at`` is TIMESTAMP WITHOUT TIME
+                        # ZONE in the current legacy schema.  Store the UTC
+                        # wall-clock value explicitly so asyncpg does not
+                        # reject an aware datetime on provider failures.
+                        detected_at=_naive_utc(datetime.now(UTC)),
+                    )
+                except Exception:  # noqa: BLE001 — gap persistence must not hide source failure
+                    await sess.rollback()
+                    logger.warning(
+                        "Could not persist data gap for %s; source failure remains fail-closed",
+                        gap_symbol,
+                        exc_info=True,
+                    )
             await sync_log.record(
                 endpoint=endpoint.path,
                 category=category_override or endpoint.category.value,
@@ -568,6 +747,7 @@ class BrsApiSyncService:
         # Stamp rows with the actual receive time of this response (naive UTC,
         # second-truncated) instead of a per-parser ``now()``: a retry or a slow
         # parse must not shift the (symbol, fetched_at) dedup key.
+        is_snapshot = model_class is SymbolSnapshotModel
         received_at = _naive_utc(getattr(brs_resp, "received_at", None))
         if received_at is not None:
             # Some models store fetched_at as String(30) (most tables); others
@@ -580,32 +760,60 @@ class BrsApiSyncService:
                     orig = rec["fetched_at"]
                     rec["fetched_at"] = received_at_str if isinstance(orig, str) else received_at
 
+        if is_snapshot:
+            # brsapi_symbol_snapshots.fetched_at is TIMESTAMPTZ (migration 0133),
+            # so its stamp must carry the UTC offset. Strings are left alone (the
+            # column rejects them) and other models keep their own convention.
+            for rec in records:
+                if isinstance(rec, dict):
+                    stamp = rec.get("fetched_at")
+                    if isinstance(stamp, datetime):
+                        rec["fetched_at"] = _utc_stamp(stamp)
+        # All provider-backed rows that carry ``ins_id`` and expose the
+        # canonical scope column must use the same exact-ID lookup.  Limiting
+        # this to snapshots left historical, option, transaction, detail, and
+        # shareholder rows with NULL links even when their provider id was
+        # already present. Models without an instrument scope (for example
+        # aggregate index rows) are intentionally left untouched.
+        model_table = getattr(model_class, "__table__", None)
+        has_instrument_scope = bool(
+            model_table is not None and "instrument_id" in model_table.c
+        )
+        has_provider_ids = any(
+            isinstance(record, dict) and str(record.get("ins_id") or "").strip()
+            for record in records
+        )
+        if has_instrument_scope and has_provider_ids:
+            await self._attach_existing_master_ids(sess, records)
+
         # 4. Store
         repo = BulkUpsertRepository(sess, model_class)
 
         # Snapshots carry the (symbol, fetched_at) unique constraint — refresh
-        # on conflict instead of silently appending a duplicate row.
-        on_conflict_update = model_class is SymbolSnapshotModel
-        conflict_target = ["symbol", "fetched_at"] if on_conflict_update else None
+        # on conflict instead of silently appending a duplicate row. Other
+        # endpoints may provide their own natural key, such as (symbol,date).
+        if on_conflict_update is None:
+            on_conflict_update = is_snapshot
+        if on_conflict_update and conflict_target is None and is_snapshot:
+            conflict_target = ["symbol", "fetched_at"]
+        if conflict_target is not None and not on_conflict_update:
+            raise ValueError("conflict_target requires on_conflict_update=True")
 
-        # A scoped replace must be unambiguous: multiple keys would be applied
-        # as sequential OR-deletes (deleting too much), and an empty filter
-        # must never silently fall back to a table-wide TRUNCATE.
+        # A scoped replace must be explicit and non-empty. Multiple keys are
+        # matched with AND by delete_where_all; an empty filter must never
+        # silently fall back to a table-wide TRUNCATE.
         if replace_filter is not None:
             if not truncate_first:
                 raise ValueError("replace_filter requires truncate_first=True")
-            if len(replace_filter) != 1:
-                raise ValueError(
-                    "replace_filter supports exactly one column/value pair"
-                )
+            if not replace_filter:
+                raise ValueError("replace_filter must contain at least one column/value pair")
 
         try:
             if truncate_first:
                 if replace_filter is not None:
                     # Scope the refresh: only rows matching the filter are
                     # replaced. TRUNCATE would wipe unrelated symbols/sections.
-                    for column, value in replace_filter.items():
-                        await repo.delete_where(column, value)
+                    await repo.delete_where_all(replace_filter)
                 else:
                     await repo.truncate()
 
@@ -709,6 +917,58 @@ class BrsApiSyncService:
             session=session,
         )
 
+    async def sync_all_symbols_by_types(
+        self, session: AsyncSession, symbol_types: tuple[str, ...] | None = None
+    ) -> list[SyncReport]:
+        """Fetch AllSymbols groups concurrently, then persist them safely.
+
+        The five HTTP calls are concurrent, while database writes use the
+        caller's single session sequentially. This avoids unsafe concurrent
+        use of one ``AsyncSession`` and still makes the provider round-trip a
+        single batch. Each row retains its source ``type`` for audit/querying.
+        """
+        selected = tuple(symbol_types or tuple(p["type"] for p in all_symbols_batch_params()))
+        selected = tuple(item for item in selected if item in ALL_SYMBOLS_MARKET_TYPES)
+        if not selected:
+            selected = ALL_SYMBOLS_MARKET_TYPES
+
+        client = await self._ensure_client()
+        endpoint = BrsApiEndpoints.ALL_SYMBOLS
+        fetched = await asyncio.gather(
+            *(
+                client.fetch(endpoint, params={"type": symbol_type})
+                for symbol_type in dict.fromkeys(selected)
+            ),
+            return_exceptions=True,
+        )
+
+        reports: list[SyncReport] = []
+        for symbol_type, result in zip(dict.fromkeys(selected), fetched, strict=True):
+            if isinstance(result, Exception):
+                reports.append(
+                    SyncReport(
+                        endpoint=endpoint.path,
+                        success=False,
+                        outcome="source_error",
+                        error=f"type={symbol_type}: {type(result).__name__}: {result}",
+                    )
+                )
+                continue
+
+            def parser(data: Any, t: str = symbol_type) -> list[dict[str, Any]]:
+                return tag_all_symbols_records(TsetmcParser.parse_all_symbols(data), t)
+            reports.append(
+                await self.sync(
+                    endpoint=endpoint,
+                    parser=parser,
+                    model_class=SymbolSnapshotModel,
+                    params={"type": symbol_type},
+                    session=session,
+                    prefetched_result=result,
+                )
+            )
+        return reports
+
     async def sync_index(
         self, session: AsyncSession, index_type: str = "1"
     ) -> SyncReport:
@@ -746,7 +1006,11 @@ class BrsApiSyncService:
 
     # ── NAV ─────────────────────────────────────────
     async def sync_nav(
-        self, session: AsyncSession, symbol: str
+        self,
+        session: AsyncSession,
+        symbol: str,
+        *,
+        force_refresh: bool = False,
     ) -> SyncReport:
         """Sync NAV for a given ETF symbol (idempotent per date).
 
@@ -759,6 +1023,15 @@ class BrsApiSyncService:
         """
         from sqlalchemy import select
 
+        from brsapi.nav_policy import fund_nav_symbol, valid_nav_observation_sql
+
+        symbol = symbol.strip()
+        if not await fund_nav_symbol(session, symbol):
+            return SyncReport(
+                endpoint=BrsApiEndpoints.NAV.path, success=True, skipped=True,
+                outcome="not_applicable", error="NAV requires a confirmed fund symbol",
+            )
+
         today_jalali = today_jalali_tehran()
         try:
             has_today = (
@@ -767,6 +1040,7 @@ class BrsApiSyncService:
                     .where(
                         NavRecordModel.symbol == symbol,
                         NavRecordModel.date == today_jalali,
+                        valid_nav_observation_sql(NavRecordModel.nav_issue, NavRecordModel.nav_redemption),
                     )
                     .limit(1)
                 )
@@ -778,7 +1052,7 @@ class BrsApiSyncService:
                 exc,
             )
             has_today = None
-        if has_today is not None:
+        if has_today is not None and not force_refresh:
             return SyncReport(
                 endpoint=BrsApiEndpoints.NAV.path,
                 success=True,
@@ -789,6 +1063,12 @@ class BrsApiSyncService:
         ins_id = await self._lookup_ins_id(session, symbol)
 
         async def _parse_with_ins_id(data: Any) -> list[dict[str, Any]]:
+            if isinstance(data, dict):
+                returned_symbol = data.get("l18") or data.get("symbol")
+                if returned_symbol and _normalize_persian(str(returned_symbol).strip()) != _normalize_persian(symbol):
+                    from brsapi.parsers.errors import BrsApiParseError
+
+                    raise BrsApiParseError("NAV returned a different fund symbol", code="unexpected_shape")
             rec = TsetmcParser.parse_nav(data)
             if rec:
                 rec["symbol"] = symbol
@@ -808,11 +1088,12 @@ class BrsApiSyncService:
                             .where(
                                 NavRecordModel.symbol == symbol,
                                 NavRecordModel.date == d,
+                                valid_nav_observation_sql(NavRecordModel.nav_issue, NavRecordModel.nav_redemption),
                             )
                             .limit(1)
                         )
                     ).scalar_one_or_none()
-                    if existing is not None:
+                    if existing is not None and not force_refresh:
                         return None
             return rec
 
@@ -830,6 +1111,7 @@ class BrsApiSyncService:
         symbols: list[str] | None = None,
         sleep_seconds: float = 11.0,
         max_symbols: int | None = None,
+        force_refresh: bool = False,
     ) -> SyncReport:
         """
         Sync NAV for a list of ETF/fund symbols sequentially.
@@ -891,6 +1173,17 @@ class BrsApiSyncService:
                 len(symbols),
             )
 
+        from brsapi.nav_policy import fund_nav_symbols, valid_nav_observation_sql
+
+        eligible = await fund_nav_symbols(session, symbols)
+        not_applicable = [symbol for symbol in symbols if symbol not in eligible]
+        symbols = [symbol for symbol in symbols if symbol in eligible]
+        if not symbols and not_applicable:
+            return SyncReport(
+                endpoint=BrsApiEndpoints.NAV.path, success=True, skipped=True,
+                outcome="not_applicable", not_applicable_symbols=not_applicable,
+            )
+
         # Optional per-run cap (used by the on-demand management endpoint).
         if max_symbols is not None and max_symbols > 0:
             symbols = symbols[:max_symbols]
@@ -899,16 +1192,22 @@ class BrsApiSyncService:
         # sync_nav would skip them anyway, but doing it here avoids the 11s
         # sleep per skipped symbol — a second daily run then finishes in ~1s.
         today_jalali = today_jalali_tehran()
-        try:
-            done_rows = await session.execute(
-                select(NavRecordModel.symbol)
-                .where(NavRecordModel.date == today_jalali)
-                .distinct()
-            )
-            done = {row[0] for row in done_rows if row[0]}
-        except Exception:
-            logger.warning("Could not pre-filter today's NAV symbols", exc_info=True)
+        if force_refresh:
             done = set()
+        else:
+            try:
+                done_rows = await session.execute(
+                    select(NavRecordModel.symbol)
+                    .where(
+                        NavRecordModel.date == today_jalali,
+                        valid_nav_observation_sql(NavRecordModel.nav_issue, NavRecordModel.nav_redemption),
+                    )
+                    .distinct()
+                )
+                done = {row[0] for row in done_rows if row[0]}
+            except Exception:
+                logger.warning("Could not pre-filter today's NAV symbols", exc_info=True)
+                done = set()
         skipped_symbols: list[str] = [s for s in symbols if s in done]
         todo = [s for s in symbols if s not in done]
 
@@ -929,6 +1228,7 @@ class BrsApiSyncService:
                 skipped=True,
                 skipped_symbols=skipped_symbols,
                 normalized_symbols=normalized_symbols,
+                not_applicable_symbols=not_applicable,
                 duration_ms=(time.monotonic() - start_time) * 1000,
             )
 
@@ -946,9 +1246,14 @@ class BrsApiSyncService:
                 # Guard against a hung API call stalling the whole run. The
                 # client itself retries up to 4× with a 30s request timeout +
                 # backoff (~127s worst case), so the outer guard must be larger.
-                report = await asyncio.wait_for(
-                    self.sync_nav(session, symbol), timeout=150
-                )
+                if force_refresh:
+                    report = await asyncio.wait_for(
+                        self.sync_nav(session, symbol, force_refresh=True), timeout=150
+                    )
+                else:
+                    report = await asyncio.wait_for(
+                        self.sync_nav(session, symbol), timeout=150
+                    )
                 if report.success:
                     success_count += 1
                     total_items += report.items_count
@@ -1014,66 +1319,151 @@ class BrsApiSyncService:
             skipped_symbols=skipped_symbols,
             no_data_symbols=no_data_symbols,
             normalized_symbols=normalized_symbols,
+            not_applicable_symbols=not_applicable,
         )
 
     async def _get_fund_symbols(self, session: AsyncSession) -> list[str]:
-        """Return a list of fund/ETF symbols from the latest snapshots.
+        """Use small canonical catalogs, then re-check NAV eligibility.
 
-        First attempts to identify funds dynamically from the symbol snapshots
-        table by sector name. The result is then combined (union) with the
-        curated ``BRSAPI_ETF_SYMBOLS`` list so the NAV sync job is never left
-        with an empty symbol list and newly-listed funds discovered by sector
-        are still synced.
+        ``brsapi_symbol_snapshots`` is a large Timescale-backed table.  It is
+        not a suitable discovery source for a daily NAV run because a sector
+        scan can hold the run for minutes.  The canonical ``funds`` catalog
+        and ``instrument_master`` contain the same identity evidence at a
+        bounded size, so use them for discovery and leave snapshots to the
+        data-refresh pipeline.
+        """
+        from brsapi.nav_policy import fund_nav_symbols
+        from models.fund import FundModel
+        from models.instrument_master import InstrumentMasterModel
 
-        The curated list is filtered to symbols that actually exist in the
-        DB (snapshots or existing NAV records), normalizing Arabic yeh/kaf to
-        Persian first. This drops ~140 bogus spellings (e.g. ``بيدار`` written
-        with Arabic ي) that would otherwise burn API quota and stall the run
-        with HTTP 400/502 failures.
+        try:
+            rows = await session.execute(select(FundModel.symbol))
+            funds = [symbol for (symbol,) in rows if symbol]
+            instrument_rows = await session.execute(
+                select(InstrumentMasterModel.l18)
+                .where(
+                    or_(
+                        fund_sector_sql_condition(InstrumentMasterModel.cs),
+                        fund_sector_sql_condition(InstrumentMasterModel.cs_sub),
+                    )
+                )
+                .distinct()
+            )
+            instrument_symbols = [symbol for (symbol,) in instrument_rows if symbol]
+            candidates = _dedupe_symbols(funds + instrument_symbols)
+            eligible = await fund_nav_symbols(session, candidates)
+            return [symbol for symbol in candidates if symbol in eligible]
+        except SQLAlchemyError:
+            logger.warning("Fund NAV catalog lookup failed; no requests will be made")
+            return []
+
+    async def get_alerted_fund_symbols(self, session: AsyncSession) -> list[str]:
+        """Return only fund symbols that have an active user alert.
+
+        The new alert-engine monitors carry an evidenced category, so those
+        rows are safe to use directly.  Legacy ``alerts`` rows only carry a
+        symbol; they are admitted only after the symbol is found in a BrsApi
+        snapshot/detail row classified as a fund.  A free-text alert can
+        therefore never cause NAV calls for a stock or an unknown symbol.
         """
         from sqlalchemy import select
 
-        from brsapi.models import SymbolSnapshotModel
+        from models.alert import AlertModel
+        from models.alert_engine import AlertMonitorModel
 
-        db_symbols: list[str] = []
-        try:
-            # Identify funds/ETFs dynamically from the snapshot sector, using
-            # the shared classifier so insurance/pension sectors that merely
-            # mention "صندوق" (بیمه و صندوق بازنشستگی، صندوق بازنشستگی تکمیلی)
-            # are excluded and cannot leak into the NAV sync list, burn API
-            # quota and fail with HTTP 502.
-            stmt = (
-                select(SymbolSnapshotModel.symbol)
-                .where(fund_sector_sql_condition(SymbolSnapshotModel.sector))
-                .group_by(SymbolSnapshotModel.symbol)
+        fund_categories = (
+            "equity_fund",
+            "leveraged_fund",
+            "fixed_income_fund",
+            "commodity_fund",
+            "fund_other",
+        )
+        monitor_rows = await session.execute(
+            select(AlertMonitorModel.symbol).where(
+                AlertMonitorModel.status == "active",
+                AlertMonitorModel.category.in_(fund_categories),
+                AlertMonitorModel.symbol.is_not(None),
             )
-            result = await session.execute(stmt)
-            db_symbols = [row[0] for row in result.fetchall() if row[0]]
-            logger.info("Found %d fund symbols from snapshots", len(db_symbols))
-        except Exception:
-            logger.warning("Could not query fund symbols from snapshots; using hardcoded ETF list", exc_info=True)
+        )
+        confirmed = [str(row[0]).strip() for row in monitor_rows if row[0]]
 
-        # Also keep refreshing any symbol that already has a NAV record — its
-        # sector label may have changed and no longer matches the fund filter.
-        nav_syms: list[str] = []
-        try:
-            nav_rows = await session.execute(select(NavRecordModel.symbol).distinct())
-            nav_syms = [row[0] for row in nav_rows if row[0]]
-        except Exception:
-            logger.warning("Could not query existing NAV symbols", exc_info=True)
+        legacy_rows = await session.execute(
+            select(AlertModel.symbol).where(
+                AlertModel.enabled.is_(True),
+                AlertModel.symbol.is_not(None),
+                AlertModel.symbol != "",
+            )
+        )
+        legacy_candidates = _dedupe_symbols(
+            [str(row[0]).strip() for row in legacy_rows if row[0]]
+        )
+        if legacy_candidates:
+            # ``AllSymbols.php?type=1`` mixes equities and funds, and a
+            # fixed-income fund may be labelled ``سهامی`` in a provider
+            # sector field.  The canonical ``funds`` row is stronger
+            # instrument evidence than that display label, so include it in
+            # the server-side fund set used by the 2-minute alert refresh.
+            try:
+                from models.fund import FundModel
 
-        # Curated list: normalize spellings and keep only symbols that are
-        # actually known to the DB (present in snapshots or already synced),
-        # so bogus entries never reach the API.
-        known = set(db_symbols) | set(nav_syms)
-        curated_known = [
-            s for s in (_normalize_persian(sym) for sym in BRSAPI_ETF_SYMBOLS)
-            if s in known
+                fund_rows = await session.execute(
+                    select(FundModel.symbol).where(
+                        FundModel.symbol.in_(legacy_candidates),
+                    )
+                )
+                confirmed.extend(str(row[0]).strip() for row in fund_rows if row[0])
+            except Exception:  # noqa: BLE001 — legacy schema may not have funds
+                logger.warning("Canonical fund identity lookup unavailable", exc_info=True)
+
+            snapshot_rows = await session.execute(
+                select(SymbolSnapshotModel.symbol)
+                .where(
+                    SymbolSnapshotModel.symbol.in_(legacy_candidates),
+                    fund_sector_sql_condition(SymbolSnapshotModel.sector),
+                )
+                .distinct()
+            )
+            detail_rows = await session.execute(
+                select(SymbolDetailModel.symbol)
+                .where(
+                    SymbolDetailModel.symbol.in_(legacy_candidates),
+                    (SymbolDetailModel.isin.like("IRT%"))
+                    | fund_sector_sql_condition(SymbolDetailModel.sector)
+                    | fund_sector_sql_condition(SymbolDetailModel.sub_sector),
+                )
+                .distinct()
+            )
+            confirmed.extend(str(row[0]).strip() for row in snapshot_rows if row[0])
+            confirmed.extend(str(row[0]).strip() for row in detail_rows if row[0])
+        return _dedupe_symbols([symbol for symbol in confirmed if symbol])
+
+    async def get_alerted_symbols(self, session: AsyncSession) -> list[str]:
+        """Return distinct symbols belonging to enabled or active alerts."""
+        from sqlalchemy import select
+
+        from models.alert import AlertModel
+        from models.alert_engine import AlertMonitorModel
+
+        monitor_rows = await session.execute(
+            select(AlertMonitorModel.symbol).where(
+                AlertMonitorModel.status == "active",
+                AlertMonitorModel.symbol.is_not(None),
+                AlertMonitorModel.symbol != "",
+            )
+        )
+        legacy_rows = await session.execute(
+            select(AlertModel.symbol).where(
+                AlertModel.enabled.is_(True),
+                AlertModel.symbol.is_not(None),
+                AlertModel.symbol != "",
+            )
+        )
+        symbols = [
+            str(row[0]).strip()
+            for row in (*monitor_rows.all(), *legacy_rows.all())
+            if row[0]
         ]
-
-        # Build a union of DB-discovered funds, the filtered curated ETF list
-        # and previously-synced NAV symbols, preserving order while deduping.
-        return _dedupe_symbols(db_symbols + curated_known + nav_syms)
+        return _dedupe_symbols(symbols)
 
     # ── Transactions ─────────────────────────────────
     async def sync_transactions(
@@ -1086,11 +1476,13 @@ class BrsApiSyncService:
         automatically via :func:`_to_jalali_date`.
         """
         ins_id = await self._lookup_ins_id(session, symbol)
-        params = {"l18": symbol}
-        if date:
-            params["date"] = _to_jalali_date(date)
-
-        jalali_date_str = params.get("date") or ""
+        # The provider treats an omitted date as "latest", but storing that
+        # response with an empty trade_date makes the replay key nullable and
+        # allows duplicate rows on every two-minute alert refresh.  Resolve
+        # the current Tehran trading date explicitly; callers may still pass
+        # a Gregorian or Jalali date for historical/manual runs.
+        jalali_date_str = _to_jalali_date(date) if date else today_jalali_tehran()
+        params = {"l18": symbol, "date": jalali_date_str}
         gregorian_date_val: datetime_date | None = None
         if jalali_date_str and len(jalali_date_str) == 10:
             try:
@@ -1102,7 +1494,7 @@ class BrsApiSyncService:
 
         def _parse_with_ins_id(data: Any) -> list[dict[str, Any]]:
             records = TsetmcParser.parse_transactions(data)
-            for r in records:
+            for ordinal, r in enumerate(records, start=1):
                 # ``id`` from the API is a per-symbol counter (starts at 1 for
                 # every symbol) — using it as the PK would collide across
                 # symbols and get dropped by ON CONFLICT DO NOTHING. Let the
@@ -1111,6 +1503,12 @@ class BrsApiSyncService:
                 r["symbol"] = symbol
                 # The requested date (Jalali) is what the trades belong to.
                 r["trade_date"] = jalali_date_str
+                r["source_key"] = build_intraday_source_key(
+                    symbol=symbol,
+                    trade_date=jalali_date_str,
+                    row=r.get("row"),
+                    fallback_ordinal=ordinal,
+                )
                 # gregorian_date is the TimescaleDB partition key — must be set
                 # explicitly; the trigger cannot fill it before TS partitioning.
                 r["gregorian_date"] = gregorian_date_val
@@ -1173,6 +1571,11 @@ class BrsApiSyncService:
             model_class=HistoricalDailyModel,
             params={"l18": symbol, "type": "0"},
             session=session,
+            # History.php returns the complete per-symbol series.  Replace the
+            # scoped snapshot only after a valid payload has been parsed so a
+            # failed provider response cannot erase the previous history.
+            truncate_first=True,
+            replace_filter={"symbol": symbol},
         )
 
     # ── History (Real/Legal) ───────────────────────
@@ -1197,6 +1600,10 @@ class BrsApiSyncService:
             model_class=HistoricalRealLegalModel,
             params={"l18": symbol, "type": "1"},
             session=session,
+            # This endpoint also returns the complete per-symbol series; keep
+            # replacement scoped to the requested symbol and transactional.
+            truncate_first=True,
+            replace_filter={"symbol": symbol},
         )
 
     # ── Symbol Detail ───────────────────────────────
@@ -1212,13 +1619,35 @@ class BrsApiSyncService:
                 rec["ins_id"] = ins_id
             return rec
 
-        return await self.sync(
+        report = await self.sync(
             endpoint=BrsApiEndpoints.SYMBOL_DETAIL,
             parser=_parse_with_ins_id,
             model_class=SymbolDetailModel,
             params={"l18": symbol},
             session=session,
         )
+        if report.success and report.items_count:
+            # Keep the canonical instrument registry in the same write path as
+            # provider-backed Symbol.php details. The repository is filtered
+            # to this symbol so an alerted-symbol refresh does not rescan or
+            # rewrite the whole detail table.
+            try:
+                from repositories.instrument_master_repository import (
+                    sync_instrument_master_from_symbol_details,
+                )
+
+                master_report = await sync_instrument_master_from_symbol_details(
+                    session,
+                    symbols=[symbol],
+                )
+                if master_report.get("prepared_rows", 0) == 0:
+                    logger.warning(
+                        "Symbol.php detail stored without a canonical instrument row: %s",
+                        symbol,
+                    )
+            except Exception:  # noqa: BLE001 — detail sync remains observable
+                logger.exception("Canonical instrument sync failed for %s", symbol)
+        return report
 
     # ── Shareholder ─────────────────────────────────
     async def sync_shareholders(
@@ -1253,6 +1682,11 @@ class BrsApiSyncService:
             parser=_parse_with_ins_id,
             model_class=ShareholderRecordModel,
             params={"l18": symbol},
+            # Shareholder.php returns the latest composition without a source
+            # timestamp. Keep exactly one replaceable snapshot per symbol/day,
+            # but perform the delete only after a valid response has parsed.
+            truncate_first=True,
+            replace_filter={"symbol": symbol, "date": fetch_date},
             session=session,
         )
 
@@ -1275,20 +1709,6 @@ class BrsApiSyncService:
                 realtime intraday bars). ``None`` = API default (full series).
         """
         ins_id = await self._lookup_ins_id(session, symbol)
-
-        if candle_type == "1":
-            # Realtime 2-min bars are ephemeral — refresh the symbol's intraday
-            # series each poll instead of appending duplicate bars for the same
-            # (symbol, date, time) across cycles.
-            from sqlalchemy import delete
-
-            await session.execute(
-                delete(CandlestickModel).where(
-                    CandlestickModel.symbol == symbol,
-                    CandlestickModel.candle_type == candle_type,
-                )
-            )
-            await session.flush()
 
         def _parse_with_ins_id(data: Any) -> list[dict[str, Any]]:
             records = TsetmcParser.parse_candlesticks(data)
@@ -1317,6 +1737,17 @@ class BrsApiSyncService:
             parser=_parse_with_ins_id,
             model_class=CandlestickModel,
             params=params,
+            # Realtime bars are a replaceable intraday snapshot.  Ask the
+            # generic pipeline to replace only this symbol/type *after* the
+            # response has been fetched and parsed successfully; deleting
+            # before fetch would lose the last valid series on timeout or a
+            # malformed provider payload.
+            truncate_first=candle_type == "1",
+            replace_filter=(
+                {"symbol": symbol, "candle_type": candle_type}
+                if candle_type == "1"
+                else None
+            ),
             session=session,
         )
 
@@ -1582,6 +2013,109 @@ class BrsApiSyncService:
         await session.commit()
         return reports
 
+    async def sync_iran_rates(
+        self,
+        session: AsyncSession,
+        sections: str = "gold,currency",
+        provider: IranRatesProvider | None = None,
+    ) -> list[SyncReport]:
+        """Store Tehran free-market gold and currency rates from NerkhAra.
+
+        This path intentionally does not convert units or overwrite stale
+        values with synthetic zeros. Existing rows are replaced only within
+        the requested section, matching the prior Gold/Currency refresh scope.
+        """
+        sync_log, _raw_payload = self._ensure_repos(session)
+        provider = provider or IranRatesProvider()
+        requested = [section.strip() for section in sections.split(",") if section.strip()]
+
+        try:
+            rows = await provider.fetch_rows()
+        except Exception as exc:  # noqa: BLE001 — provider boundary
+            message = f"NerkhAra: {type(exc).__name__}: {exc}"
+            reports = []
+            for section in requested:
+                report = SyncReport(
+                    endpoint=f"NerkhAra/{section}",
+                    success=False,
+                    outcome="source_error",
+                    error=message,
+                )
+                reports.append(report)
+                await sync_log.record(
+                    endpoint=f"NerkhAra/{section}",
+                    category="commodity",
+                    status="error",
+                    error_message=message,
+                    outcome="source_error",
+                )
+            await session.commit()
+            return reports
+
+        reports: list[SyncReport] = []
+        for section in requested:
+            section_rows = [row for row in rows if row.get("section") == section]
+            if not section_rows:
+                report = SyncReport(
+                    endpoint=f"NerkhAra/{section}",
+                    success=True,
+                    outcome="empty",
+                    items_count=0,
+                )
+                reports.append(report)
+                await sync_log.record(
+                    endpoint=f"NerkhAra/{section}",
+                    category="commodity",
+                    status="success",
+                    items_count=0,
+                    outcome="empty",
+                )
+                continue
+
+            start = time.monotonic()
+            try:
+                repo = BulkUpsertRepository(session, GoldCurrencyProPriceModel)
+                await repo.delete_where("section", section)
+                total = await repo.bulk_insert(section_rows)
+                await session.flush()
+                report = SyncReport(
+                    endpoint=f"NerkhAra/{section}",
+                    success=True,
+                    outcome="success",
+                    items_count=total,
+                    duration_ms=(time.monotonic() - start) * 1000,
+                )
+                reports.append(report)
+                await sync_log.record(
+                    endpoint=f"NerkhAra/{section}",
+                    category="commodity",
+                    status="success",
+                    items_count=total,
+                    duration_ms=report.duration_ms,
+                    outcome="success",
+                )
+                await session.commit()
+            except Exception as exc:  # noqa: BLE001 — storage boundary
+                await session.rollback()
+                message = f"DBError: {exc}"
+                report = SyncReport(
+                    endpoint=f"NerkhAra/{section}",
+                    success=False,
+                    outcome="storage_error",
+                    error=message,
+                    duration_ms=(time.monotonic() - start) * 1000,
+                )
+                reports.append(report)
+                await sync_log.record(
+                    endpoint=f"NerkhAra/{section}",
+                    category="commodity",
+                    status="error",
+                    error_message=message,
+                    duration_ms=report.duration_ms,
+                    outcome="storage_error",
+                )
+        return reports
+
     # ── Gold & Currency Pro (real-time sections) ────────
     async def sync_gold_currency_pro(
         self, session: AsyncSession, sections: str = "gold,currency,cryptocurrency"
@@ -1595,7 +2129,16 @@ class BrsApiSyncService:
 
         Returns one ``SyncReport`` per section.
         """
+        requested_sections = [s.strip() for s in sections.split(",") if s.strip()]
+        local_sections = [s for s in requested_sections if s in {"gold", "currency"}]
         reports: list[SyncReport] = []
+        if local_sections:
+            reports.extend(await self.sync_iran_rates(session, ",".join(local_sections)))
+            requested_sections = [s for s in requested_sections if s not in {"gold", "currency"}]
+            if not requested_sections:
+                return reports
+            sections = ",".join(requested_sections)
+
         start_all = time.monotonic()
 
         sync_log, raw_payload = self._ensure_repos(session)
@@ -1733,6 +2276,8 @@ class BrsApiSyncService:
             model_class=GoldCurrencyProDailyHistoryModel,
             params=params,
             truncate_first=False,
+            on_conflict_update=True,
+            conflict_target=["symbol", "date"],
             session=session,
         )
 
@@ -1755,6 +2300,8 @@ class BrsApiSyncService:
             model_class=GoldCoinHistoryModel,
             params=params or None,
             truncate_first=False,
+            on_conflict_update=True,
+            conflict_target=["symbol", "date"],
             session=session,
         )
 
@@ -1802,7 +2349,15 @@ class BrsApiSyncService:
     async def _attach_codal_instrument_refs(
         self, session: AsyncSession, records: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
-        """Attach ins_id and instrument_id to codal records by symbol."""
+        """Attach Codal refs only when the canonical master resolves them.
+
+        Codal announcements often contain only ``l18``.  Older code fell back
+        to the legacy ``instruments`` table and copied its id into the
+        canonical ``instrument_id`` column, which created orphan references.
+        Snapshot provider ids are now used only as exact lookup hints; the
+        final link must be a row from ``instrument_master``.  Ambiguous or
+        unresolved symbols stay explicitly unlinked.
+        """
         if not records:
             return records
 
@@ -1810,41 +2365,65 @@ class BrsApiSyncService:
         if not symbols:
             return records
 
-        from sqlalchemy import String, column, select, text
+        from sqlalchemy import or_, select
 
         from brsapi.models import SymbolSnapshotModel
+        from models.instrument_master import InstrumentMasterModel
 
-        lookup: dict[str, tuple[str | None, str | None]] = {}
+        provider_ids_by_symbol: dict[str, set[str]] = {}
 
         stmt = select(
             SymbolSnapshotModel.symbol,
             SymbolSnapshotModel.ins_id,
-            SymbolSnapshotModel.instrument_id,
         ).where(SymbolSnapshotModel.symbol.in_(symbols))
-        result = await session.execute(stmt)
-        for row in result:
-            lookup[row.symbol] = (row.ins_id, row.instrument_id)
+        try:
+            result = await session.execute(stmt)
+            for row in result:
+                if row.symbol and row.ins_id:
+                    provider_ids_by_symbol.setdefault(row.symbol, set()).add(str(row.ins_id))
+        except Exception as exc:  # noqa: BLE001 — identity enrichment is fail-closed
+            logger.warning(
+                "Codal snapshot identity lookup failed; continuing without provider hints (%s)",
+                type(exc).__name__,
+            )
 
-        missing = [s for s in symbols if s not in lookup]
-        if missing:
-            with contextlib.suppress(Exception):
-                stmt2 = (
-                    select(column("symbol", String), column("id", String).label("instrument_id"))
-                    .select_from(text("instruments"))
-                    .where(column("symbol", String).in_(missing))
-                )
-                result2 = await session.execute(stmt2)
-                for row in result2:
-                    lookup[row.symbol] = (None, str(row.instrument_id) if row.instrument_id else None)
+        provider_ids = {
+            provider_id
+            for values in provider_ids_by_symbol.values()
+            for provider_id in values
+        }
+        conditions = [InstrumentMasterModel.l18.in_(symbols)]
+        if provider_ids:
+            conditions.extend(
+                [
+                    InstrumentMasterModel.id.in_(provider_ids),
+                    InstrumentMasterModel.brsapi_id.in_(provider_ids),
+                ]
+            )
+        master_rows: list[dict[str, Any]] = []
+        try:
+            master_result = await session.execute(
+                select(
+                    InstrumentMasterModel.id,
+                    InstrumentMasterModel.l18,
+                    InstrumentMasterModel.brsapi_id,
+                ).where(or_(*conditions))
+            )
+            master_rows = [dict(row) for row in master_result.mappings().all()]
+        except Exception as exc:  # noqa: BLE001 — unresolved refs must remain NULL
+            logger.warning(
+                "Codal canonical instrument lookup failed; leaving refs unlinked (%s)",
+                type(exc).__name__,
+            )
+        refs_by_symbol = resolve_unique_instrument_refs(
+            symbols=symbols,
+            provider_ids_by_symbol=provider_ids_by_symbol,
+            master_rows=master_rows,
+        )
 
         for r in records:
             sym = r.get("symbol", "")
-            ins_id: str | None = None
-            instrument_id: str | None = None
-            if sym in lookup:
-                ins, instr = lookup[sym]
-                ins_id = ins
-                instrument_id = instr
+            ins_id, instrument_id = refs_by_symbol.get(sym, (None, None))
             r["ins_id"] = ins_id
             r["instrument_id"] = instrument_id
 
@@ -1858,6 +2437,12 @@ class BrsApiSyncService:
         max_pages: int | None = None,
         on_page_processed: Callable[[int, int], Awaitable[None]] | None = None,
         stop_date: str | None = None,
+        date_start: str | None = None,
+        date_end: str | None = None,
+        date_field: str | None = None,
+        l18: str | None = None,
+        l30: str | None = None,
+        title: str | None = None,
     ) -> SyncReport:
         """Sync Codal announcements with pagination.
 
@@ -1877,11 +2462,46 @@ class BrsApiSyncService:
                 month" without walking the whole archive.
         """
         start_time = time.monotonic()
+        query = validate_codal_query(
+            date_start=date_start,
+            date_end=date_end,
+            date_field=date_field,
+            page=start_page,
+        )
+        normalized_date_start = query.get("date_start")
+        normalized_date_end = query.get("date_end")
+        normalized_date_field = query.get("date_field")
+        if normalized_date_start is not None:
+            date_start = str(normalized_date_start)
+        if normalized_date_end is not None:
+            date_end = str(normalized_date_end)
+        if normalized_date_field is not None:
+            date_field = str(normalized_date_field)
+        if stop_date is not None:
+            stop_date = str(
+                validate_codal_query(date_start=stop_date)["date_start"]
+            )
         client = await self._ensure_client()
         sync_log, _raw_payload = self._ensure_repos(session)
         repo = BulkUpsertRepository(session, CodalAnnouncementModel)
 
-        current_page = start_page
+        # Provider date bounds apply to the selected date field, not necessarily publication.
+        fixed_params = {
+            name: value.strip()
+            for name, value in (("l18", l18), ("l30", l30), ("title", title))
+            if value and value.strip()
+        }
+        if stop_date and date_field not in (None, "date_publish"):
+            raise ValueError("stop_date requires ordering by publication date")
+        if date_start:
+            fixed_params["date_start"] = date_start
+        if date_end:
+            fixed_params["date_end"] = date_end
+        if date_field:
+            fixed_params["date_field"] = date_field
+
+        current_page = int(query["page"])
+        start_page = current_page
         total_inserted = 0
         # When resuming from a non-first page we must fetch once to learn the
         # real page count; init to start_page so the loop body always runs at
@@ -1889,12 +2509,29 @@ class BrsApiSyncService:
         total_pages_api = max(1, start_page)
         pages_processed = 0
 
+        # Incremental runs stop on a date boundary, not only on "a page of
+        # duplicates": rows written before the v2 migration carry Persian-digit
+        # Jalali dates, so their content_hash never matches the normalized v2
+        # hash and the duplicate check alone walked all 31k pages.
+        baseline_jalali: str | None = None
+        if not backfill and not fixed_params:
+            from sqlalchemy import func as sa_func
+            from sqlalchemy import select as sa_select
+
+            latest = await session.scalar(
+                sa_select(sa_func.max(CodalAnnouncementModel.gregorian_date))
+            )
+            if latest is not None:
+                import jdatetime
+
+                baseline_jalali = jdatetime.date.fromgregorian(date=latest).strftime("%Y-%m-%d")
+
         while current_page <= total_pages_api:
             iter_start = time.monotonic()
 
             result = await client.fetch(
                 BrsApiEndpoints.CODAL_ANNOUNCEMENT,
-                params={"page": str(current_page)},
+                params={**fixed_params, "page": str(current_page)},
             )
 
             if not result.success:
@@ -1921,6 +2558,10 @@ class BrsApiSyncService:
             brs_resp: BrsApiResponse = result.value
             try:
                 parsed = CodalParser.parse(brs_resp.data)
+                if parsed.get("page", current_page) != current_page:
+                    raise ValueError("Codal response page differs from requested page")
+                if "date_field" in parsed and parsed["date_field"] != (date_field or "date_send"):
+                    raise ValueError("Codal response date field differs from requested field")
             except Exception as exc:
                 # One unreadable page must not escape the paged backfill: record
                 # it so the dashboard shows a parse_error with its code.
@@ -1970,9 +2611,47 @@ class BrsApiSyncService:
                     )
                     break
 
+            # Incremental baseline stop: once a page's newest announcement is
+            # not newer than what the DB already had before this run, we have
+            # caught up. This replaces relying on content_hash equality, which
+            # legacy Persian-digit rows can never satisfy.
+            if not backfill and baseline_jalali and records:
+                from brsapi.parsers.codal import normalize_jalali_date
+
+                baseline_dates = [
+                    normalize_jalali_date(r.get("date_publish", "")) for r in records
+                ]
+                valid_baseline = [d for d in baseline_dates if len(d) == 10]
+                if valid_baseline and max(valid_baseline) < baseline_jalali:
+                    logger.info(
+                        "Codal incremental sync reached the pre-run baseline %s at page %d — stopping",
+                        baseline_jalali,
+                        current_page,
+                    )
+                    break
+
             inserted = 0
+            new_on_page = 0
             if records:
                 try:
+                    # ``bulk_insert`` cannot report a true count for
+                    # ON CONFLICT DO NOTHING (asyncpg gives no rowcount), so it
+                    # returns ``attempted``. The incremental stop depends on
+                    # knowing whether this page brought anything new — check the
+                    # existing content hashes explicitly.
+                    hashes = [r.get("content_hash") for r in records if r.get("content_hash")]
+                    if hashes:
+                        from sqlalchemy import select as sa_sel
+
+                        seen_rows = await session.execute(
+                            sa_sel(CodalAnnouncementModel.content_hash).where(
+                                CodalAnnouncementModel.content_hash.in_(hashes)
+                            )
+                        )
+                        seen = {row[0] for row in seen_rows}
+                        new_on_page = sum(1 for h in hashes if h not in seen)
+                    else:
+                        new_on_page = len(records)
                     inserted = await repo.bulk_insert(records)
                     await session.commit()
                 except Exception as exc:
@@ -1997,7 +2676,7 @@ class BrsApiSyncService:
                         duration_ms=elapsed_ms,
                     )
 
-            total_inserted += inserted
+            total_inserted += new_on_page
             pages_processed += 1
 
             # Let the caller persist a checkpoint after every page (resumable
@@ -2009,16 +2688,17 @@ class BrsApiSyncService:
                     logger.warning("Codal on_page_processed callback failed", exc_info=True)
 
             logger.info(
-                "Codal page %d/%d processed (inserted %d/%d)",
+                "Codal page %d/%d processed (new %d, attempted %d/%d)",
                 current_page,
                 total_pages_api,
+                new_on_page,
                 inserted,
                 len(records),
             )
 
             # Incremental sync stop condition: a full page of duplicates means
             # we've caught up with existing data.
-            if not backfill and inserted == 0 and len(records) > 0:
+            if not backfill and new_on_page == 0 and len(records) > 0:
                 logger.info("Codal incremental sync reached existing data at page %d.", current_page)
                 break
 
@@ -2071,7 +2751,7 @@ class BrsApiSyncService:
         """
         reports: list[SyncReport] = []
         operations = [
-            ("TSETMC Symbols", lambda: self.sync_all_symbols(session)),
+            ("TSETMC Symbols (types 1-5)", lambda: self.sync_all_symbols_by_types(session)),
             ("TSETMC Index", lambda: self.sync_index(session, "1")),
             ("TSETMC Index (Farabours)", lambda: self.sync_index(session, "2")),
             ("TSETMC Options", lambda: self.sync_options(session)),

@@ -38,8 +38,8 @@ import hashlib
 import hmac
 import json
 import logging
-import os
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -52,10 +52,9 @@ _DEFAULT_MAXSIZE = 20  # max 20 models in LRU cache at any time
 # ML-007: a pickled model is executable code. Loading an artifact whose bytes
 # do not match the hash recorded at save time means the file changed after it
 # was produced — corruption at best, tampering at worst — so it is refused.
-# ``ML_ALLOW_UNVERIFIED_MODELS=1`` is the explicit escape hatch for legacy
-# artifacts written before hashing existed.
-_ALLOW_UNVERIFIED_ENV = "ML_ALLOW_UNVERIFIED_MODELS"
-_TRUTHY = {"1", "true", "yes", "on"}
+# Legacy artifacts without a recorded digest are never loaded.  A runtime
+# escape hatch would turn a supply-chain control into an operator flag and
+# would make a private deployment fail open by accident.
 _ALGORITHM_PREFIXES = [
     "xgboost",
     "lightgbm",
@@ -85,12 +84,19 @@ class ModelLoader:
         self,
         base_dir: str | None = None,
         maxsize: int = _DEFAULT_MAXSIZE,
+        owner_id: str | None = None,
+        tenant_id: str | None = None,
+        allow_public_fallback: bool = True,
     ) -> None:
         # Same root resolution as ArtifactManager (audit F-01): the configured
         # ML_MODEL_DIR may be empty while the artifacts live in ml_artifacts/.
-        from ml.artifacts import resolve_artifact_root
+        from ml.artifacts import owner_artifact_root, resolve_artifact_root
 
-        self._base_dir = resolve_artifact_root(base_dir)
+        self._public_base_dir = resolve_artifact_root(base_dir)
+        self.owner_id = owner_id
+        self.tenant_id = tenant_id
+        self.allow_public_fallback = allow_public_fallback
+        self._base_dir = owner_artifact_root(self._public_base_dir, owner_id, tenant_id)
         self._base_dir.mkdir(parents=True, exist_ok=True)
         self._maxsize = maxsize
 
@@ -100,7 +106,12 @@ class ModelLoader:
         )
 
         # Model → (timestamp, model_obj, symbol, algorithm)  for invalidation.
+        # This dict intentionally keeps *all* loaded versions so invalidate()
+        # can evict an older version after a retrain; it is NOT the LRU view.
         self._loaded: dict[str, _CacheEntry] = {}
+        # Keys currently resident in the bounded LRU, most-recent last. Used
+        # only for diagnostics so cached_symbols never over-reports hot models.
+        self._resident_keys: OrderedDict[str, None] = OrderedDict()
 
     # ── Public API ─────────────────────────────────────────────────────────
 
@@ -140,6 +151,13 @@ class ModelLoader:
                     symbol=symbol,
                     algorithm=algo,
                 )
+                # Track the LRU's actual working set for diagnostics. Moving
+                # to the end marks this key most-recently used; trimming keeps
+                # the view in sync with functools.lru_cache(maxsize=self._maxsize).
+                self._resident_keys.pop(cache_key, None)
+                self._resident_keys[cache_key] = None
+                while len(self._resident_keys) > self._maxsize:
+                    self._resident_keys.popitem(last=False)
                 return model
             except FileNotFoundError:
                 continue
@@ -241,16 +259,24 @@ class ModelLoader:
         self._load_cached = functools.lru_cache(maxsize=self._maxsize)(
             self._load_from_disk
         )
+        self._resident_keys.clear()
         # Warm the new LRU with the survivors (oldest-first so LRU is fresh).
         for key, entry in sorted(remaining.items(), key=lambda kv: kv[1].timestamp):
             self._load_cached(key)  # side-effect: populates LRU
             self._loaded[key] = entry
+            self._resident_keys[key] = None
+            while len(self._resident_keys) > self._maxsize:
+                self._resident_keys.popitem(last=False)
 
         logger.info("Invalidated model cache for %s (%s)", symbol, algorithm or "all")
 
     def list_cached_symbols(self) -> list[str]:
-        """Return symbols whose models are currently hot in cache."""
-        return sorted({e.symbol for e in self._loaded.values()})
+        """Return symbols whose models are currently hot in the LRU cache."""
+        return sorted({
+            self._loaded[key].symbol
+            for key in self._resident_keys
+            if key in self._loaded
+        })
 
     def cache_info(self) -> dict[str, Any]:
         """Diagnostic info about the LRU cache."""
@@ -267,6 +293,7 @@ class ModelLoader:
         """Evict all cached models (e.g. before a full reload)."""
         self._loaded.clear()
         self._load_cached.cache_clear()
+        self._resident_keys.clear()
         logger.info("ModelLoader cache cleared")
 
     # ── Internal ───────────────────────────────────────────────────────────
@@ -282,8 +309,11 @@ class ModelLoader:
         """
         from ml.artifacts import MODEL_FILE_CANDIDATES, latest_version
 
-        artifact_dir = self._base_dir / model_key
-        if not artifact_dir.is_dir():
+        roots = [self._base_dir]
+        if self.owner_id is not None and self.allow_public_fallback:
+            roots.append(self._public_base_dir)
+        artifact_dir = next((root / model_key for root in roots if (root / model_key).is_dir()), None)
+        if artifact_dir is None:
             return None
 
         version = latest_version(artifact_dir)
@@ -348,16 +378,10 @@ class ModelLoader:
                     )
             return
 
-        if os.environ.get(_ALLOW_UNVERIFIED_ENV, "").strip().lower() in _TRUTHY:
-            logger.warning(
-                "Loading unverified model artifact %s (%s=1)", model_file, _ALLOW_UNVERIFIED_ENV
-            )
-            return
-
         raise ValueError(
             f"ML-007: refusing to unpickle {model_file} — metadata.json records no "
             f"artifact_hash/checksum for it, so its integrity cannot be proven. "
-            f"Set {_ALLOW_UNVERIFIED_ENV}=1 to load legacy artifacts at your own risk."
+            "Re-export or re-train the artifact with a recorded digest."
         )
 
     def _load_from_disk(self, cache_key: str) -> Any:
@@ -374,9 +398,12 @@ class ModelLoader:
         # ``algorithm_symbol@version`` pins an exact version folder; without the
         # suffix the newest one is used (``latest_path.txt`` aware).
         model_key, _, pinned = cache_key.partition("@")
-        artifact_dir = self._base_dir / model_key
-        if not artifact_dir.is_dir():
-            raise FileNotFoundError(f"No artifact directory: {artifact_dir}")
+        roots = [self._base_dir]
+        if self.owner_id is not None and self.allow_public_fallback:
+            roots.append(self._public_base_dir)
+        artifact_dir = next((root / model_key for root in roots if (root / model_key).is_dir()), None)
+        if artifact_dir is None:
+            raise FileNotFoundError(f"No artifact directory: {self._base_dir / model_key}")
 
         version = pinned or latest_version(artifact_dir)
         search_dirs = [artifact_dir]
@@ -423,14 +450,27 @@ class _CacheEntry:
 # ── Global singleton ────────────────────────────────────────────────────────
 
 _model_loader: ModelLoader | None = None
+_model_loaders: dict[tuple[str, str | None], ModelLoader] = {}
 
 
 def get_model_loader(
     base_dir: str | None = None,
     maxsize: int = _DEFAULT_MAXSIZE,
+    owner_id: str | None = None,
+    tenant_id: str | None = None,
 ) -> ModelLoader:
-    """Get or create the global ModelLoader singleton."""
+    """Get a stable loader, isolated by owner when requested."""
     global _model_loader
+    if owner_id is not None:
+        key = (owner_id, tenant_id)
+        if key not in _model_loaders:
+            _model_loaders[key] = ModelLoader(
+                base_dir=base_dir,
+                maxsize=maxsize,
+                owner_id=owner_id,
+                tenant_id=tenant_id,
+            )
+        return _model_loaders[key]
     if _model_loader is None:
         _model_loader = ModelLoader(base_dir=base_dir, maxsize=maxsize)
     return _model_loader

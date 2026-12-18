@@ -78,7 +78,7 @@ class TabdealClient:
 
     async def _delete(self, path: str, params: dict[str, Any] | None = None, auth: bool = True) -> Any:
         p = dict(params or {})
-        if auth and self.secret:
+        if auth and self.api_secret:
             p = self._sign(p)
         resp = await self._http.delete(path, params=p, headers=self._headers())
         resp.raise_for_status()
@@ -270,10 +270,22 @@ class TabdealClient:
         return await self._post(f"{SPOT_PREFIX}/userDataStream", auth=False)
 
     async def renew_listen_key(self, listen_key: str) -> dict:
-        return await self._http.put(f"{SPOT_PREFIX}/userDataStream", data={"listenKey": listen_key}, headers=self._headers())
+        response = await self._http.put(
+            f"{SPOT_PREFIX}/userDataStream",
+            data={"listenKey": listen_key},
+            headers=self._headers(),
+        )
+        response.raise_for_status()
+        return response.json()
 
     async def close_listen_key(self, listen_key: str) -> dict:
-        return await self._http.delete(f"{SPOT_PREFIX}/userDataStream", params={"listenKey": listen_key}, headers=self._headers())
+        response = await self._http.delete(
+            f"{SPOT_PREFIX}/userDataStream",
+            params={"listenKey": listen_key},
+            headers=self._headers(),
+        )
+        response.raise_for_status()
+        return response.json()
 
     # ══════════════════════════════════════════════════════════════
     #  ISOLATED MARGIN

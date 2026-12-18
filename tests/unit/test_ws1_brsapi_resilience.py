@@ -47,7 +47,7 @@ def _make_all_hanging_service() -> BrsApiSyncService:
 
     # Patch each individual method called by sync_all()
     for method_name in (
-        "sync_all_symbols", "sync_index", "sync_options",
+        "sync_all_symbols_by_types", "sync_index", "sync_options",
         "sync_ime_futures", "sync_ime_options", "sync_ime_certificates",
         "sync_ime_funds", "sync_commodities", "sync_crypto", "sync_gold_currency",
     ):
@@ -106,7 +106,7 @@ async def test_sync_all_continues_after_timeout():
             await asyncio.sleep(9999)  # only the first op hangs
         return SyncReport(endpoint="mock", success=True, outcome="ok")
 
-    service.sync_all_symbols = _first_hangs_rest_fast
+    service.sync_all_symbols_by_types = _first_hangs_rest_fast
     service.sync_index = _first_hangs_rest_fast
     service.sync_options = _first_hangs_rest_fast
     service.sync_ime_futures = _first_hangs_rest_fast
@@ -196,6 +196,8 @@ async def test_retry_delays_have_jitter():
     import httpx
 
     import brsapi.client as client_mod
+    from brsapi.budget import BrsApiBudgetGovernor
+    from brsapi.rate_limiter import RateLimiter
 
     recorded_sleeps: list[float] = []
 
@@ -216,13 +218,21 @@ async def test_retry_delays_have_jitter():
 
     # Build two clients with the SAME backoff params
     max_retries = 3
-    client_a = client_mod.BrsApiClient()
+    limiter_a = RateLimiter(daily_limit=100, five_min_limit=100)
+    client_a = client_mod.BrsApiClient(
+        rate_limiter=limiter_a,
+        budget_governor=BrsApiBudgetGovernor(rate_limiter=limiter_a, persist=False),
+    )
     client_a._client = mock_http
     client_a._max_retries = max_retries
     client_a._backoff_base = 2.0
     client_a._backoff_max = 60.0
 
-    client_b = client_mod.BrsApiClient()
+    limiter_b = RateLimiter(daily_limit=100, five_min_limit=100)
+    client_b = client_mod.BrsApiClient(
+        rate_limiter=limiter_b,
+        budget_governor=BrsApiBudgetGovernor(rate_limiter=limiter_b, persist=False),
+    )
     client_b._client = mock_http
     client_b._max_retries = max_retries
     client_b._backoff_base = 2.0

@@ -40,7 +40,7 @@ def _make_row(
     code: str = "12345",
     symbol: str = "فولاد",
     link: str = "",
-    link_excel: str = "https://api.brsapi.ir/files/fa.xlsx",
+    link_excel: str = "https://codal.ir/files/fa.xlsx",
     link_pdf: str = "",
     date_publish: str = "2026-01-15",
     title: str = "گزارش عملکرد ماهانه",
@@ -48,7 +48,7 @@ def _make_row(
     return (code, symbol, link, link_excel, link_pdf, date_publish, title)
 
 
-def _make_client(content: bytes = b"<html><tr><td>x</td></tr></html>", error: Exception | None = None) -> MagicMock:
+def _make_client(content: bytes = b"<html><table><tr><td>x</td></tr></table></html>", error: Exception | None = None) -> MagicMock:
     resp = MagicMock()
     resp.content = content
     resp.raise_for_status = MagicMock()
@@ -94,8 +94,8 @@ class TestDownloadAndImportAll:
     async def test_downloads_and_parses_all_rows(self, tmp_path) -> None:
         """Every announcement with a link is downloaded, parsed and stored."""
         rows = [
-            _make_row(code="1", symbol="فولاد", link_excel="https://api.brsapi.ir/files/fa1.xlsx"),
-            _make_row(code="2", symbol="خودرو", link_excel="https://api.brsapi.ir/files/fa2.xlsx"),
+            _make_row(code="1", symbol="فولاد", link_excel="https://codal.ir/files/fa1.xlsx"),
+            _make_row(code="2", symbol="خودرو", link_excel="https://codal.ir/files/fa2.xlsx"),
         ]
         session = _make_session(rows)
         service = CodalDownloadService(session, download_dir=str(tmp_path), concurrency=2)
@@ -130,10 +130,10 @@ class TestDownloadAndImportAll:
 
     @pytest.mark.asyncio
     async def test_normalizes_relative_and_bare_links(self, tmp_path) -> None:
-        """Relative links get the BrsApi base prepended; bare links get https://."""
+        """Relative and absolute official links are served from Codal."""
         rows = [
             _make_row(code="1", symbol="فولاد", link_excel="/files/fa1.xlsx"),
-            _make_row(code="2", symbol="خودرو", link_excel="codal.ir/files/fa2.xlsx"),
+            _make_row(code="2", symbol="خودرو", link_excel="https://codal.ir/files/fa2.xlsx"),
         ]
         session = _make_session(rows)
         service = CodalDownloadService(session, download_dir=str(tmp_path), concurrency=2)
@@ -155,7 +155,7 @@ class TestDownloadAndImportAll:
 
         assert summary.downloaded == 2
         called_urls = [call.args[0] for call in client.get.await_args_list]
-        assert "https://api.brsapi.ir/files/fa1.xlsx" in called_urls
+        assert "https://codal.ir/files/fa1.xlsx" in called_urls
         assert "https://codal.ir/files/fa2.xlsx" in called_urls
 
     @pytest.mark.asyncio
@@ -188,10 +188,10 @@ class TestDownloadAndImportAll:
         sym_dir.mkdir(parents=True, exist_ok=True)
         import hashlib as _hashlib
 
-        raw_link = "https://api.brsapi.ir/files/fa.xlsx"  # default _make_row excel link
+        raw_link = "https://codal.ir/files/fa.xlsx"  # default _make_row excel link
         digest = _hashlib.sha1(raw_link.encode("utf-8")).hexdigest()[:8]
         existing = sym_dir / f"فولاد_codal_2026-01-15_{digest}.xlsx"
-        existing.write_bytes(b"x" * 200)  # > 100 bytes
+        existing.write_bytes(b"<html><table><tr><td>" + b"x" * 200 + b"</td></tr></table></html>")
 
         with (
             patch(
@@ -239,6 +239,44 @@ class TestDownloadAndImportAll:
         assert summary.parsed == 0
         assert summary.parse_errors == 1
         assert summary.errors and "parse error" in summary.errors[0]
+
+
+class TestInvalidExcelResponse:
+    @pytest.mark.asyncio
+    async def test_http_success_with_error_page_is_not_saved_or_parsed(self, tmp_path) -> None:
+        session = _make_session([_make_row(symbol="ABC")])
+        service = CodalDownloadService(session, download_dir=str(tmp_path))
+        service._http_client = _make_client(
+            b"<html><title>Access Denied</title><table><tr><td>Captcha</td></tr></table></html>"
+        )
+        with patch("services.codal_download_service.parse_report") as parse:
+            summary = await service.download_and_import_all()
+        assert (summary.downloaded, summary.parsed, summary.failed) == (0, 0, 1)
+        assert not list(tmp_path.rglob("*.xlsx"))
+        parse.assert_not_called()
+        session.add_all.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_invalid_legacy_cache_is_preserved_and_not_parsed(self, tmp_path) -> None:
+        import hashlib
+
+        url = "https://codal.ir/files/fa.xlsx"
+        key = hashlib.sha1(url.encode(), usedforsecurity=False).hexdigest()[:8]
+        original = tmp_path / "ABC" / f"ABC_codal_2026-01-15_{key}.xlsx"
+        original.parent.mkdir()
+        bad = b"<html>Access Denied</html>" + b"x" * 200
+        original.write_bytes(bad)
+        session = _make_session([_make_row(symbol="ABC")])
+        service = CodalDownloadService(session, download_dir=str(tmp_path))
+        service._http_client = _make_client()
+        with patch("services.codal_download_service.parse_report", return_value={"error": "test"}) as parse:
+            summary = await service.download_and_import_all()
+        assert summary.downloaded == 1
+        assert original.read_bytes() == bad
+        verified = original.with_name(f"{original.stem}_verified.xlsx")
+        assert verified.is_file()
+        parse.assert_called_once_with(str(verified))
+        service._http_client.get.assert_awaited_once()
 
 
 class TestClose:

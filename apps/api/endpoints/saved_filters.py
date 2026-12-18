@@ -8,9 +8,9 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import and_, delete, func, select, update
 
-from apps.api.dependencies import get_current_user
+from apps.api.dependencies import TenantContext, get_tenant_context
 from core.database import get_session
 from core.logging import get_logger
 from models.saved_filter import SavedFilter
@@ -19,6 +19,15 @@ from schemas.common.responses import ApiResponse
 logger = get_logger(__name__)
 
 router = APIRouter()
+
+
+def _owner_scope(model, *, user_id: str, tenant_id: str):
+    """Require the exact owner and tenant for private saved filters."""
+
+    return and_(
+        model.user_id == user_id,
+        model.tenant_id == tenant_id,
+    )
 
 
 # ── Schemas ──────────────────────────────────────────────────────────────────
@@ -73,16 +82,14 @@ class SavedFilterResponse(BaseModel):
     description="Get all saved filters for the current user.",
 )
 async def list_saved_filters(
-    current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[list[SavedFilterResponse]]:
-    user_id = current_user.get("sub", "")
-    if not user_id:
-        return ApiResponse(success=False, data=[], error={"message": "Unauthorized"})
+    user_id = context.subject_id
 
     async for session in get_session():
         result = await session.execute(
             select(SavedFilter)
-            .where(SavedFilter.user_id == user_id)
+            .where(_owner_scope(SavedFilter, user_id=user_id, tenant_id=context.tenant_id))
             .order_by(SavedFilter.is_default.desc(), SavedFilter.usage_count.desc(), SavedFilter.created_at.desc())
         )
         rows = result.scalars().all()
@@ -120,11 +127,9 @@ async def list_saved_filters(
 )
 async def create_saved_filter(
     body: SavedFilterCreate,
-    current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[SavedFilterResponse]:
-    user_id = current_user.get("sub", "")
-    if not user_id:
-        return ApiResponse(success=False, data=None, error={"message": "Unauthorized"})
+    user_id = context.subject_id
 
     filters_json = json.dumps(body.filters, ensure_ascii=False, default=str)
 
@@ -132,7 +137,9 @@ async def create_saved_filter(
     async for session in get_session():
         # Check max saved filters per user (limit to 50)
         count_result = await session.execute(
-            select(func.count()).where(SavedFilter.user_id == user_id)
+            select(func.count()).where(
+                _owner_scope(SavedFilter, user_id=user_id, tenant_id=context.tenant_id)
+            )
         )
         count = count_result.scalar() or 0
         if count >= 50:
@@ -142,11 +149,15 @@ async def create_saved_filter(
         if body.is_default:
             await session.execute(
                 update(SavedFilter)
-                .where(SavedFilter.user_id == user_id, SavedFilter.is_default)
+                .where(
+                    _owner_scope(SavedFilter, user_id=user_id, tenant_id=context.tenant_id),
+                    SavedFilter.is_default,
+                )
                 .values(is_default=False)
             )
 
         new_filter = SavedFilter(
+            tenant_id=context.tenant_id,
             user_id=user_id,
             name=body.name,
             description=body.description,
@@ -189,15 +200,16 @@ async def create_saved_filter(
 async def update_saved_filter(
     filter_id: int,
     body: SavedFilterUpdate,
-    current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[SavedFilterResponse]:
-    user_id = current_user.get("sub", "")
-    if not user_id:
-        return ApiResponse(success=False, data=None, error={"message": "Unauthorized"})
+    user_id = context.subject_id
 
     async for session in get_session():
         result = await session.execute(
-            select(SavedFilter).where(SavedFilter.id == filter_id, SavedFilter.user_id == user_id)
+            select(SavedFilter).where(
+                SavedFilter.id == filter_id,
+                _owner_scope(SavedFilter, user_id=user_id, tenant_id=context.tenant_id),
+            )
         )
         existing = result.scalar_one_or_none()
         if not existing:
@@ -225,7 +237,10 @@ async def update_saved_filter(
             if body.is_default:
                 await session.execute(
                     update(SavedFilter)
-                    .where(SavedFilter.user_id == user_id, SavedFilter.is_default)
+                    .where(
+                        _owner_scope(SavedFilter, user_id=user_id, tenant_id=context.tenant_id),
+                        SavedFilter.is_default,
+                    )
                     .values(is_default=False)
                 )
             update_data["is_default"] = body.is_default
@@ -233,12 +248,22 @@ async def update_saved_filter(
         if update_data:
             update_data["updated_at"] = datetime.now(UTC).replace(tzinfo=None)
             await session.execute(
-                update(SavedFilter).where(SavedFilter.id == filter_id).values(**update_data)
+                update(SavedFilter)
+                .where(
+                    SavedFilter.id == filter_id,
+                    _owner_scope(SavedFilter, user_id=user_id, tenant_id=context.tenant_id),
+                )
+                .values(**update_data)
             )
             await session.commit()
 
         # Re-fetch
-        result = await session.execute(select(SavedFilter).where(SavedFilter.id == filter_id))
+        result = await session.execute(
+            select(SavedFilter).where(
+                SavedFilter.id == filter_id,
+                _owner_scope(SavedFilter, user_id=user_id, tenant_id=context.tenant_id),
+            )
+        )
         updated = result.scalar_one()
         try:
             filters = json.loads(updated.filters_json) if updated.filters_json else []
@@ -272,15 +297,16 @@ async def update_saved_filter(
 )
 async def use_saved_filter(
     filter_id: int,
-    current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
-    user_id = current_user.get("sub", "")
-    if not user_id:
-        return ApiResponse(success=False, data=None, error={"message": "Unauthorized"})
+    user_id = context.subject_id
 
     async for session in get_session():
         result = await session.execute(
-            select(SavedFilter).where(SavedFilter.id == filter_id, SavedFilter.user_id == user_id)
+            select(SavedFilter).where(
+                SavedFilter.id == filter_id,
+                _owner_scope(SavedFilter, user_id=user_id, tenant_id=context.tenant_id),
+            )
         )
         existing = result.scalar_one_or_none()
         if not existing:
@@ -288,7 +314,10 @@ async def use_saved_filter(
 
         await session.execute(
             update(SavedFilter)
-            .where(SavedFilter.id == filter_id)
+            .where(
+                SavedFilter.id == filter_id,
+                _owner_scope(SavedFilter, user_id=user_id, tenant_id=context.tenant_id),
+            )
             .values(
                 usage_count=SavedFilter.usage_count + 1,
                 last_used_at=datetime.now(UTC).replace(tzinfo=None),
@@ -307,21 +336,27 @@ async def use_saved_filter(
 )
 async def delete_saved_filter(
     filter_id: int,
-    current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
-    user_id = current_user.get("sub", "")
-    if not user_id:
-        return ApiResponse(success=False, data=None, error={"message": "Unauthorized"})
+    user_id = context.subject_id
 
     async for session in get_session():
         result = await session.execute(
-            select(SavedFilter).where(SavedFilter.id == filter_id, SavedFilter.user_id == user_id)
+            select(SavedFilter).where(
+                SavedFilter.id == filter_id,
+                _owner_scope(SavedFilter, user_id=user_id, tenant_id=context.tenant_id),
+            )
         )
         existing = result.scalar_one_or_none()
         if not existing:
             raise HTTPException(status_code=404, detail="Filter not found")
 
-        await session.execute(delete(SavedFilter).where(SavedFilter.id == filter_id))
+        await session.execute(
+            delete(SavedFilter).where(
+                SavedFilter.id == filter_id,
+                _owner_scope(SavedFilter, user_id=user_id, tenant_id=context.tenant_id),
+            )
+        )
         await session.commit()
         break
 

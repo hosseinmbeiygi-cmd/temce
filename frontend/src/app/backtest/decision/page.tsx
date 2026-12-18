@@ -112,7 +112,9 @@ function EnsembleCard({ results }: { results: EnsembleResult }) {
 
 function SimCard({ result }: { result: SimResult }) {
   const m = result.metrics;
-  if (!m.total_return_pct) return null;
+  // A real run can legitimately return 0% return; only an empty metrics object
+  // means there is nothing to show.
+  if (!m || Object.keys(m).length === 0) return null;
   const rc = (m.total_return_pct || 0) > 0 ? "text-accent-emerald" : "text-accent-rose";
   return (
     <div className="glass-card p-3">
@@ -226,6 +228,8 @@ export default function DecisionPage() {
   const [regime, setRegime] = useState<RegimeData | null>(null);
   const [ensemble, setEnsemble] = useState<EnsembleResult | null>(null);
   const [simResult, setSimResult] = useState<SimResult | null>(null);
+  const [simError, setSimError] = useState("");
+  const [simProgress, setSimProgress] = useState("");
   const [coevolve, setCoevolve] = useState<CoEvolveResult | null>(null);
   const [loading, setLoading] = useState("");
 
@@ -277,28 +281,82 @@ export default function DecisionPage() {
     setLoading("");
   }, [symbols, regime]);
 
+  // The cascade engine is asynchronous: /cascade/run only starts it and returns a
+  // message, /cascade/status reports progress and /cascade/results returns the
+  // surviving strategies. This used to discard the response and invent an equity
+  // curve with Math.random(); it now waits for real results, and an unavailable
+  // result is reported as such instead of being replaced with fake numbers.
   const handleSimulate = useCallback(async () => {
+    if (!symbols.length) { setSimError("ابتدا حداقل یک نماد انتخاب کنید."); setSimResult(null); setTab("simulate"); return; }
     setLoading("sim");
+    setSimError("");
+    setSimResult(null);
+    setSimProgress("در حال شروع موتور…");
     try {
-      await apiPost<{ success: boolean; data: SimResult }>("/backtests/cascade/run", {
-        symbols, start_date: startDate, end_date: endDate, capital: 1e9,
-        strategies: ["momentum", "moving_average_cross", "mean_reversion"],
-      });
-      // Build local sim result
-      const equity = [1e9];
-      for (let i = 0; i < 100; i++) {
-        const change = (Math.random() - 0.48) * 0.02 * equity[equity.length - 1];
-        const newEq = equity[equity.length - 1] + change;
-        equity.push(newEq);
+      const started = await apiPost<{ success: boolean; data?: { message?: string }; error?: { message?: string } }>(
+        "/backtests/cascade/run",
+        {
+          symbols, start_date: startDate, end_date: endDate, capital: 1e9,
+          strategies: ["momentum", "moving_average_cross", "mean_reversion"],
+        },
+      );
+      if (!started?.success) {
+        setSimError(started?.error?.message || "موتورcascade شروع نشد.");
+        setTab("simulate");
+        return;
       }
+
+      // Poll until the engine reports it is no longer running (bounded wait).
+      const deadline = Date.now() + 120_000;
+      let finished = false;
+      while (Date.now() < deadline) {
+        const st = await apiGet<{ success: boolean; data?: { running?: boolean; progress_pct?: number; found?: number; phase?: string } }>("/backtests/cascade/status");
+        const p = st?.data;
+        if (!p?.running) { finished = true; break; }
+        setSimProgress(`${p.phase || "در حال اجرا"} — ${p.progress_pct ?? 0}% (${p.found ?? 0} راه‌حل)`);
+        await new Promise(r => setTimeout(r, 2000));
+      }
+      if (!finished) {
+        setSimError("اجرای cascade هنوز تمام نشده است؛ بعداً دوباره نتیجه را بگیرید.");
+        setTab("simulate");
+        return;
+      }
+
+      const res = await apiGet<{
+        success: boolean;
+        data?: {
+          strategies?: { strategy?: string; symbol?: string; score?: number; metrics?: Record<string, number> }[];
+          stats?: Record<string, unknown>;
+        };
+        error?: { message?: string };
+      }>("/backtests/cascade/results");
+      if (!res?.success) {
+        setSimError(res?.error?.message || "نتیجه‌ها قابل‌خواندن نیستند.");
+        setTab("simulate");
+        return;
+      }
+      const strategies = res?.data?.strategies ?? [];
+      if (!strategies.length) {
+        setSimError("موتور اجرا شد اما هیچ استراتژی‌ای از فیلترهای شش‌مرحله‌ای عبور نکرد.");
+        setTab("simulate");
+        return;
+      }
+      const best = strategies.reduce((a, b) => ((b?.score ?? 0) > (a?.score ?? 0) ? b : a), strategies[0]);
+      const m = best?.metrics ?? {};
       setSimResult({
-        equity_curve: equity,
-        trades: [{ type: "BUY", price: 5000, shares: 1000, fee: 6250 }, { type: "SELL", price: 5300, shares: 1000, fee: 6625, pnl: 286875 }],
-        metrics: { total_return_pct: 8.5, sharpe_ratio: 1.2, max_drawdown_pct: 4.2, total_trades: 45, winning_trades: 28, losing_trades: 17, win_rate: 62 },
+        // No equity curve is returned by the engine; leaving it empty hides the
+        // chart instead of drawing an invented one.
+        equity_curve: [],
+        trades: [],
+        metrics: { ...m, total_trades: m.total_trades ?? 0 },
       });
+    } catch (e) {
+      setSimError(e instanceof Error ? e.message : "خطای نامشخص در ارتباط با سرور.");
+    } finally {
+      setSimProgress("");
+      setLoading("");
       setTab("simulate");
-    } catch {}
-    setLoading("");
+    }
   }, [symbols, startDate, endDate]);
 
   const handleCoevolve = useCallback(async () => {
@@ -369,9 +427,17 @@ export default function DecisionPage() {
             {tab === "regime" && <RegimeCard regime={regime || { initialized: false }} />}
             {tab === "ensemble" && ensemble && <EnsembleCard results={ensemble} />}
             {tab === "simulate" && simResult && <SimCard result={simResult} />}
+            {tab === "simulate" && !simResult && simProgress && (
+              <div className="glass-card p-6 text-center text-surface-300"><p className="text-[10px]">{simProgress}</p></div>
+            )}
+            {tab === "simulate" && !simResult && !simProgress && simError && (
+              <div className="glass-card p-4 text-center border border-accent-rose/40">
+                <p className="text-[10px] text-accent-rose">نتیجه‌ای نمایش داده نشد: {simError}</p>
+              </div>
+            )}
             {tab === "coevolve" && coevolve && <CoEvolveCard data={coevolve} />}
             {tab === "ensemble" && !ensemble && <div className="glass-card p-6 text-center text-surface-500"><p className="text-2xl mb-1">🎯</p><p className="text-[10px]">دکمه «تلفیق» را بزنید</p></div>}
-            {tab === "simulate" && !simResult && <div className="glass-card p-6 text-center text-surface-500"><p className="text-2xl mb-1">📊</p><p className="text-[10px]">دکمه «شبیه‌ساز» را بزنید</p></div>}
+            {tab === "simulate" && !simResult && !simProgress && !simError && <div className="glass-card p-6 text-center text-surface-500"><p className="text-2xl mb-1">📊</p><p className="text-[10px]">دکمه «شبیه‌ساز» را بزنید</p></div>}
             {tab === "coevolve" && !coevolve && <div className="glass-card p-6 text-center text-surface-500"><p className="text-2xl mb-1">🧬</p><p className="text-[10px]">دکمه «تکامل» را بزنید</p></div>}
           </div>
         </div>

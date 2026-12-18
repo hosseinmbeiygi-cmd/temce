@@ -193,7 +193,7 @@ class TestWalkForwardIntegration:
             def predict(self, fm):
                 from types import SimpleNamespace
 
-                return SimpleNamespace(mean=0.6, predictions=[0.6])
+                return SimpleNamespace(mean=0.6, predictions=[0.6] * len(fm.data))
 
         class FakeRegistry:
             def create(self, model_name, params=None):
@@ -248,7 +248,7 @@ class TestWalkForwardIntegration:
             def predict(self, fm):
                 from types import SimpleNamespace
 
-                return SimpleNamespace(mean=0.6, predictions=[0.6])
+                return SimpleNamespace(mean=0.6, predictions=[0.6] * len(fm.data))
 
         class FakeRegistry:
             def create(self, model_name, params=None):

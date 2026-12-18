@@ -180,7 +180,7 @@ describe("Silent Token Refresh", () => {
       expect(window.location.href).toContain("/auth/login?redirect=");
     });
 
-    it("redirects to login when refresh throws a network error", async () => {
+    it("keeps the session when refresh throws a network error (transient)", async () => {
       const { apiGet } = await importApi();
 
       storeAuth({
@@ -191,15 +191,38 @@ describe("Silent Token Refresh", () => {
       const fetchMock = vi.fn()
         // First call: 401
         .mockResolvedValueOnce(mockFetchResponse({ ok: false, status: 401 }))
-        // Refresh: network error
+        // Refresh: network error — the cookie was never evaluated by the
+        // server, so the failure is transient. The old behavior logged the
+        // user out on any network blip ("kicked out after a minute").
         .mockRejectedValueOnce(new TypeError("Failed to fetch"));
 
       globalThis.fetch = fetchMock;
 
       await expect(apiGet("/signals")).rejects.toThrow("HTTP 401");
 
-      expect(getStoredAuth()).toBeNull();
-      expect(window.location.href).toContain("/auth/login");
+      // Session survives: no storage wipe, no redirect to login.
+      expect(getStoredAuth()).not.toBeNull();
+      expect(window.location.href).not.toContain("/auth/login");
+    });
+
+    it("keeps the session when the refresh endpoint is rate limited (429)", async () => {
+      const { apiGet } = await importApi();
+
+      storeAuth({
+        user: { username: "t" },
+        access_token: "expired-token",
+      });
+
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(mockFetchResponse({ ok: false, status: 401 }))
+        .mockResolvedValueOnce(mockFetchResponse({ ok: false, status: 429 }));
+
+      globalThis.fetch = fetchMock;
+
+      await expect(apiGet("/signals")).rejects.toThrow("HTTP 401");
+
+      expect(getStoredAuth()).not.toBeNull();
+      expect(window.location.href).not.toContain("/auth/login");
     });
 
     it("redirects to login when no access token exists in memory", async () => {

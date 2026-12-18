@@ -24,6 +24,15 @@ logger = get_logger(__name__)
 
 router = APIRouter()
 
+_UNIVERSE_LIMIT = 200
+
+
+class BoundedScreenerFilterResponse(ScreenerFilterResponse):
+    """Filter totals are for a bounded snapshot sample, not the entire market."""
+
+    universe: dict[str, int | str] | None = None
+
+
 # ── Simple in-memory cache for screener results (TTL = 60s) ──
 _CACHE: dict[str, tuple[float, Any]] = {}
 _CACHE_TTL = 60  # seconds
@@ -139,7 +148,7 @@ async def screener(
 
     try:
         # ── 1. Fetch market data (session is managed by the FastAPI dependency) ──
-        instruments, market_watch = await _fetch_screen_data_with_session(session, limit=min(200, limit * 4))
+        instruments, market_watch = await _fetch_screen_data_with_session(session, limit=_UNIVERSE_LIMIT)
 
         if not instruments:
             logger.warning("Screener: no market data available (DB may be empty or not synced)")
@@ -161,7 +170,7 @@ async def screener(
             limit=limit,
             min_score=min_score,
             market=market,
-            page=page,
+            page=page or 1,
             page_size=page_size,
         )
 
@@ -175,6 +184,7 @@ async def screener(
             "page": pagination_info.get("page", 1),
             "page_size": pagination_info.get("page_size", limit),
             "total_pages": pagination_info.get("total_pages", 1),
+            "universe": {"scope": "bounded_snapshot_sample", "scanned": len(instruments), "limit": _UNIVERSE_LIMIT},
             "sort_by": sort_by,
             "sort_order": sort_order,
         }
@@ -198,15 +208,15 @@ async def screener_filter(
     body: ScreenerFilterRequest,
     request: Request = None,  # type: ignore[assignment]
     session: AsyncSession = Depends(get_db_session),
-) -> ApiResponse[ScreenerFilterResponse]:
+) -> ApiResponse[BoundedScreenerFilterResponse]:
     """Run the screener pipeline and apply user-defined filters on real data."""
     # Rate limiting
     client_ip = getattr(request, "client", None)
     ip = client_ip.host if client_ip else "unknown"
     if not _check_rate_limit(ip):
-        return ApiResponse[ScreenerFilterResponse](
+        return ApiResponse[BoundedScreenerFilterResponse](
             success=False,
-            data=ScreenerFilterResponse(items=[], total=0),
+            data=BoundedScreenerFilterResponse(items=[], total=0),
             error={"message": "Rate limit exceeded. Please wait before making more requests."},
         )
 
@@ -231,17 +241,17 @@ async def screener_filter(
     ).hexdigest()
     cached = _cache_get(cache_key)
     if cached is not None:
-        return ApiResponse[ScreenerFilterResponse](success=True, data=cached)
+        return ApiResponse[BoundedScreenerFilterResponse](success=True, data=cached)
 
     try:
         # ── 1. Fetch market data (session is managed by the FastAPI dependency) ──
-        instruments, market_watch = await _fetch_screen_data_with_session(session, limit=min(200, body.limit * 4))
+        instruments, market_watch = await _fetch_screen_data_with_session(session, limit=_UNIVERSE_LIMIT)
 
         if not instruments:
             logger.warning("Screener filter: no market data available")
-            return ApiResponse[ScreenerFilterResponse](
+            return ApiResponse[BoundedScreenerFilterResponse](
                 success=False,
-                data=ScreenerFilterResponse(items=[], total=0),
+                data=BoundedScreenerFilterResponse(items=[], total=0),
                 error={"message": "No market data available. Please ensure BrsApi sync has run and DB is populated."},
             )
 
@@ -297,6 +307,11 @@ async def screener_filter(
                 eps=details.get("eps"),
                 market_value=details.get("market_value"),
                 trade_count=int(trade_count_raw) if trade_count_raw is not None else None,
+                price_change_value=details.get("price_change_value"),
+                price_first=details.get("price_first"),
+                price_yesterday=details.get("price_yesterday"),
+                price_min=details.get("price_min"),
+                price_max=details.get("price_max"),
                 # V2 advanced analytics (may be present if V2 engine was used)
                 rsi=details.get("rsi"),
                 macd_histogram=details.get("macd_histogram"),
@@ -327,22 +342,23 @@ async def screener_filter(
 
         stats = ScreenerFilterStats(**stats_raw)
 
-        response_data = ScreenerFilterResponse(
+        response_data = BoundedScreenerFilterResponse(
             items=items,
-            total=len(items),
+            total=stats.total,
             stats=stats,
             applied_filters=body.filters,
+            universe={"scope": "bounded_snapshot_sample", "scanned": len(instruments), "limit": _UNIVERSE_LIMIT},
         )
         _cache_set(cache_key, response_data.model_dump())
 
-        return ApiResponse[ScreenerFilterResponse](
+        return ApiResponse[BoundedScreenerFilterResponse](
             success=True,
             data=response_data,
         )
     except Exception as exc:
         logger.exception("Screener filter POST failed: %s", exc)
-        return ApiResponse[ScreenerFilterResponse](
+        return ApiResponse[BoundedScreenerFilterResponse](
             success=False,
-            data=ScreenerFilterResponse(items=[], total=0),
+            data=BoundedScreenerFilterResponse(items=[], total=0),
             error={"message": safe_error_message(exc, default_message="Screener filter error")},
         )

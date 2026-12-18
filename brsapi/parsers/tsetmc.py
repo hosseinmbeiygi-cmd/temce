@@ -8,14 +8,14 @@ dicts ready for ORM mapping.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
 from logging import getLogger
 from typing import Any
 
 import jdatetime
 
 from brsapi.parsers.errors import BrsApiParseError, ensure_payload, is_no_data
-from brsapi.quality import normalize_jalali_date
+from brsapi.quality import jalali_to_gregorian, normalize_jalali_date
 from core.time import today_jalali_tehran
 
 logger = getLogger(__name__)
@@ -337,20 +337,62 @@ class TsetmcParser:
             )
         if is_no_data(data):
             return None
+        from brsapi.nav_policy import is_valid_nav_price
+
         if not _NAV_KEYS.intersection(data):
+            if {"symbol", "l18"}.intersection(data):
+                return None
             raise BrsApiParseError(
                 f"NAV: unrecognised envelope keys {sorted(data)[:5]}",
                 code="unrecognised_envelope",
             )
 
-        # Bounded ISO-ish string (matches the snapshots parser format) so it
-        # fits String(30) and stays consistent across the codebase.
+        def nav_price(key: str) -> float | None:
+            raw = data.get(key)
+            if raw is None or (isinstance(raw, str) and not raw.strip()):
+                return None
+            # ``bool`` is a subclass of ``int`` in Python.  Reject provider
+            # booleans before numeric coercion so malformed JSON cannot be
+            # persisted as a real NAV (True would otherwise become 1.0).
+            if isinstance(raw, bool):
+                raise BrsApiParseError(f"NAV: invalid {key}", code="unexpected_shape")
+            value = cls._float(raw)
+            if not is_valid_nav_price(value):
+                raise BrsApiParseError(f"NAV: invalid {key}", code="unexpected_shape")
+            return value
+
+        issue, redemption = nav_price("psubtran"), nav_price("predtran")
+        if issue is None and redemption is None:
+            return None
+
+        nav_date = normalize_jalali_date(data.get("date"))
+        if nav_date is None or jalali_to_gregorian(nav_date) is None:
+            raise BrsApiParseError("NAV: missing or invalid observation date", code="unexpected_shape")
+        raw_time = data.get("time")
+        nav_time = None
+        if raw_time is not None and raw_time != "":
+            try:
+                raw_time = raw_time.strip() if isinstance(raw_time, str) else ""
+                if len(raw_time) not in (5, 8) or raw_time[2] != ":" or (len(raw_time) == 8 and raw_time[5] != ":"):
+                    raise ValueError
+                hour = int(raw_time[:2])
+                minute = int(raw_time[3:5])
+                second = int(raw_time[6:8]) if len(raw_time) == 8 else 0
+                if hour > 23 or minute > 59 or second > 59:
+                    raise ValueError
+                parsed_time = time.fromisoformat(raw_time)
+                if parsed_time.tzinfo is not None:
+                    raise ValueError
+                nav_time = parsed_time.isoformat(timespec="seconds")
+            except ValueError:
+                raise BrsApiParseError("NAV: invalid observation time", code="unexpected_shape") from None
+
         now = datetime.now(UTC).strftime(_FETCHED_AT_FORMAT)
         return {
-            "nav_issue": cls._float(data.get("psubtran", 0)),
-            "nav_redemption": cls._float(data.get("predtran", 0)),
-            "date": data.get("date", ""),
-            "time": data.get("time", ""),
+            "nav_issue": issue,
+            "nav_redemption": redemption,
+            "date": nav_date,
+            "time": nav_time,
             "fetched_at": now,
             "raw_json": json.dumps(data, ensure_ascii=False),
         }

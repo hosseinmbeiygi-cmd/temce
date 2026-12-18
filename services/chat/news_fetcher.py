@@ -5,7 +5,9 @@ Supports:
 - BrsApi news endpoints
 - Codal announcements
 
-Note: Uses httpx for async HTTP, falls back to requests for sync.
+BrsApi traffic is routed through the shared ``BrsApiClient`` so the persistent
+daily budget, 5-minute window, and post-302 circuit are applied to this path as
+well. RSS fetching remains a separate best-effort source.
 """
 
 from __future__ import annotations
@@ -14,6 +16,8 @@ import asyncio
 from datetime import datetime, timedelta
 from typing import Any
 
+from brsapi.client import BrsApiClient
+from brsapi.config import EndpointCategory, EndpointConfig
 from core.logging import get_logger
 from core.time import utc_now_naive
 
@@ -32,13 +36,20 @@ except ImportError:
     HAS_FEEDPARSER = False
     logger.warning("feedparser not installed — RSS news fetching disabled")
 
-# Try to import httpx for async HTTP
-try:
-    import httpx as _httpx
-    HAS_HTTPX = True
-except ImportError:
-    _httpx = None
-    HAS_HTTPX = False
+
+# ``/Market/News.php`` is not part of the verified endpoint inventory supplied
+# by the provider. Keep its internal bucket deliberately conservative until the
+# provider publishes a contract; using the central client is still mandatory
+# so an unverified endpoint cannot bypass the shared budget/circuit breaker.
+BRSAPI_NEWS_ENDPOINT = EndpointConfig(
+    path="/Market/News.php",
+    category=EndpointCategory.COMMODITY,
+    rate_limit_per_minute=1,
+    sync_interval_seconds=300,
+    required_params=("key", "l18"),
+    optional_params=("days",),
+    ttl_cache_seconds=300,
+)
 
 
 class NewsFetcher:
@@ -202,40 +213,55 @@ class NewsFetcher:
         return self._deduplicate(all_news)
 
     def _fetch_from_brsapi(self, symbol: str, days_back: int) -> list[dict[str, Any]]:
-        """Fetch news from BrsApi."""
-        news_list = []
+        """Fetch news through the shared, quota-aware BrsApi client."""
         if not self._brsapi_key:
-            return news_list
+            return []
 
         try:
-            if HAS_HTTPX:
-                import httpx
-                with httpx.Client() as client:
-                    url = self.API_ENDPOINTS["brsapi"]
-                    params = {"key": self._brsapi_key, "l18": symbol, "days": days_back}
-                    resp = client.get(url, params=params, timeout=self._timeout)
-            else:
-                import requests
-                url = self.API_ENDPOINTS["brsapi"]
-                resp = requests.get(url, params={"key": self._brsapi_key, "l18": symbol, "days": days_back},
-                                    timeout=self._timeout)
-
-            if resp.status_code == 200:
-                data = resp.json()
-                if isinstance(data, list):
-                    for item in data:
-                        news_list.append({
-                            "title": item.get("title", ""),
-                            "summary": item.get("body", item.get("summary", ""))[:300],
-                            "link": item.get("link", ""),
-                            "source": "BrsApi",
-                            "published": item.get("date", item.get("published", "")),
-                            "symbol": symbol,
-                        })
+            # ``_fetch_all`` runs in ``asyncio.to_thread``. Running the small
+            # async client lifecycle inside that worker keeps the public
+            # NewsFetcher API synchronous without creating a direct HTTP path.
+            return asyncio.run(self._fetch_from_brsapi_async(symbol, days_back))
         except Exception as e:
             logger.debug(f"BrsApi news error: {e}")
 
-        return news_list
+        return []
+
+    async def _fetch_from_brsapi_async(
+        self, symbol: str, days_back: int
+    ) -> list[dict[str, Any]]:
+        client = BrsApiClient(api_key=self._brsapi_key)
+        await client.start()
+        try:
+            result = await client.fetch(
+                BRSAPI_NEWS_ENDPOINT,
+                params={"l18": symbol, "days": str(days_back)},
+            )
+            if not result.success or result.value is None:
+                logger.debug(
+                    "BrsApi news unavailable: %s (%s)",
+                    result.error,
+                    result.error_code,
+                )
+                return []
+
+            data = result.value.data
+            if not isinstance(data, list):
+                return []
+            return [
+                {
+                    "title": item.get("title", ""),
+                    "summary": item.get("body", item.get("summary", ""))[:300],
+                    "link": item.get("link", ""),
+                    "source": "BrsApi",
+                    "published": item.get("date", item.get("published", "")),
+                    "symbol": symbol,
+                }
+                for item in data
+                if isinstance(item, dict)
+            ]
+        finally:
+            await client.stop()
 
     @staticmethod
     def _is_related_to_symbol(text: str, symbol: str) -> bool:

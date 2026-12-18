@@ -13,8 +13,10 @@ class SymbolAlertModel(TimestampMixin, Base):
     __tablename__ = "symbol_alerts"
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     user_id: Mapped[str] = mapped_column(String(50), index=True)
     symbol: Mapped[str] = mapped_column(String(50), index=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     market: Mapped[str | None] = mapped_column(String(20))
     base_price: Mapped[float] = mapped_column(Float, server_default="0")
     trigger_rules: Mapped[str | None] = mapped_column(Text)
@@ -25,8 +27,10 @@ class SymbolAssessmentSnapshotModel(Base):
     __tablename__ = "symbol_assessment_snapshots"
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     user_id: Mapped[str] = mapped_column(String(50), index=True)
     symbol: Mapped[str] = mapped_column(String(50), index=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     market: Mapped[str | None] = mapped_column(String(20))
     market_metrics: Mapped[str | None] = mapped_column(Text)
     ml_prediction: Mapped[str | None] = mapped_column(Text)

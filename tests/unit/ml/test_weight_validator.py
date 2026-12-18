@@ -46,6 +46,11 @@ def validator() -> PurgedWeightValidator:
 
 
 class TestPurgedWeightValidator:
+    def test_label_end_must_precede_test_date(self, validator: PurgedWeightValidator) -> None:
+        X, y, dates = _make_dataset()
+        ends = pd.Series(dates.max(), index=dates.index)
+        assert validator.validate(X, y, dates, ends)["provisional"]
+
     async def test_validate_computes_oos_r2_on_synthetic_data(self, validator: PurgedWeightValidator) -> None:
         X, y, dates = _make_dataset()
         result = validator.validate(X, y, dates)

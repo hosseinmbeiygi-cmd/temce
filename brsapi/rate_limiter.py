@@ -2,11 +2,8 @@
 Centralized rate limiter for ALL BrsApi.ir API calls.
 
 Three layers enforced for EVERY request:
-  1. Global daily limit   — max 4,000 requests/calendar day (Tehran time).
-                            Default is kept BELOW the real plan cap (~5,000/day)
-                            so the limiter never lets the key get blocked.
-  2. Global 5-min window  — max 1,000 requests in any sliding 5-minute window
-                            (upgraded plan limit)
+  1. Global daily limit   — max 5,000 requests/calendar day (Tehran time).
+  2. Global 5-min window  — max 1,000 requests in any sliding 5-minute window.
   3. Per-category bucket  — token-bucket per endpoint category
 
 Notification: fires a callback when daily usage hits 80%, 90%, 95%, 100%.
@@ -37,15 +34,29 @@ class RateLimitExhaustedError(Exception):
     """
 
 # ── Default global limits (overridable via BrsApiSettings) ──
-# 4,000/day default keeps a safety margin below the real-world plan cap
-# (~5,000/day, above which the key gets blocked). Override in .env with
-# BRSAPI_GLOBAL_DAILY_LIMIT to match the exact purchased quota.
-DEFAULT_GLOBAL_DAILY_LIMIT = 4_000
+# Both the settings and limiter enforce this absolute ceiling.
+DEFAULT_GLOBAL_DAILY_LIMIT = 5_000
 DEFAULT_GLOBAL_5MIN_LIMIT = 1_000
 FIVE_MINUTES_SECONDS = 300
+# Monotonic clocks are floating-point values. Treat sub-nanosecond residuals
+# at the exact window boundary as zero so a caller cannot spin forever on a
+# request that is already eligible after pruning.
+_WINDOW_EPSILON_SECONDS = 1e-9
+_TOKEN_EPSILON = 1e-9
 
 # Notification thresholds (percentage of daily limit)
 NOTIFY_THRESHOLDS = [80, 90, 95, 100]
+
+
+def _monotonic() -> float:
+    """Return the limiter's monotonic clock.
+
+    Keeping this indirection local to the limiter lets deterministic tests
+    substitute the limiter clock without mutating Python's process-wide
+    ``time.monotonic``.  The latter is also used by asyncio's event loop and
+    changing it can make real async tasks wait on a fictitious future.
+    """
+    return time.monotonic()
 
 
 @dataclass
@@ -62,11 +73,16 @@ class Bucket:
         # ``time.monotonic()`` — the same clock as ``asyncio``'s loop time,
         # but safe to call when no event loop is running (e.g. during
         # ``configure()`` at client construction time).
-        self.last_refill = time.monotonic()
+        self.last_refill = _monotonic()
 
     def _refill(self, now: float) -> None:
         elapsed = now - self.last_refill
         self.tokens = min(self.max_tokens, self.tokens + elapsed * self.refill_rate)
+        # Avoid a zero-progress loop when floating-point arithmetic leaves a
+        # token infinitesimally below an integer boundary (for example
+        # 0.999999999998 instead of 1.0).
+        if self.max_tokens - self.tokens <= _TOKEN_EPSILON:
+            self.tokens = self.max_tokens
         self.last_refill = now
 
 
@@ -79,8 +95,8 @@ class RateLimiter:
     Centralized async rate limiter for all BrsApi.ir requests.
 
     Every call to ``acquire()`` goes through:
-      1. Daily counter   (4,000/day default — safety margin below the ~5,000/day plan cap)
-      2. 5-min window    (1,000/5min default)
+      1. Daily counter   (5,000/day hard ceiling)
+      2. 5-min window    (1,000/5min hard ceiling)
       3. Per-category bucket
 
     Usage::
@@ -102,7 +118,7 @@ class RateLimiter:
         self._default_refill_rate = 0.5
 
         # ── Global counters ─────────────────────
-        self._daily_limit = daily_limit
+        self._daily_limit = min(daily_limit, DEFAULT_GLOBAL_DAILY_LIMIT)
         self._five_min_limit = five_min_limit
         self._daily_count: int = 0
         self._daily_date: str = ""
@@ -180,16 +196,19 @@ class RateLimiter:
         ``limit + waiters`` entries (1005/1000 in the usage simulator's starvation
         scenario). Sharing the formula removes the disagreement.
         """
-        while self._5min_window and self._5min_window[0] + FIVE_MINUTES_SECONDS <= now:
+        while (
+            self._5min_window
+            and self._5min_window[0] + FIVE_MINUTES_SECONDS <= now + _WINDOW_EPSILON_SECONDS
+        ):
             self._5min_window.popleft()
 
-    def _wait_time_for_global_limits(self) -> float:
+    def _wait_time_for_global_limits(self, tokens: int = 1, *, charge_daily: bool = True) -> float:
         """Return seconds to wait before the next request is allowed."""
-        now = time.monotonic()
+        now = _monotonic()
         self._prune_5min_window(now)
 
         # Daily limit
-        if self._daily_count >= self._daily_limit:
+        if charge_daily and self._daily_count + tokens > self._daily_limit:
             now_tz = datetime.now(TEHRAN_TZ)
             midnight = (now_tz + timedelta(days=1)).replace(
                 hour=0, minute=0, second=0, microsecond=0
@@ -202,10 +221,11 @@ class RateLimiter:
             return max(wait, 1.0)
 
         # 5-minute sliding window limit
-        if len(self._5min_window) >= self._five_min_limit:
-            oldest = self._5min_window[0]
+        overflow = len(self._5min_window) + tokens - self._five_min_limit
+        if overflow > 0:
+            oldest = self._5min_window[overflow - 1]
             wait = (oldest + FIVE_MINUTES_SECONDS) - now
-            if wait > 0:
+            if wait > _WINDOW_EPSILON_SECONDS:
                 logger.warning(
                     "BrsApi 5-MIN LIMIT REACHED (%d/%d). Waiting %.1fs.",
                     len(self._5min_window), self._five_min_limit, wait,
@@ -214,15 +234,16 @@ class RateLimiter:
 
         return 0.0
 
-    def _record_request(self, endpoint: str = "") -> None:
+    def _record_request(self, endpoint: str = "", tokens: int = 1, *, charge_daily: bool = True) -> None:
         """Record a request in global counters."""
         self._reset_daily_if_needed()
-        self._daily_count += 1
-        now = time.monotonic()
-        self._5min_window.append(now)
+        if charge_daily:
+            self._daily_count += tokens
+        now = _monotonic()
+        self._5min_window.extend([now] * tokens)
         # Track per-endpoint
         if endpoint:
-            self._endpoint_counts[endpoint] = self._endpoint_counts.get(endpoint, 0) + 1
+            self._endpoint_counts[endpoint] = self._endpoint_counts.get(endpoint, 0) + tokens
         # Check notification thresholds
         self._check_daily_thresholds()
 
@@ -232,7 +253,7 @@ class RateLimiter:
         """Set the rate limit for a given category."""
         if key in self._buckets:
             bucket = self._buckets[key]
-            now = time.monotonic()
+            now = _monotonic()
             bucket._refill(now)
             bucket.max_tokens = float(requests_per_minute)
             bucket.refill_rate = requests_per_minute / 60.0
@@ -243,7 +264,10 @@ class RateLimiter:
                 refill_rate=requests_per_minute / 60.0,
             )
 
-    async def acquire(self, key: str, tokens: int = 1, endpoint: str = "", fail_fast: bool | None = None) -> None:
+    async def acquire(
+        self, key: str, tokens: int = 1, endpoint: str = "",
+        fail_fast: bool | None = None, *, charge_daily: bool = True,
+    ) -> None:
         """
         Acquire tokens, enforcing ALL three layers of rate limits.
 
@@ -251,6 +275,8 @@ class RateLimiter:
             key: Category name (e.g. "tsetmc", "codal").
             tokens: Number of tokens to consume.
             endpoint: Endpoint path for per-endpoint tracking.
+            charge_daily: Whether to debit the paid daily counter. Shared
+                window and category pacing still apply when false.
             fail_fast: When True, raise ``RateLimitExhaustedError`` as soon as
                 the daily budget is used up instead of sleeping until Tehran
                 midnight. Defaults to the limiter's ``fail_fast`` setting
@@ -258,83 +284,51 @@ class RateLimiter:
                 caller — including direct ``acquire()`` users like
                 ``HistoryFetchService`` — is protected, not just the client.
         """
+        max_tokens = min(self._daily_limit, self._five_min_limit) if charge_daily else self._five_min_limit
+        if type(tokens) is not int or not 1 <= tokens <= max_tokens:
+            raise ValueError("invalid BrsApi reservation size")
         if fail_fast is None:
             fail_fast = self._fail_fast
 
-        # ── Layer 1 & 2: Global limits ──────────
+        # Check all layers and consume under one lock; never reuse a stale
+        # observation after sleeping for another coroutine's category bucket.
         while True:
             async with self._lock:
                 self._reset_daily_if_needed()
-                if fail_fast and self._daily_count >= self._daily_limit:
+                if charge_daily and fail_fast and self._daily_count + tokens > self._daily_limit:
                     raise RateLimitExhaustedError(
                         f"BrsApi daily budget exhausted ({self._daily_count}/"
-                        f"{self._daily_limit}) — request rejected to protect the key"
+                        f"{self._daily_limit}) - request rejected to protect the key"
                     )
-                wait = self._wait_time_for_global_limits()
+                wait = self._wait_time_for_global_limits(tokens, charge_daily=charge_daily)
                 if wait <= 0:
-                    break
-            # Sleep outside the lock so other tasks aren't blocked
+                    bucket = self._buckets.get(key)
+                    if bucket is None:
+                        self.configure(key, int(self._default_refill_rate * 60))
+                        bucket = self._buckets[key]
+                    bucket._refill(_monotonic())
+                    if bucket.max_tokens <= 0:
+                        self._record_request(endpoint, tokens, charge_daily=charge_daily)
+                        return
+                    if tokens > bucket.max_tokens:
+                        raise ValueError("BrsApi reservation exceeds category bucket capacity")
+                    if bucket.tokens + _TOKEN_EPSILON >= tokens:
+                        # Clamp the tiny residual so the next refill starts
+                        # from an exact token boundary.
+                        if bucket.tokens < tokens:
+                            bucket.tokens = float(tokens)
+                        bucket.tokens -= tokens
+                        self._record_request(endpoint, tokens, charge_daily=charge_daily)
+                        return
+                    wait = (tokens - bucket.tokens) / bucket.refill_rate
             await asyncio.sleep(min(wait, 10.0))
-
-        # ── Layer 3: Per-category token bucket ──
-        async with self._lock:
-            bucket = self._buckets.get(key)
-            if bucket is None:
-                self.configure(key, int(self._default_refill_rate * 60))
-                bucket = self._buckets[key]
-
-            now = time.monotonic()
-            bucket._refill(now)
-
-            if bucket.max_tokens <= 0:
-                self._record_request(endpoint)
-                return
-
-            if bucket.tokens >= tokens:
-                bucket.tokens -= tokens
-                self._record_request(endpoint)
-                return
-
-            deficit = tokens - bucket.tokens
-            wait_seconds = deficit / bucket.refill_rate
-            logger.debug("Rate limited %s: waiting %.2fs", key, wait_seconds)
-
-        await asyncio.sleep(wait_seconds)
-
-        # Re-check the global limits before consuming — another task may have
-        # taken the last daily/5-min slot while we were waiting for the bucket
-        # to refill. Without this re-check, concurrent callers (e.g. the
-        # realtime jobs racing the nightly backfills) could slip a few
-        # requests past the daily cap — exactly what the usage simulator
-        # (scripts/simulate_brsapi_usage.py, fuzz scenario) found. Loop (no
-        # recursion) so the lock is always released before sleeping.
-        while True:
-            async with self._lock:
-                self._reset_daily_if_needed()
-                if fail_fast and self._daily_count >= self._daily_limit:
-                    raise RateLimitExhaustedError(
-                        f"BrsApi daily budget exhausted ({self._daily_count}/"
-                        f"{self._daily_limit}) — request rejected to protect the key"
-                    )
-                wait2 = self._wait_time_for_global_limits()
-                if wait2 <= 0:
-                    break
-            await asyncio.sleep(min(wait2, 10.0))
-
-        async with self._lock:
-            bucket = self._buckets.get(key)
-            if bucket:
-                now = time.monotonic()
-                bucket._refill(now)
-                bucket.tokens = max(0.0, bucket.tokens - tokens)
-            self._record_request(endpoint)
 
     # ── Status / Dashboard ─────────────────────
 
     def status(self) -> dict[str, Any]:
         """Full status snapshot for monitoring/dashboard."""
         self._reset_daily_if_needed()
-        now = time.monotonic()
+        now = _monotonic()
         self._prune_5min_window(now)
         return {
             "global": {

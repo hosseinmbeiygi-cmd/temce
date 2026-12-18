@@ -38,6 +38,8 @@ class PrometheusExporter:
         return self._counters[key]
 
     def inc(self, name: str, labels: dict[str, str] | None = None, value: float = 1.0) -> None:
+        if not self._enabled:
+            return
         key = self._metric_key(name, labels)
         self._counters[key] = self._counters.get(key, 0.0) + value
 
@@ -46,10 +48,14 @@ class PrometheusExporter:
         return self._gauges.get(key, 0.0)
 
     def set_gauge(self, name: str, value: float, labels: dict[str, str] | None = None) -> None:
+        if not self._enabled:
+            return
         key = self._metric_key(name, labels)
         self._gauges[key] = value
 
     def observe(self, name: str, value: float, labels: dict[str, str] | None = None) -> None:
+        if not self._enabled:
+            return
         key = self._metric_key(name, labels)
         buf = self._histograms.get(key)
         if buf is None:
@@ -101,6 +107,8 @@ class PrometheusExporter:
         are present.
         """
         lines: list[str] = []
+        if not self._enabled:
+            return ""
         for key, value in self._counters.items():
             name, labels = self._split_key(key)
             lines.append(f"# HELP {name} Counter metric")
@@ -137,6 +145,8 @@ class PrometheusExporter:
     # per family and Go-quoted label values, so ``/metrics`` is scrapeable.
 
     def export_prometheus(self) -> str:
+        if not self._enabled:
+            return ""
         lines: list[str] = []
         lines.extend(self._render_scalar_family(self._counters, "counter"))
         lines.extend(self._render_scalar_family(self._gauges, "gauge"))

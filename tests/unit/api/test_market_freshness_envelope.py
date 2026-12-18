@@ -28,7 +28,7 @@ class _Brsapi:
     async def get_enriched_snapshots(self, limit: int = 500):
         return []
 
-    async def get_commodity_prices(self):
+    async def get_commodity_prices(self, latest_only=False):
         return Result.ok([])
 
     async def get_crypto_prices(self):

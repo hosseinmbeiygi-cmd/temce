@@ -53,40 +53,35 @@ async def test_train_with_db_data_invalidates_loader_cache():
     """
     service = TrainingService()
 
-    # Fake a full training run: enough OHLCV → features → fit → save.
+    import numpy as np
+    import pandas as pd
+
+    from core.result import Result
+    from ml.types import PredictionResult
+
+    # Valid alternating history and a deterministic fitted fixture let the
+    # mounted trainer independently verify the estimator on future samples.
+    close = 100.0 + np.arange(240) % 2
+    frame = pd.DataFrame({
+        "date": pd.date_range("2024-01-01", periods=len(close)),
+        "open": close,
+        "high": close + 1,
+        "low": close - 1,
+        "close": close,
+        "volume": 1000,
+    })
+    frame.attrs["instrument_id"] = "verified-fixture"
     fake_model = MagicMock()
     fake_model.params = {}
-    fake_model.fit = MagicMock()
-    fake_model.predict = MagicMock(return_value=MagicMock(predictions=[0.1] * 20))
-
+    fake_model.predict.side_effect = lambda X: PredictionResult(
+        predictions=np.where(X.data["close"] == 100.0, 0.01, 100 / 101 - 1)
+    )
     with (
-        patch.object(service, "_fetch_ohlcv") as mock_fetch,
-        patch.object(service, "_build_features") as mock_feats,
-        patch.object(service, "_split_time_series") as mock_split,
+        patch.object(service, "_fetch_ohlcv", return_value=Result.ok(frame)),
         patch("services.training_service.model_registry.create", return_value=fake_model),
-        patch.object(service.artifact_manager, "save_model", return_value="/tmp/artifacts/xgboost_فولاد/v1-test") as mock_save,
+        patch.object(service.artifact_manager, "save_model", return_value="/tmp/artifact") as mock_save,
         patch.object(service, "_invalidate_model_cache") as mock_invalidate,
     ):
-        import pandas as pd
-
-        mock_fetch.return_value = type("R", (), {"success": True, "value": pd.DataFrame({
-            "date": pd.date_range("2024-01-01", periods=40).strftime("%Y-%m-%d"),
-            "open": [100.0] * 40,
-            "high": [101.0] * 40,
-            "low": [99.0] * 40,
-            "close": [100.5] * 40,
-            "volume": [1000] * 40,
-        })})()
-
-        import numpy as np
-
-        from ml.types import FeatureMatrix, TargetVector
-
-        fm = FeatureMatrix(data=pd.DataFrame({"f1": np.ones(20)}), feature_names=["f1"])
-        tv = TargetVector(data=np.ones(20), name="next_return", task_type="regression")
-        mock_feats.return_value = (fm, tv)
-        mock_split.return_value = (fm, fm, tv, tv)
-
         result = await service.train_with_db_data(symbol="فولاد", model_type="xgboost")
 
     assert result.success
@@ -169,7 +164,7 @@ async def test_registered_model_training_job_invalidates_after_retrain():
 
     with (
         patch("ml.model_loader.get_model_loader", return_value=loader),
-        patch("jobs.definitions.ml_jobs.TrainingService.train", new=AsyncMock(return_value=MagicMock(success=True, value="run_xyz"))),
+        patch("services.training_service.TrainingService.train", new=AsyncMock(return_value=MagicMock(success=True, value="run_xyz"))),
     ):
         job = ModelTrainingJob(name="ModelTrainingJob")
         ctx = JobContext(job_id="j1", job_name="ModelTrainingJob", params={
@@ -194,7 +189,7 @@ async def test_registered_model_training_job_parses_model_name():
 
     with (
         patch("ml.model_loader.get_model_loader", return_value=loader),
-        patch("jobs.definitions.ml_jobs.TrainingService.train", new=AsyncMock(return_value=MagicMock(success=True, value="run_xyz"))),
+        patch("services.training_service.TrainingService.train", new=AsyncMock(return_value=MagicMock(success=True, value="run_xyz"))),
     ):
         job = ModelTrainingJob(name="ModelTrainingJob")
         ctx = JobContext(job_id="j1", job_name="ModelTrainingJob", params={
@@ -217,7 +212,7 @@ async def test_registered_model_training_job_noop_without_symbol():
 
     with (
         patch("ml.model_loader.get_model_loader", return_value=loader),
-        patch("jobs.definitions.ml_jobs.TrainingService.train", new=AsyncMock(return_value=MagicMock(success=True, value="run_xyz"))),
+        patch("services.training_service.TrainingService.train", new=AsyncMock(return_value=MagicMock(success=True, value="run_xyz"))),
     ):
         job = ModelTrainingJob(name="ModelTrainingJob")
         ctx = JobContext(job_id="j1", job_name="ModelTrainingJob", params={"model_name": "default"})

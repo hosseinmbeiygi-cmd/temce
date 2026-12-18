@@ -6,7 +6,6 @@ import {
   CandlestickChart,
   Database,
  FlaskConical,
-  Shield,
  Globe,
   Layers,
   LayoutDashboard,
@@ -33,6 +32,42 @@ export interface NavLeaf {
   href: string;
   /** Short Persian helper shown in mega panels. */
   desc?: string;
+}
+
+/**
+ * Routes that intentionally expose an honest unavailable state instead of
+ * pretending to provide a working data product. Keep these out of the
+ * clickable navigation until their real endpoint and UI are implemented.
+ */
+export const PLACEHOLDER_ROUTES = new Set([
+  "/data-transfer",
+  "/fundamental/balance-sheet",
+  "/fundamental/capital-increase",
+  "/fundamental/cashflow",
+  "/fundamental/dps",
+  "/fundamental/eps",
+  "/fundamental/income",
+  "/fundamental/production",
+  "/fundamental/ratios",
+  "/markets/futures",
+  "/markets/futures/salaf",
+  "/markets/sales",
+  "/markets/stocks/bonds",
+  "/markets/stocks/closing",
+  "/markets/stocks/dividends",
+  "/markets/stocks/maskan",
+  "/markets/stocks/rights",
+  "/markets/stocks/suspended",
+  "/markets/stocks/tal",
+  "/markets/tabaei",
+  "/plugins",
+  "/plugins/rahavard",
+  "/signals/register",
+  "/widgets",
+]);
+
+export function isNavLeafAvailable(leaf: Pick<NavLeaf, "href">): boolean {
+  return !PLACEHOLDER_ROUTES.has(leaf.href);
 }
 
 export interface NavGroup {

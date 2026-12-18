@@ -5,7 +5,7 @@ in :class:`brsapi.budget.BrsApiBudgetGovernor` (persistent daily counter,
 sliding 5-minute window and the HTTP-302 cooldown).  This module does **not**
 create a second counter.  It:
 
-1. declares the ingestion plan profile (300 req / 5 min, 10,000 req / day),
+1. declares the ingestion plan profile (1,000 req / 5 min, 5,000 req / Tehran day),
 2. builds a limiter/governor pair seeded with that profile, and
 3. exposes a read-only :class:`IngestionQuotaTracker` so callers can inspect
    headroom and fail fast before spending a request.
@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from datetime import timedelta, timezone
 from typing import Any
 
+from brsapi.rate_limiter import DEFAULT_GLOBAL_5MIN_LIMIT, DEFAULT_GLOBAL_DAILY_LIMIT
 from core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -59,23 +60,33 @@ class QuotaProfile:
         }
 
 
-# 30s AllSymbols cadence during market hours = 10 req / 5 min = ~2,880 req/day,
-# comfortably inside this profile.  300/5min leaves headroom for the rest of
-# the platform on the same key; 10,000/day matches the documented plan cap.
+# Ingestion shares the app-wide budget. Lower local configuration or an
+# explicit custom profile can only tighten that budget.
 INGESTION_QUOTA_PROFILE = QuotaProfile(
-    daily_limit=10_000,
-    five_min_limit=300,
+    daily_limit=DEFAULT_GLOBAL_DAILY_LIMIT,
+    five_min_limit=DEFAULT_GLOBAL_5MIN_LIMIT,
     label="ingestion",
 )
 DEFAULT_QUOTA_PROFILE = INGESTION_QUOTA_PROFILE
 
-# Conservative default that keeps the key far below the real plan cap.  Used
-# as the reference when nobody overrides the plan profile.
 CONSERVATIVE_QUOTA_PROFILE = QuotaProfile(
     daily_limit=4_000,
-    five_min_limit=1_000,
+    five_min_limit=DEFAULT_GLOBAL_5MIN_LIMIT,
     label="platform-default",
 )
+
+
+def _active_limits() -> tuple[int, int]:
+    from brsapi.config import settings as brsapi_settings
+
+    return brsapi_settings.global_daily_limit, brsapi_settings.global_5min_limit
+
+
+def _effective_profile(profile: QuotaProfile) -> QuotaProfile:
+    active_daily, active_five_min = _active_limits()
+    daily = min(profile.daily_limit, active_daily, DEFAULT_GLOBAL_DAILY_LIMIT)
+    five_min = min(profile.five_min_limit, active_five_min, DEFAULT_GLOBAL_5MIN_LIMIT, daily)
+    return QuotaProfile(daily_limit=daily, five_min_limit=five_min, label=profile.label)
 
 
 @dataclass(frozen=True)
@@ -163,9 +174,9 @@ class QuotaAssessment:
         shared across all consumers and must be >= the ingestion reservation.
         """
         result: dict[str, str] = {}
-        if self.active_daily_limit < self.expected.daily_limit:
+        if self.active_daily_limit < self.expected.daily_limit <= DEFAULT_GLOBAL_DAILY_LIMIT:
             result[DAILY_LIMIT_ENV] = str(self.expected.daily_limit)
-        if self.active_five_min_limit < self.expected.five_min_limit:
+        if self.active_five_min_limit < self.expected.five_min_limit <= DEFAULT_GLOBAL_5MIN_LIMIT:
             result[FIVE_MIN_LIMIT_ENV] = str(self.expected.five_min_limit)
         return result
 
@@ -187,17 +198,14 @@ def assess_active_profile(profile: QuotaProfile = DEFAULT_QUOTA_PROFILE) -> Quot
     mismatch is an ``.env`` change (reported via ``recommended_env``) rather
     than silently re-keying the counters from one module.
     """
-    from brsapi.config import settings as brsapi_settings
+    active_daily, active_five_min = _active_limits()
+    if profile is DEFAULT_QUOTA_PROFILE:
+        # Default ingestion follows the user's intentional shared settings;
+        # a lower configured limit is not a deployment error.
+        profile = _effective_profile(profile)
 
-    active_daily = int(getattr(brsapi_settings, "global_daily_limit", 0) or 0)
-    active_five_min = int(getattr(brsapi_settings, "global_5min_limit", 0) or 0)
-
-    # ING-06: profile.five_min_limit is a RESERVATION from the platform budget
-    # (300/5min), not a replacement for the global cap (1000/5min).  Drift means
-    # the global limit is BELOW the ingestion reservation — a true mis-config.
-    # Reporting drift when global > reservation was always wrong; it led
-    # recommended_env to suggest halving the global cap (300) which would
-    # throttle every other consumer on the same key.
+    # Explicit profiles still report a requested headroom mismatch, but
+    # cannot increase the effective shared settings.
     drift: list[str] = []
     if active_daily < profile.daily_limit:
         drift.append(f"{DAILY_LIMIT_ENV}: active={active_daily} < required={profile.daily_limit}")
@@ -217,9 +225,10 @@ def build_ingestion_limiter(profile: QuotaProfile = DEFAULT_QUOTA_PROFILE) -> An
     """Create a limiter enforcing the ingestion profile."""
     from brsapi.rate_limiter import RateLimiter
 
+    effective = _effective_profile(profile)
     return RateLimiter(
-        daily_limit=profile.daily_limit,
-        five_min_limit=profile.five_min_limit,
+        daily_limit=effective.daily_limit,
+        five_min_limit=effective.five_min_limit,
     )
 
 
@@ -237,11 +246,12 @@ def build_ingestion_governor(
     """
     from brsapi.budget import BrsApiBudgetGovernor
 
-    active_limiter = limiter or build_ingestion_limiter(profile)
+    effective = _effective_profile(profile)
+    active_limiter = limiter or build_ingestion_limiter(effective)
     return BrsApiBudgetGovernor(
         rate_limiter=active_limiter,
-        daily_limit=profile.daily_limit,
-        five_min_limit=profile.five_min_limit,
+        daily_limit=effective.daily_limit,
+        five_min_limit=effective.five_min_limit,
         redis_client=redis_client,
         persist=persist,
     )
@@ -264,7 +274,7 @@ class IngestionQuotaTracker:
 
             governor = get_budget_governor()
         self._governor = governor
-        self._profile = profile
+        self._profile = _effective_profile(profile) if profile is DEFAULT_QUOTA_PROFILE else profile
 
     @property
     def profile(self) -> QuotaProfile:

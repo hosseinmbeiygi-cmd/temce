@@ -13,11 +13,14 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.api.dependencies import (
+    current_user_id,
     get_backtest_service,
     get_brsapi_query_service,
+    get_current_user,
     get_db_session,
     get_inference_service,
     get_market_service,
+    get_tenant_context,
     get_watchlist_service,
 )
 from apps.api.error_handlers import safe_error_message
@@ -52,12 +55,14 @@ class AssistantExecuteResponse(BaseModel):
 )
 async def assistant_execute(
     body: AssistantExecuteRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
     brsapi=Depends(get_brsapi_query_service),
     market_service: MarketService = Depends(get_market_service),
     watchlist_service: WatchlistService = Depends(get_watchlist_service),
     backtest_service: BacktestService = Depends(get_backtest_service),
     inference_service=Depends(get_inference_service),
     session: AsyncSession = Depends(get_db_session),
+    context=Depends(get_tenant_context),
 ) -> ApiResponse[AssistantExecuteResponse]:
     try:
         from services.alert_service import AlertService
@@ -74,11 +79,16 @@ async def assistant_execute(
             brsapi_service=brsapi,
             market_service=market_service,
             watchlist_service=watchlist_service,
-            alert_service=AlertService(session=session) if session else None,
+            alert_service=AlertService(
+                session=session,
+                tenant_id=context.tenant_id,
+            ) if session else None,
             backtest_service=backtest_service,
             inference_service=inference_service,
             screener_service=screener_service,
             session=session,
+            user_id=current_user_id(current_user),
+            tenant_id=context.tenant_id,
         )
 
         result = await assistant.process(body.message)

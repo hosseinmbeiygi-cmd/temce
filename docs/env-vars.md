@@ -16,7 +16,8 @@
 | **اولویت مقادیر** | متغیر محیطی سیستمعامل > `.env` > مقدار پیش‌فرض کد |
 | `extra="ignore"` | متغیرهای ناشناخته بی‌صدا نادیده گرفته می‌شوند |
 
-> ⚠️ **هشدار مهم:** متغیرهای محیطی سیستمعامل روی `.env` **غلبه می‌کنند**. اگر یک متغیر قدیمی در OS ست شده باشد (مثل `BRSAPI_GLOBAL_DAILY_LIMIT=10000`)، لیمیتر با مقدار اشتباه کار می‌کند. با `env | grep BRSAPI` بررسی کنید.
+> System-level environment variables take precedence over .env. TEMCE caps counted BrsApi transport attempts at 5000 per Tehran day and 1000 in any rolling five minutes, with shared spacing of 350 ms between outbound grants.
+A lower applicable provider limit still takes precedence.
 
 ### 📐 دیاگرام ۱: معماری کلی بارگذاری تنظیمات
 
@@ -98,7 +99,7 @@ flowchart TB
     CALL["HTTP Request<br/>client.fetch() → acquire()"]
     CAT["لایه ۱ · سطل توکن per-category<br/>BRSAPI_RATE_LIMIT_* (tsetmc=60/min)"]
     WIN["لایه ۲ · پنجره غلتان ۵ دقیقه‌ای<br/>BRSAPI_GLOBAL_5MIN_LIMIT (1000)"]
-    DAY["لایه ۳ · سقف سخت روزانه<br/>BRSAPI_GLOBAL_DAILY_LIMIT (4000)"]
+    DAY["لایه ۳ · سقف سخت روزانه<br/>BRSAPI_GLOBAL_DAILY_LIMIT (5000)"]
     FF{"بودجه روزانه تمام شده؟<br/>BRSAPI_FAIL_FAST_ON_DAILY_EXHAUSTED"}
     REJ["⛔ رد فوری درخواست<br/>RateLimitExhaustedError — حفاظت از کلید"]
     SLEEP["😴 انتظار تا refill سطل/پنجره"]
@@ -167,7 +168,7 @@ flowchart TB
 | متغیر | پیش‌فرض | توضیح |
 |---|---|---|
 | `API_PREFIX` | `/api/v1` | پیشوند همه routeها |
-| `CORS_ORIGINS` | `["http://localhost:3000"]` | لیست originهای مجاز — در production دقیقاً مشخص کنید |
+| `CORS_ORIGINS` | `["http://localhost:3000", "http://127.0.0.1:3000"]` | لیست originهای مجاز — در production دقیقاً مشخص کنید |
 | `API_KEY_HEADER` | `X-API-Key` | نام هدر کلید API |
 | `RATE_LIMIT_INCLUDE_HEADERS` | `true` | افزودن هدرهای `X-RateLimit-*` |
 
@@ -426,8 +427,8 @@ flowchart TB
 | متغیر | پیش‌فرض |
 |---|---|
 | `BRSAPI_MARKET_TIMEZONE` | `Asia/Tehran` |
-| `BRSAPI_MARKET_OPEN` | `08:30` |
-| `BRSAPI_MARKET_CLOSE` | `15:30` |
+| `BRSAPI_MARKET_OPEN` | `08:45` |
+| `BRSAPI_MARKET_CLOSE` | `12:30` |
 | `BRSAPI_ONLY_DURING_MARKET_HOURS` | `true` |
 
 ### سطل‌های نرخ (rate-limit per-category)
@@ -442,8 +443,8 @@ flowchart TB
 ### 🚨 محدودیت‌های سراسری (مهم‌ترین بخش)
 | متغیر | پیش‌فرض | توضیح |
 |---|---|---|
-| `BRSAPI_GLOBAL_DAILY_LIMIT` | `4000` | سقف سخت روزانه. پلن رایگان کلید را بالای ~۵۰۰۰ req/day **بلاک** می‌کند؛ مقدار را دقیقاً روی سقف پلن خریداری‌شده تنظیم کنید |
-| `BRSAPI_GLOBAL_5MIN_LIMIT` | `1000` | سقف پنج‌دقیقه‌ای (پلن ارتقایافته) |
+| `BRSAPI_GLOBAL_DAILY_LIMIT` | `5000` | Shared hard cap per Tehran day; lower plan ceilings still apply |
+| `BRSAPI_GLOBAL_5MIN_LIMIT` | `1000` | Hard cap in a rolling five-minute window, shared by workers |
 | `BRSAPI_FAIL_FAST_ON_DAILY_EXHAUSTED` | `true` | وقتی بودجه روزانه تمام شد، درخواست فوراً رد شود (به‌جای خواب تا نیمه‌شب) — جلوی بلاک شدن کلید را می‌گیرد |
 
 > ⚠️ این مقادیر باید با بسته خریداری‌شده شما هماهنگ باشند (مثلاً بسته AIO: 500 req/5min). به‌روزرسانی را از پنل کاربری BrsApi بررسی کنید.
@@ -488,7 +489,7 @@ flowchart TB
 | `INGESTION_DB_POOL_SIZE` | `10` | سایز pool |
 | `INGESTION_REDIS_URL` | `redis://localhost:6379/0` | Redis |
 | `INGESTION_SCHEDULER_INTERVAL_SECONDS` | `15` | فاصله زمان‌بند |
-| `INGESTION_MARKET_OPEN` / `INGESTION_MARKET_CLOSE` | `08:30` / `15:30` | ساعات بازار |
+| `INGESTION_MARKET_OPEN` / `INGESTION_MARKET_CLOSE` | `08:45` / `12:30` | پنجره‌ی دریافت بازار تهران؛ تصمیم‌های قطعی باید بعد از ۰۹:۰۰ باشند |
 | `INGESTION_DEDUP_WINDOW_MINUTES` | `60` | پنجره حذف تکراری |
 | `INGESTION_REPLAY_CHUNK_SIZE` | `1000` | سایز chunk replay |
 | `INGESTION_REPLAY_CONCURRENCY` | `2` | همزمانی replay |

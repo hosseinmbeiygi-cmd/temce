@@ -298,13 +298,23 @@ def _build_stock_money_flow(snapshots: list[dict]) -> dict[str, list[dict[str, A
             "symbol": symbol,
             "name": s.get("name") or symbol,
             "value": round(net),
+            "price": price if price > 0 else None,
         })
 
     # Sort by value
     stock_flow.sort(key=lambda x: x["value"], reverse=True)
 
     inflow = [s for s in stock_flow if s["value"] > 0][:15]
-    outflow = [{"symbol": s["symbol"], "name": s["name"], "value": abs(s["value"])} for s in stock_flow if s["value"] < 0][:15]
+    outflow = [
+        {
+            "symbol": s["symbol"],
+            "name": s["name"],
+            "value": abs(s["value"]),
+            "price": s["price"],
+        }
+        for s in stock_flow
+        if s["value"] < 0
+    ][:15]
 
     return {
         "inflow": inflow,

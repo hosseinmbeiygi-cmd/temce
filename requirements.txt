@@ -14,6 +14,7 @@ apscheduler>=3.10
 celery[redis]>=5.3,<6
 python-dotenv>=1.0
 cryptography>=41.0
+segno==1.6.6
 opentelemetry-api>=1.22
 opentelemetry-sdk>=1.22
 sentry-sdk[fastapi]>=2.0

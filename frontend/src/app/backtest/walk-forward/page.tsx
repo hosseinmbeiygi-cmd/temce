@@ -17,13 +17,17 @@ interface OOSResult {
 
 interface WalkForwardResult {
   strategy: string;
-  best_params: Record<string, unknown>;
+  candidate_params?: Record<string, unknown> | null;
+  candidate_selection?: "latest_successful_training_fold";
+  candidate_window?: number | null;
+  independent_holdout_evaluated?: boolean;
   oos_results: OOSResult[];
   avg_oos_return: number;
   avg_oos_sharpe: number;
   consistency: number;
   overfitting_score: number;
-  windows_tested: number;
+  n_windows: number;
+  n_windows_requested?: number;
 }
 
 const STRATEGIES = [
@@ -67,7 +71,7 @@ export default function WalkForwardPage() {
   }, [symbol, strategy, windows, trainRatio]);
 
   return (
-    <AppLayout title="بهینه‌سازی Walk-Forward" subtitle="جلوگیری از overfitting با اعتبارسنجی متقاطع">
+    <AppLayout title="بهینه‌سازی Walk-Forward" subtitle="ارزیابی پی‌درپی روی داده‌های تاریخی">
       <div className="max-w-5xl mx-auto space-y-5">
 
         {/* Config */}
@@ -108,6 +112,11 @@ export default function WalkForwardPage() {
         {/* Results */}
         {result && (
           <>
+            {result.n_windows_requested != null && result.n_windows < result.n_windows_requested && (
+              <p role="status" className="glass-card p-3 text-sm text-accent-amber">
+                فقط {result.n_windows} از {result.n_windows_requested} پنجره نتیجهٔ ارزیابی دارند؛ میانگین‌ها فقط از همین پنجره‌ها به‌دست آمده‌اند.
+              </p>
+            )}
             {/* Summary */}
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
               <div className="glass-card p-3 text-center">
@@ -134,17 +143,22 @@ export default function WalkForwardPage() {
               </div>
             </div>
 
-            {/* Best Params */}
-            <div className="glass-card p-4">
-              <h3 className="font-bold text-surface-200 mb-2"> بهترین پارامترها</h3>
-              <div className="flex flex-wrap gap-2">
-                {Object.entries(result.best_params).map(([k, v]) => (
-                  <span key={k} className="text-xs px-2 py-1 bg-primary-600/15 text-primary-300 rounded-lg font-mono">
-                    {k}: {String(v)}
-                  </span>
-                ))}
+            {/* The legacy best_params field may contain an OOS-selected winner. Never display it. */}
+            {result.candidate_selection === "latest_successful_training_fold" && result.candidate_params && (
+              <div className="glass-card p-4">
+                <h3 className="font-bold text-surface-200 mb-2">پارامترهای پیشنهادی برای آزمون بعدی</h3>
+                <p className="mb-3 text-xs text-surface-400">
+                  فقط با داده‌های آموزشی آخرین پنجرهٔ موفق انتخاب شده‌اند{result.candidate_window != null ? ` (${result.candidate_window})` : ""}.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {Object.entries(result.candidate_params).map(([k, v]) => (
+                    <span key={k} className="text-xs px-2 py-1 bg-primary-600/15 text-primary-300 rounded-lg font-mono">
+                      {k}: {String(v)}
+                    </span>
+                  ))}
+                </div>
               </div>
-            </div>
+            )}
 
             {/* Window Results */}
             <div className="glass-card p-4">
@@ -179,14 +193,11 @@ export default function WalkForwardPage() {
               </div>
             </div>
 
-            {/* Interpretation */}
             <div className="glass-card p-4">
-              <h3 className="font-bold text-surface-200 mb-2">📝 تفسیر</h3>
-              <div className="text-sm text-surface-400 space-y-1">
-                <p>• ثبات عملکرد <span className={`font-bold ${result.consistency > 60 ? "text-accent-emerald" : "text-accent-rose"}`}>{result.consistency}%</span> — {result.consistency > 60 ? "عملکرد پایدار" : "نیاز به بهبود"}</p>
-                <p>• امتیاز overfitting <span className={`font-bold ${result.overfitting_score < 30 ? "text-accent-emerald" : "text-accent-rose"}`}>{result.overfitting_score}</span> — {result.overfitting_score < 30 ? "کمترین احتمال overfitting" : "احتمال overfitting بالا"}</p>
-                <p>• میانگین بازده خارج از نمونه <span className="font-bold text-surface-200">{result.avg_oos_return}%</span></p>
-              </div>
+              <h3 className="font-bold text-surface-200 mb-2">محدودیت آزمون</h3>
+              <p className="text-sm text-surface-400">
+                معیارهای خارج از نمونه (OOS) روش انتخاب را در پنجره‌های تاریخی می‌سنجند؛ برای پارامترهای پیشنهادی آزمون مستقل جداگانه انجام نشده است. بازده گذشته تضمین بازده آینده نیست.
+              </p>
             </div>
           </>
         )}

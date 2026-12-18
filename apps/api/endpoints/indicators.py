@@ -18,7 +18,17 @@ async def create_indicator(
     body: dict[str, Any] = Body(...),
     service: AnalyticsService = Depends(get_analytics_service),
 ) -> ApiResponse[Any]:
-    result = await service.create(instrument_id=instrument_id, name=name, **body)
+    # ``name`` is authoritative in the URL.  Older clients also included it
+    # in the JSON body, which caused Python's duplicate-keyword TypeError.
+    payload = dict(body)
+    payload.pop("name", None)
+    payload.pop("instrument_id", None)
+    # The public API calls this object ``params``; the domain entity calls it
+    # ``parameters``.  Translate at the endpoint boundary instead of leaking
+    # transport naming into the domain constructor.
+    if "params" in payload and "parameters" not in payload:
+        payload["parameters"] = payload.pop("params")
+    result = await service.create(instrument_id=instrument_id, name=name, **payload)
     return ApiResponse[Any](
         success=result.success,
         data=result.value,

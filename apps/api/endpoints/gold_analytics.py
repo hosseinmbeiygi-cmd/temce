@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from apps.api.dependencies import get_current_user, get_db_session
+from apps.api.dependencies import get_current_user, get_db_session, require_roles
 from core.logging import get_logger
 from schemas.api.gold.analytics import (
     AedParityRequest,
@@ -658,12 +658,14 @@ async def get_iran_manual_events(
 async def post_iran_manual_event(
     body: IranManualEventRequest,
     session: AsyncSession = Depends(get_db_session),
-    _user: dict[str, Any] = Depends(get_current_user),
+    _user: dict[str, Any] = Depends(require_roles("admin")),
 ) -> ApiResponse[IranManualEventResponse]:
     """Insert an Iran-specific manual calendar event (idempotent by event_id).
 
     Iran events have no provider feed, so this manual entry is the only way
-    they enter the calendar. Writing requires an authenticated user.
+    they enter the calendar. Because the calendar is global reference data,
+    writing requires an administrator/operator rather than any authenticated
+    tenant user.
     """
     row = await add_iran_manual_event(
         session,

@@ -6,7 +6,10 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 
-from apps.api.dependencies import current_user_id, get_current_user, get_watchlist_service
+from apps.api.dependencies import (
+    get_tenant_context,
+    get_watchlist_service,
+)
 from core.logging import get_logger
 from schemas.common.responses import ApiResponse
 from services.watchlist_service import WatchlistService
@@ -28,9 +31,9 @@ async def search_symbols(
 @router.get("/", summary="Watchlist", description="Get watchlist symbols with latest prices")
 async def get_watchlist(
     service: WatchlistService = Depends(get_watchlist_service),
-    current_user: dict = Depends(get_current_user),
+    context=Depends(get_tenant_context),
 ) -> ApiResponse[list[dict[str, Any]]]:
-    result = await service.list_items(user_id=current_user_id(current_user))
+    result = await service.list_items(user_id=context.subject_id)
     return ApiResponse[list[dict[str, Any]]](success=True, data=result.value or [])
 
 
@@ -38,13 +41,13 @@ async def get_watchlist(
 async def add_symbol(
     body: dict[str, str],
     service: WatchlistService = Depends(get_watchlist_service),
-    current_user: dict = Depends(get_current_user),
+    context=Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
     symbol = body.get("symbol", "").strip()
     name = body.get("name", "")
     if not symbol:
         return ApiResponse[dict[str, Any]](success=False, data={"error": "symbol is required"})
-    result = await service.add_symbol(symbol, name, user_id=current_user_id(current_user))
+    result = await service.add_symbol(symbol, name, user_id=context.subject_id)
     if not result.success:
         return ApiResponse[dict[str, Any]](success=False, data={"error": result.error or "خطا در افزودن نماد"})
     return ApiResponse[dict[str, Any]](success=True, data=result.value or {})
@@ -54,9 +57,9 @@ async def add_symbol(
 async def remove_symbol(
     symbol: str,
     service: WatchlistService = Depends(get_watchlist_service),
-    current_user: dict = Depends(get_current_user),
+    context=Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
-    result = await service.remove_symbol(symbol, user_id=current_user_id(current_user))
+    result = await service.remove_symbol(symbol, user_id=context.subject_id)
     if not result.success:
         return ApiResponse[dict[str, Any]](success=False, data={"error": f"نماد {symbol} در لیست وجود ندارد"})
     return ApiResponse[dict[str, Any]](success=True, data={"symbol": symbol, "removed": True})

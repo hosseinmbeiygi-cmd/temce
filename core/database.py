@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +36,12 @@ from sqlalchemy import (
     bindparam as bindparam,
 )
 from sqlalchemy import (
+    case as case,
+)
+from sqlalchemy import (
+    cast as cast,
+)
+from sqlalchemy import (
     desc as desc,
 )
 from sqlalchemy import (
@@ -48,8 +56,13 @@ from sqlalchemy import (
 from sqlalchemy import (
     text as text,
 )
+from sqlalchemy import (
+    update as update,
+)
+from sqlalchemy.dialects.postgresql import JSONB as JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert  # noqa: F401 — re-export
 from sqlalchemy.engine import CursorResult as CursorResult
+from sqlalchemy.exc import IntegrityError as IntegrityError
 from sqlalchemy.exc import SQLAlchemyError as SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine as AsyncEngine
 from sqlalchemy.ext.asyncio import AsyncSession as AsyncSession
@@ -164,45 +177,35 @@ def _get_pool_config(url: str | None = None) -> dict[str, Any]:
     return {
         "pool_size": settings.database_pool_size,
         "max_overflow": settings.database_max_overflow,
+        # Fail a saturated request instead of letting it queue forever.
+        "pool_timeout": settings.database_pool_timeout,
+        # Recycle before a pooler/failover can hand back a dead socket.
+        "pool_recycle": settings.database_pool_recycle,
+        # Detect server-side disconnects before handing the connection out.
         "pool_pre_ping": True,
-        "pool_recycle": 3600,
+        # LIFO keeps the hot connections hot and lets idle ones age out.
+        "pool_use_lifo": True,
     }
 
 
-async def _try_connect(url: str) -> bool:
-    """Try connecting to the given database URL. Returns True if successful."""
-    tmp_engine = create_async_engine(url, echo=False, **_get_pool_config(url))
-    try:
-        async with tmp_engine.begin() as conn:
-            await conn.execute(text("SELECT 1"))
-        await tmp_engine.dispose()
-        return True
-    except Exception:
-        await tmp_engine.dispose()
-        return False
+_init_lock = asyncio.Lock()
 
 
-async def _create_all_tables() -> None:
-    """Import all models and run ``create_all`` (opt-in, non-production only).
-
-    Bypasses the Alembic history; for local PostgreSQL dev only.
-    ``init_database`` refuses it in production/staging AND rejects SQLite
-    entirely, so this function always targets a local PostgreSQL instance.
-    Enable with ``DATABASE_AUTO_CREATE_TABLES=true`` in .env.
-    """
-    import models  # noqa: F401 — triggers registration of all model classes
-    from models.base import Base
-
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    logger.info("Tables created from ORM metadata (no Alembic history)")
+async def _probe(pool: AsyncEngine) -> None:
+    async with asyncio.timeout(8), pool.begin() as conn:
+        await conn.execute(text("SELECT 1"))
 
 
 async def init_database() -> None:
-    global engine, async_session_factory
-    if engine is not None:
+    if async_session_factory is not None:
         return
+    async with _init_lock:
+        if async_session_factory is None:
+            await _initialize_pools()
 
+
+async def _initialize_pools() -> None:
+    global engine, async_session_factory, replica_engine, replica_session_factory
     # Ensure the local data directory exists
     Path(settings.data_dir).mkdir(parents=True, exist_ok=True)
 
@@ -223,72 +226,83 @@ async def init_database() -> None:
             "in your .env file. Note: PostgreSQL must be running on localhost:5432."
         )
 
-    # Try to connect to PostgreSQL; no fallback for production
-    if not is_sqlite:
-        connected = await _try_connect(url)
-        if not connected:
-            logger.error(
-                "Could not connect to PostgreSQL database at %s. "
-                "Please ensure PostgreSQL is running on localhost:5432. "
-                "Check DATABASE_URL in your .env file for the correct PostgreSQL connection string.",
-                url.split("@")[-1] if "@" in url else url,
-            )
-            raise RuntimeError(
-                "Cannot connect to PostgreSQL database. "
-                "Please ensure PostgreSQL is running on the host and port specified in your .env DATABASE_URL. "
-                f"Tried: {url.split('@')[-1] if '@' in url else url}"
-            )
+    primary = create_async_engine(url, echo=settings.database_echo, **_get_pool_config(url))
+    replica = None
+    try:
+        await _probe(primary)
+        if settings.database_auto_create_tables:
+            if settings.environment in {"production", "staging"}:
+                raise RuntimeError("DATABASE_AUTO_CREATE_TABLES is not allowed in production/staging")
+            import models  # noqa: F401
+            from models.base import Base
 
-    engine = create_async_engine(url, echo=settings.database_echo, **_get_pool_config(url))
-    async_session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+            async with primary.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
 
-    async with engine.begin() as conn:
-        await conn.execute(text("SELECT 1"))
+        replica_url = settings.database_replica_url_async
+        if settings.database_replica_enabled and replica_url:
+            try:
+                replica = create_async_engine(replica_url, echo=settings.database_echo, **_get_pool_config(replica_url))
+                await _probe(replica)
+            except Exception:
+                logger.warning("Read replica unavailable, using primary")
+                if replica is not None:
+                    await replica.dispose()
+                    replica = None
+    except BaseException:
+        await primary.dispose()
+        if replica is not None:
+            await replica.dispose()
+        raise
 
-    # Q2 P1: optional read-replica
-    global replica_engine, replica_session_factory
-    replica_url = settings.database_replica_url_async
-    if settings.database_replica_enabled and replica_url:
-        try:
-            replica_engine = create_async_engine(
-                replica_url, echo=settings.database_echo, **_get_pool_config(replica_url)
-            )
-            async with replica_engine.begin() as conn:
-                await conn.execute(text("SELECT 1"))
-            replica_session_factory = async_sessionmaker(
-                replica_engine, class_=AsyncSession, expire_on_commit=False
-            )
-            logger.info("Read-replica connected: %s", replica_url.split("@")[-1] if "@" in replica_url else replica_url)
-        except Exception as exc:
-            logger.warning("Read-replica unavailable, falling back to primary: %s", exc)
-            replica_engine = None
-            replica_session_factory = None
-
-    # Auto-create tables only when explicitly enabled (local scratch DBs).
-    # Production uses Alembic migrations — running ``create_all`` on
-    # PostgreSQL would race with (and bypass) the migration history.
-    if settings.database_auto_create_tables:
-        if settings.environment in {"production", "staging"}:
-            raise RuntimeError(
-                "DATABASE_AUTO_CREATE_TABLES is not allowed in production/staging; "
-                "run `alembic upgrade head` instead"
-            )
-        await _create_all_tables()
-        logger.info("Auto-created tables (database_auto_create_tables=True)")
-
+    engine = primary
+    replica_engine = replica
+    replica_session_factory = async_sessionmaker(replica, expire_on_commit=False) if replica is not None else None
+    async_session_factory = async_sessionmaker(primary, class_=AsyncSession, expire_on_commit=False)
     logger.info("Database connected: %s", url.split("@")[-1] if "@" in url else url)
+
+
+@asynccontextmanager
+async def session_scope(*, readonly: bool = False) -> AsyncIterator[AsyncSession]:
+    """Open one request/unit-of-work transaction and close it safely.
+
+    The session is committed exactly once on normal exit and rolled back on
+    any exception (including ``asyncio.CancelledError``).  FastAPI dependencies
+    should wrap this context manager rather than copying the commit/rollback
+    dance: an async generator that merely forwards another async generator
+    with ``async for`` does not receive the handler exception via ``athrow``,
+    so its rollback branch never runs.
+
+    ``readonly=True`` marks the session for the replica guard and skips the
+    final commit; read transactions are rolled back on close, which releases
+    the snapshot without a needless COMMIT round-trip.
+    """
+    if async_session_factory is None:
+        await init_database()
+    factory = (
+        replica_session_factory
+        if readonly and replica_session_factory is not None
+        else async_session_factory
+    )
+    assert factory is not None
+    async with factory() as session:
+        if readonly:
+            # Marked so the session-level guard rejects any write that reaches
+            # this session — a read handler must never mutate data.
+            session.info[READONLY_FLAG] = True
+        try:
+            yield session
+        except BaseException:
+            await session.rollback()
+            raise
+        else:
+            if not readonly:
+                await session.commit()
 
 
 async def get_replica_session() -> AsyncGenerator[AsyncSession, None]:
     """Yield a replica session if available, else primary. For read-only endpoints."""
-    factory = replica_session_factory if replica_session_factory is not None else async_session_factory
-    if factory is None:
-        raise RuntimeError("Database not initialized")
-    async with factory() as session:
-        # Marked so the session-level guard rejects any write that reaches this
-        # session — a read handler must never mutate data, and silently
-        # discarding the write would be the worst possible outcome.
-        session.info[READONLY_FLAG] = True
+    async with session_scope(readonly=True) as session:
         yield session
 
 
@@ -312,6 +326,12 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
         try:
             yield session
             await session.commit()
+        except GeneratorExit:
+            # An abandoned ``async for session in get_session()`` (early break
+            # or an exception in the loop body) closes the generator with
+            # GeneratorExit instead of Exception; it must still roll back.
+            await session.rollback()
+            raise
         except Exception:
             await session.rollback()
             raise

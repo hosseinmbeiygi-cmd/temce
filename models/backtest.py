@@ -27,6 +27,8 @@ class BacktestRunModel(TimestampMixin, Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime)
     created_by: Mapped[str | None] = mapped_column(String(100), server_default="system", index=True)
+    # Nullable for legacy runs whose tenant cannot be inferred safely.
+    tenant_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
 
 
 class BacktestTradeModel(TimestampMixin, Base):
@@ -35,6 +37,7 @@ class BacktestTradeModel(TimestampMixin, Base):
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
     run_id: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
     symbol: Mapped[str | None] = mapped_column(String(50))
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     direction: Mapped[str | None] = mapped_column(String(10))
     entry_date: Mapped[str | None] = mapped_column(String(20))
     exit_date: Mapped[str | None] = mapped_column(String(20))

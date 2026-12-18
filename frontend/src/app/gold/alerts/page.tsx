@@ -91,7 +91,7 @@ export default function GoldAlertsPage() {
       </div>
 
       {(rulesError || eventsError) && (
-        <div className="rounded-lg border border-rose-800/40 bg-rose-950/20 px-3 py-2 text-xs text-rose-300">
+        <div role="alert" className="rounded-lg border border-rose-800/40 bg-rose-950/20 px-3 py-2 text-xs text-rose-300">
           دریافت دادهٔ هشدارها ناموفق بود؛ لیست خالی به‌معنای «هیچ هشدار» نیست.
         </div>
       )}
@@ -119,7 +119,15 @@ export default function GoldAlertsPage() {
                 درج قوانین پیش‌فرض
               </button>
             </div>
-            {(rules ?? []).map((r) => (
+            {rulesLoading && (
+              <div role="status" aria-label="در حال دریافت قوانین هشدار" className="text-zinc-500 text-sm">
+                در حال دریافت قوانین هشدار…
+              </div>
+            )}
+            {!rulesLoading && rulesError && !rules && (
+              <div role="alert" className="text-rose-300 text-sm">قوانین هشدار دریافت نشد.</div>
+            )}
+            {!rulesLoading && !rulesError && (rules ?? []).map((r) => (
               <div key={r.id} className="p-3 rounded border border-zinc-700 bg-zinc-900 flex justify-between">
                 <div className="flex-1">
                   <div className="text-sm text-zinc-100 font-semibold">{r.name}</div>
@@ -146,7 +154,7 @@ export default function GoldAlertsPage() {
                 </div>
               </div>
             ))}
-            {rules?.length === 0 && (
+            {!rulesLoading && !rulesError && rules?.length === 0 && (
               <div className="text-zinc-500 text-sm">قانونی نیست — اولین قانون را بسازید یا پیش‌فرض‌ها را درج کنید.</div>
             )}
           </div>
@@ -154,10 +162,18 @@ export default function GoldAlertsPage() {
       )}
 
       {tab === "events" && (
-        <AlertEventList
-          events={events ?? []}
-          onAck={() => qc.invalidateQueries({ queryKey: ["gold", "alerts", "events"] })}
-        />
+        eventsLoading ? (
+          <div role="status" aria-label="در حال دریافت رویدادهای هشدار" className="text-zinc-500 text-sm">
+            در حال دریافت رویدادهای هشدار…
+          </div>
+        ) : eventsError && !events ? (
+          <div role="alert" className="text-rose-300 text-sm">رویدادهای هشدار دریافت نشد.</div>
+        ) : (
+          <AlertEventList
+            events={events ?? []}
+            onAck={() => qc.invalidateQueries({ queryKey: ["gold", "alerts", "events"] })}
+          />
+        )
       )}
 
       <ConfirmDialog

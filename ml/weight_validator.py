@@ -79,12 +79,26 @@ class PurgedWeightValidator:
         self.min_train_rows = min_train_rows
         self.min_test_rows = min_test_rows
 
-    def validate(self, X: pd.DataFrame, y: pd.Series, dates: pd.Series) -> dict[str, Any]:  # noqa: N803
+    def validate(  # noqa: N803
+        self,
+        X: pd.DataFrame,
+        y: pd.Series,
+        dates: pd.Series,
+        label_ends: pd.Series | None = None,
+    ) -> dict[str, Any]:
         """Run purged walk-forward validation on a regime's rows.
 
         ``X``, ``y`` and ``dates`` must be aligned (same length/order). Rows
         are sorted chronologically before windowing, so the train/test split
         is strictly temporal.
+
+        ``label_ends`` (optional, aligned with *X*) carries the timestamp at
+        which each label's outcome is actually known. A fold is only honest if
+        every label in its train fold resolved strictly before the test fold
+        starts; otherwise the "out-of-sample" score uses information that did
+        not exist at prediction time. Folds that violate this are skipped, and
+        a dataset whose labels never resolve before a test window returns
+        ``provisional=True`` (never a fabricated OOS score).
 
         Returns a dict with ``r2_oos_mean`` (the honest R²), ``r2_is_mean``
         (overfit comparison), per-window details, and a ``provisional`` flag.
@@ -96,6 +110,13 @@ class PurgedWeightValidator:
         data = X.copy()
         data["__y"] = y.to_numpy()
         data["__date"] = pd.to_datetime(dates)
+        if label_ends is not None:
+            ends = pd.to_datetime(label_ends)
+            if len(ends) != len(data):
+                return self._provisional(len(X), "label_ends_length_mismatch")
+            data["__label_end"] = ends.to_numpy()
+        else:
+            data["__label_end"] = data["__date"]
         data = data.sort_values("__date").reset_index(drop=True)
 
         pfw = PurgedWalkForward(
@@ -122,9 +143,20 @@ class PurgedWeightValidator:
                 logger.warning("weight validation window %d overlaps — skipped", w.window_id)
                 continue
 
-            x_tr = train.drop(columns=["__y", "__date"])
+            # Label-availability guard: every label used for fitting must have
+            # resolved strictly before the test fold begins. Otherwise we would
+            # score on labels that were unknowable at prediction time.
+            test_start = data["__date"].iloc[w.test_start]
+            if bool((data["__label_end"].iloc[w.train_start:w.train_end] >= test_start).any()):
+                logger.warning(
+                    "weight validation window %d skipped — labels extend into the test fold",
+                    w.window_id,
+                )
+                continue
+
+            x_tr = train.drop(columns=["__y", "__date", "__label_end"])
             y_tr = train["__y"]
-            x_te = test.drop(columns=["__y", "__date"])
+            x_te = test.drop(columns=["__y", "__date", "__label_end"])
             y_te = test["__y"]
             try:
                 model = Ridge(alpha=self.alpha)

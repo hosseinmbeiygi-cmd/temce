@@ -181,3 +181,79 @@ class TestIndicatorSnapshotNoLookAhead:
     def test_insufficient_candles(self):
         snap = compute_indicator_snapshot(self._mk_candles(10))
         assert snap["ok"] is False
+
+@pytest.mark.parametrize(
+    "cells, expected",
+    [
+        ((None, 500, 42, 999), (None, 500, 42)),
+        ((1000, None, 42, 999), (1000, None, 42)),
+        ((1000, 500, None, 999), (1000, 500, None)),
+    ],
+)
+def test_sales_workbook_preserves_blank_metric_positions(cells, expected):
+    content = _make_xlsx([("Sample product", *cells)])
+    rows = _parse_workbook(content, (1404, 6))
+
+    assert len(rows) == 1
+    item = rows[0]
+    assert (item.sales_amount, item.sales_volume, item.unit_price) == expected
+
+
+def test_sales_workbook_does_not_import_a_row_with_only_unmapped_numbers():
+    content = _make_xlsx([("Sample product", None, None, None, 999)])
+    assert _parse_workbook(content, (1404, 6)) == []
+
+@pytest.mark.asyncio
+async def test_target_symbol_selected_before_global_limit(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy import Column, Integer, MetaData, String, Table, create_engine
+    from sqlalchemy.orm import Session
+
+    from services.monthly_sales_ingestion import MonthlySalesIngestionService
+
+    meta = MetaData()
+    notices = Table(
+        "notices", meta,
+        Column("id", Integer, primary_key=True),
+        *(Column(name, String) for name in ("symbol", "title", "link_excel", "link", "date_publish")),
+    )
+    with create_engine("sqlite://").begin() as conn, Session(conn) as session:
+        meta.create_all(conn)
+        for ident, symbol in ((3, "OTHER"), (2, None), (1, "abc")):
+            session.execute(notices.insert().values(
+                id=ident, symbol=symbol, title="Report 1404/06",
+                link_excel="https://codal.ir/example.xlsx",
+                date_publish=f"1404-06-0{ident}",
+            ))
+        facade = SimpleNamespace(
+            execute=AsyncMock(side_effect=session.execute), flush=AsyncMock(),
+        )
+        service = MonthlySalesIngestionService(facade)
+        monkeypatch.setattr(service, "_model", lambda: notices.c)
+        monkeypatch.setattr(service, "_title_filter", lambda: notices.c.title.is_not(None))
+        client = SimpleNamespace(get=AsyncMock(return_value=SimpleNamespace(status_code=200, content=b"")))
+        monkeypatch.setattr(service, "_get_client", AsyncMock(return_value=client))
+        monkeypatch.setattr(service, "_mark_all_time_highs", AsyncMock(return_value=0))
+        result = await service.run(symbol="ABC", limit=1)
+
+    assert result.processed == 1
+    client.get.assert_awaited_once()
+    service._mark_all_time_highs.assert_awaited_once_with(symbol="ABC")
+
+
+@pytest.mark.asyncio
+async def test_target_high_calculation_scopes_ranking_query():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from services.monthly_sales_ingestion import MonthlySalesIngestionService
+
+    execute = AsyncMock(return_value=SimpleNamespace(rowcount=0))
+    service = MonthlySalesIngestionService(SimpleNamespace(execute=execute))
+    await service._mark_all_time_highs(symbol="ABC")
+
+    statement = execute.await_args.args[0]
+    assert statement.compile().params["symbol"] == "ABC"
+    assert "upper(symbol) = :symbol" in statement.text

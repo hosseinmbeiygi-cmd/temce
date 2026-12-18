@@ -3,7 +3,6 @@
 import { useState, useMemo, useCallback } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import AppLayout from "@/components/layout/AppLayout";
-import { Card } from "@/components/ui/Card";
 import Skeleton from "@/components/Skeleton";
 import MiniSparkline from "@/components/MiniSparkline";
 import AddAlertButton from "@/components/AddAlertButton";
@@ -212,7 +211,7 @@ export default function WatchlistPage() {
   }, [queryClient]);
 
   // ── Add symbol callback ──
-  const handleAdd = useCallback((symbol: string) => {
+  const handleAdd = useCallback((_symbol: string) => {
     setShowAdd(false);
     queryClient.invalidateQueries({ queryKey: ["watchlist"] });
   }, [queryClient]);

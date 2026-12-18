@@ -11,18 +11,58 @@ Key design decisions (from architecture review):
 
 from __future__ import annotations
 
+import math
+from dataclasses import replace
+from datetime import datetime
+from threading import Event
 from typing import Any
 
 from backtesting.costs.iran_costs import IranTransactionCosts
 from backtesting.engine.broker import Broker
 from backtesting.engine.portfolio import PortfolioManager
 from backtesting.strategies.base import BaseStrategy
-from backtesting.types import BacktestResult, EquityPoint, FillEvent
+from backtesting.types import BacktestResult, EquityPoint, FillEvent, OrderEvent
 from core.logging import get_logger
 from core.result import Result
 from core.time import now_tehran
+from domain.common.enum_types import OrderSide, OrderType
 
 logger = get_logger(__name__)
+
+
+def _timestamp_order(order: Any, timestamp: Any) -> Any:
+    if timestamp is None:
+        return order
+    return replace(order, timestamp=timestamp)
+
+
+def _positive_price(value: Any) -> float | None:
+    try:
+        price = float(value)
+        return price if math.isfinite(price) and price > 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _execution_allowed(bar: dict[str, Any]) -> bool:
+    # Missing key preserves the explicit legacy contract for direct callers;
+    # an explicitly unknown state or any market restriction is not a fill.
+    if bar.get("is_halted") or bar.get("is_suspended"):
+        return False
+    return "execution_status" not in bar or bar["execution_status"] == "tradable"
+
+
+def _bar_time(value: Any) -> datetime | None:
+    from backtesting.clock import to_utc
+
+    if isinstance(value, datetime):
+        return to_utc(value)
+    if isinstance(value, str):
+        try:
+            return to_utc(datetime.fromisoformat(value))
+        except ValueError:
+            return None
+    return None
 
 
 class BacktestSimulator:
@@ -91,6 +131,7 @@ class BacktestSimulator:
         initial_capital: float = 1_000_000_000,
         data: list[dict[str, Any]] | None = None,
         cancel_flag: bool = False,
+        cancel_event: Event | None = None,
     ) -> Result[BacktestResult]:
         """Run backtest synchronously (deterministic).
 
@@ -115,48 +156,106 @@ class BacktestSimulator:
             sequence_id = 0
 
             bars = data or []
-            pending: list[Any] = []  # (order, signal_bar_idx) for next_open
+            close_only_input = bool(bars) and not any(
+                "open" in bar or "execution_status" in bar for bar in bars
+            )
+            pending: dict[str, tuple[datetime | None, list[OrderEvent]]] = {}
+            waiting_bars = 0
+            previous_time: datetime | None = None
+            instrument_times: dict[str, datetime] = {}
 
-            for idx, bar in enumerate(bars):
-                if cancel_flag:
+            for bar in bars:
+                cancelled = cancel_flag or (cancel_event is not None and cancel_event.is_set())
+                if cancelled:
                     logger.info("Backtest cancelled at bar %d/%d", len(equity_curve), len(bars))
                     break
 
-                # Incremental indicator computation (no look-ahead)
-                # Indicators are computed inside the strategy via on_bar()
-
-                orders = strategy.on_bar(bar)
+                instrument_id = bar.get("instrument_id", "")
+                close_price = _positive_price(bar.get("close"))
+                execution_allowed = _execution_allowed(bar)
+                timestamp = bar.get("timestamp")
+                bar_time = _bar_time(timestamp)
+                if "execution_status" in bar and bar_time is None:
+                    raise ValueError("a dated execution-status bar requires a valid timestamp")
+                if bar_time is not None:
+                    last_instrument_time = instrument_times.get(instrument_id)
+                    if previous_time is not None and bar_time < previous_time:
+                        raise ValueError("backtest bars must be in chronological order")
+                    if instrument_id and last_instrument_time == bar_time:
+                        raise ValueError(f"duplicate backtest bar for {instrument_id}")
+                    previous_time = instrument_times[instrument_id] = bar_time
+                    ctx.clock.jump_to(bar_time)
 
                 if self.execution_timing == "next_open":
-                    # Fill orders signalled on the PREVIOUS bar at this bar's
-                    # open (order.price set by the strategy is overridden —
-                    # it was bar t's close, unknowable at signal time).
-                    import dataclasses as _dc
-
-                    for pending_order in pending:
-                        nxt = bars[idx].get("open", bars[idx].get("close", 0))
-                        if nxt and nxt > 0:
-                            adj = _dc.replace(pending_order, price=float(nxt))
-                            fill = self.broker.submit_order_sync(adj)
-                            if fill:
-                                self.portfolio.update_fill_sync(fill)
-                                all_fills.append(fill)
-                    pending = list(orders)  # defer this bar's signals
-                else:  # same_close (legacy): fill immediately at bar t close
-                    # Process orders deterministically (in order received)
-                    for order in orders:
-                        fill = self.broker.submit_order_sync(order)
-                        if fill:
-                            self.portfolio.update_fill_sync(fill)
-                            all_fills.append(fill)
+                    # The execution step precedes exposing this bar's close to
+                    # the strategy. Other instruments and non-fillable bars
+                    # cannot consume the pending entry/exit.
+                    fill_price = close_price if close_only_input else _positive_price(bar.get("open"))
+                    batch = pending.get(instrument_id)
+                    if batch is not None:
+                        signal_time, _ = batch
+                        after_signal = bar_time is None or signal_time is None or bar_time > signal_time
+                        if execution_allowed and fill_price is not None and after_signal:
+                            for order in pending.pop(instrument_id)[1]:
+                                fill = self.broker.submit_order_sync(
+                                    _timestamp_order(replace(order, price=fill_price), timestamp)
+                                )
+                                if fill and self.portfolio.update_fill_sync(fill):
+                                    all_fills.append(fill)
+                        else:
+                            waiting_bars += 1
 
                 # Mark-to-market using bar close price
-                instrument_id = bar.get("instrument_id", "")
-                close_price = bar.get("close", 0)
-                if instrument_id and close_price > 0:
+                if instrument_id and close_price is not None:
                     self.portfolio.mark_to_market_sync({instrument_id: close_price})
                 elif "prices" in bar:
                     self.portfolio.mark_to_market_sync(bar["prices"])
+
+                # The close callback now sees executed opens and this
+                # close's portfolio valuation, not the pre-open inventory.
+                orders = list(strategy.on_bar(bar))
+                stop_loss = getattr(self, "_stop_loss", None)
+                take_profit = getattr(self, "_take_profit", None)
+                if instrument_id and close_price is not None and (stop_loss or take_profit):
+                    position = self.portfolio.get_position_states().get(instrument_id)
+                    if position and position.quantity > 0:
+                        stopped = stop_loss and stop_loss.should_stop_out(position, close_price)
+                        targeted = take_profit and take_profit.should_take_profit(
+                            position, close_price
+                        )
+                        if stopped or targeted:
+                            risk_order = OrderEvent(
+                                instrument_id=instrument_id,
+                                side=OrderSide.SELL,
+                                quantity=position.quantity,
+                                price=float(close_price),
+                                order_type=OrderType.MARKET,
+                                timestamp=timestamp or now_tehran(),
+                                daily_volume=int(bar.get("volume") or 0) or None,
+                            )
+                            # A close-confirmed stop/target is a market exit
+                            # intent, not an imaginary fill at that same close.
+                            orders = [order for order in orders if order.instrument_id != instrument_id]
+                            if self.execution_timing == "next_open":
+                                pending[instrument_id] = (bar_time, [risk_order])
+                            else:
+                                orders.insert(0, risk_order)
+
+                if self.execution_timing == "next_open":
+                    batches: dict[str, list[OrderEvent]] = {}
+                    for order in orders:
+                        batches.setdefault(order.instrument_id, []).append(order)
+                    for target, batch in batches.items():
+                        pending.setdefault(target, (bar_time, batch))
+                elif execution_allowed:
+                    # Legacy same-close approximation, not the default.
+                    for order in orders:
+                        order = _timestamp_order(order, timestamp)
+                        fill = self.broker.submit_order_sync(order)
+                        if fill and self.portfolio.update_fill_sync(fill):
+                            all_fills.append(fill)
+                    if orders and instrument_id and close_price is not None:
+                        self.portfolio.mark_to_market_sync({instrument_id: close_price})
 
                 equity_curve.append(
                     EquityPoint(
@@ -179,11 +278,13 @@ class BacktestSimulator:
                 equity_curve=equity_curve,
                 trades=all_fills,
                 metadata={
-                    "cancelled": cancel_flag,
+                    "cancelled": bool(cancel_flag or (cancel_event is not None and cancel_event.is_set())),
                     "total_bars": len(bars),
                     "sequence_id_max": sequence_id,
                     "execution_timing": self.execution_timing,
-                    "dropped_last_bar_signals": len(pending),
+                    "dropped_last_bar_signals": sum(len(batch) for _, batch in pending.values()),
+                    "non_fillable_pending_bars": waiting_bars,
+                    "close_only_execution_fallback": close_only_input,
                 },
             )
             return Result.ok(result)

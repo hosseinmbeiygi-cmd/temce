@@ -1,21 +1,26 @@
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, Query
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from apps.api.dependencies import get_db_session
+from apps.api.dependencies import get_db_session, get_tenant_context, require_capability, require_quota
 from apps.api.error_handlers import safe_error_message
+from models.product_platform import EconomicCalendarSubscriptionModel
+from product_platform.entitlements.catalog import Capability
+from product_platform.tenancy.context import TenantContext
 from schemas.common.responses import ApiResponse
 
 router = APIRouter()
 
 
-# ── Subscription Models (in-memory) ──────────────────────────────────────
+# ── Subscription Models ───────────────────────────────────────────────────
 
 
 class SubscriptionCreate(BaseModel):
@@ -39,26 +44,30 @@ class SubscriptionResponse(BaseModel):
     enabled: bool = True
 
 
-# In-memory subscription store (would use DB in production)
-_subscriptions: dict[str, dict[str, Any]] = {}
+def _owned_subscription_query(context: TenantContext):
+    """Return the mandatory tenant + subject scope for subscription reads."""
+    return select(EconomicCalendarSubscriptionModel).where(
+        EconomicCalendarSubscriptionModel.tenant_id == context.tenant_id,
+        EconomicCalendarSubscriptionModel.user_id == context.subject_id,
+    )
 
 
-def _subscribe(sub: SubscriptionCreate) -> SubscriptionResponse:
-    sid = uuid.uuid4().hex[:12]
-    now = datetime.now(UTC).isoformat()
-    entry: dict[str, Any] = {
-        "id": sid,
-        "name": sub.name or f"اشتراک {sid[:4]}",
-        "channel": sub.channel,
-        "email": sub.email,
-        "telegram_id": sub.telegram_id,
-        "min_importance": sub.min_importance,
-        "categories": sub.categories,
-        "created_at": now,
-        "enabled": True,
-    }
-    _subscriptions[sid] = entry
-    return SubscriptionResponse(**entry)
+def _subscription_response(row: EconomicCalendarSubscriptionModel) -> SubscriptionResponse:
+    try:
+        categories = json.loads(row.categories or "[]")
+    except (TypeError, ValueError):
+        categories = []
+    return SubscriptionResponse(
+        id=row.id,
+        name=row.name,
+        channel=row.channel,
+        email=row.email,
+        telegram_id=row.telegram_id,
+        min_importance=row.min_importance,
+        categories=categories if isinstance(categories, list) else [],
+        created_at=(row.created_at or datetime.now(UTC)).isoformat(),
+        enabled=row.enabled,
+    )
 
 
 # ── Economic events database ──────────────────────────────────────────────
@@ -513,34 +522,76 @@ CATEGORIES = sorted({e["category"] for e in EVENTS})
     "/subscribe",
     summary="Subscribe to event notifications",
     description="Subscribe to receive notifications for important economic events",
+    dependencies=[
+        Depends(require_capability(Capability.ALERTS_BASIC)),
+        Depends(require_quota(Capability.ALERTS_BASIC)),
+    ],
 )
-async def create_subscription(sub: SubscriptionCreate = Body(...)) -> ApiResponse[SubscriptionResponse]:
+async def create_subscription(
+    sub: SubscriptionCreate = Body(...),
+    context: TenantContext = Depends(get_tenant_context),
+    session: AsyncSession = Depends(get_db_session),
+) -> ApiResponse[SubscriptionResponse]:
     """Create a new subscription for event notifications."""
     try:
-        result = _subscribe(sub)
-        return ApiResponse[SubscriptionResponse](success=True, data=result)
+        row = EconomicCalendarSubscriptionModel(
+            id=uuid.uuid4().hex[:12],
+            tenant_id=context.tenant_id,
+            user_id=context.subject_id,
+            name=sub.name or "اشتراک تقویم",
+            channel=sub.channel,
+            email=sub.email,
+            telegram_id=sub.telegram_id,
+            min_importance=sub.min_importance,
+            categories=json.dumps(sub.categories, ensure_ascii=False),
+            enabled=True,
+            created_at=datetime.now(UTC),
+        )
+        session.add(row)
+        await session.flush()
+        return ApiResponse[SubscriptionResponse](success=True, data=_subscription_response(row))
     except Exception as exc:
         return ApiResponse[SubscriptionResponse](success=False, error={"message": safe_error_message(exc)})
 
 
 @router.get(
-    "/subscriptions", summary="List subscriptions", description="Get all active event notification subscriptions"
+    "/subscriptions",
+    summary="List subscriptions",
+    description="Get all active event notification subscriptions",
+    dependencies=[Depends(require_capability(Capability.ALERTS_BASIC))],
 )
-async def list_subscriptions() -> ApiResponse[list[SubscriptionResponse]]:
+async def list_subscriptions(
+    context: TenantContext = Depends(get_tenant_context),
+    session: AsyncSession = Depends(get_db_session),
+) -> ApiResponse[list[SubscriptionResponse]]:
     """List all active subscriptions."""
-    subs = [SubscriptionResponse(**s) for s in _subscriptions.values() if s.get("enabled", True)]
+    result = await session.execute(
+        _owned_subscription_query(context).where(EconomicCalendarSubscriptionModel.enabled.is_(True))
+    )
+    subs = [_subscription_response(row) for row in result.scalars().all()]
     return ApiResponse[list[SubscriptionResponse]](success=True, data=subs)
 
 
 @router.delete(
-    "/subscriptions/{sub_id}", summary="Delete subscription", description="Remove an event notification subscription"
+    "/subscriptions/{sub_id}",
+    summary="Delete subscription",
+    description="Remove an event notification subscription",
+    dependencies=[Depends(require_capability(Capability.ALERTS_BASIC))],
 )
-async def delete_subscription(sub_id: str) -> ApiResponse[dict[str, Any]]:
+async def delete_subscription(
+    sub_id: str,
+    context: TenantContext = Depends(get_tenant_context),
+    session: AsyncSession = Depends(get_db_session),
+) -> ApiResponse[dict[str, Any]]:
     """Delete a subscription by ID."""
     try:
-        if sub_id not in _subscriptions:
+        row = (
+            await session.execute(_owned_subscription_query(context).where(EconomicCalendarSubscriptionModel.id == sub_id))
+        ).scalar_one_or_none()
+        if row is None:
             return ApiResponse[dict[str, Any]](success=False, error={"message": "Subscription not found"})
-        del _subscriptions[sub_id]
+        await session.delete(row)
+        await session.flush()
         return ApiResponse[dict[str, Any]](success=True, data={"deleted": sub_id})
     except Exception as exc:
         return ApiResponse[dict[str, Any]](success=False, error={"message": safe_error_message(exc)})
@@ -576,7 +627,11 @@ async def get_economic_calendar(
         try:
             start_date = date.fromisoformat(start)
         except ValueError:
-            start_date = today
+            return ApiResponse[dict[str, Any]](
+                success=False,
+                data=None,
+                error={"message": "Invalid start date; expected YYYY-MM-DD", "code": "invalid_date"},
+            )
     else:
         start_date = today
 
@@ -584,9 +639,20 @@ async def get_economic_calendar(
         try:
             end_date = date.fromisoformat(end)
         except ValueError:
-            end_date = today + timedelta(days=30)
+            return ApiResponse[dict[str, Any]](
+                success=False,
+                data=None,
+                error={"message": "Invalid end date; expected YYYY-MM-DD", "code": "invalid_date"},
+            )
     else:
         end_date = today + timedelta(days=30)
+
+    if start_date > end_date:
+        return ApiResponse[dict[str, Any]](
+            success=False,
+            data=None,
+            error={"message": "Economic calendar start must not be after end", "code": "invalid_range"},
+        )
 
     rows = await list_economic_calendar(
         session, start=start_date, end=end_date, limit=500

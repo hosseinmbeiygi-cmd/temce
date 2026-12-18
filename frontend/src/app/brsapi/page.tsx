@@ -1,9 +1,8 @@
 "use client";
 
 import { useState, useCallback } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import AppLayout from "@/components/layout/AppLayout";
-import { Card, CardAction } from "@/components/ui/Card";
 import Skeleton from "@/components/Skeleton";
 import { apiGet, apiPost } from "@/lib/api";
 import Link from "next/link";
@@ -253,7 +252,6 @@ function SyncButton({
 // ------ Main Page ---------------------------------------------------------------------------------------------------
 
 export default function BrsapiManagementPage() {
-  const queryClient = useQueryClient();
   const [activeCategory, setActiveCategory] = useState<string | null>(null);
   const [notification, setNotification] = useState<{ type: "success" | "error"; message: string } | null>(null);
   const [batchSyncing, setBatchSyncing] = useState<Record<string, boolean>>({});

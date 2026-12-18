@@ -99,34 +99,14 @@ class ProbabilityCalibrator:
 
     @staticmethod
     async def ensure_table() -> None:
-        """Create the calibration_models table if it doesn't exist."""
-        try:
-            from core.database import async_session_factory, text
+        """Compatibility hook; calibration schema is owned by Alembic.
 
-            if async_session_factory is None:
-                return
-            async with async_session_factory() as session:
-                await session.execute(text("""
-                    CREATE TABLE IF NOT EXISTS calibration_models (
-                        id VARCHAR(100) PRIMARY KEY,
-                        market VARCHAR(50),
-                        timeframe VARCHAR(20),
-                        direction VARCHAR(10),
-                        regime VARCHAR(50),
-                        model_version VARCHAR(20),
-                        method VARCHAR(20),
-                        parameters TEXT,
-                        brier_score FLOAT,
-                        ece FLOAT,
-                        total_samples INTEGER DEFAULT 0,
-                        calibration_data TEXT,
-                        last_trained_at TIMESTAMP
-                    )
-                """))
-                await session.commit()
-                logger.info("Ensured calibration_models table exists")
-        except Exception as e:
-            logger.warning("Failed to create calibration_models table: %s", e)
+        The method remains awaitable for existing callers, but deliberately
+        performs no DDL.  A missing migration is handled by the surrounding
+        calibration query error boundary and falls back to an uncalibrated
+        score; deployment readiness still requires the migration head.
+        """
+        return None
 
     # ── Public API ──────────────────────────────────────────────────────────
 

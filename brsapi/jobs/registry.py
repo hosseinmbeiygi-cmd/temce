@@ -10,23 +10,39 @@ The registry makes it easy to bulk-register all jobs with APScheduler.
 from __future__ import annotations
 
 import asyncio
+import json
 import time
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytz
 
 from brsapi.client import BrsApiClient, get_client
-from brsapi.config import BrsApiEndpoints, EndpointConfig
+from brsapi.config import ALL_SYMBOLS_MARKET_TYPES, BrsApiEndpoints, EndpointConfig
 from brsapi.config import settings as brsapi_settings
 from brsapi.models import GoldCurrencyProPriceModel
-from brsapi.services.sync_service import BrsApiSyncService, SyncReport
+from brsapi.sync_report import SyncReport
 from core.database import get_session
 from core.logging import get_logger
-from jobs.market_hours import is_tehran_codal_window, is_tehran_market_open
+from jobs.market_hours import is_tehran_codal_window, tehran_market_open_for_sync
+
+if TYPE_CHECKING:
+    from brsapi.services.sync_service import BrsApiSyncService as _BrsApiSyncService
 
 logger = get_logger(__name__)
+
+
+def _new_sync_service(*args: Any, **kwargs: Any) -> _BrsApiSyncService:
+    """Resolve the provider service only when a job actually runs."""
+    from brsapi.services.sync_service import BrsApiSyncService
+
+    return BrsApiSyncService(*args, **kwargs)
+
+
+# Keep the registry-local factory patch point for queue adapters and tests.
+BrsApiSyncService = _new_sync_service
 
 
 # ──────────────────────────────────────────────
@@ -74,6 +90,10 @@ class BrsApiSyncJob:
 # Default sync intervals as cron expressions
 _EVERY_30_SEC = 30
 _EVERY_1_MIN = 60
+# Schedule the live all-symbol feed through the pre-open and continuous
+# session. The verified Tehran gate opens at 08:45, holds decision paths until
+# 09:00, and closes synchronization at the session boundary (12:30).
+_EVERY_1_MIN_FROM_MARKET_SESSION = "*/1 8-12 * * *"
 _EVERY_2_MIN = 120
 _EVERY_5_MIN = 300
 _EVERY_15_MIN = 900
@@ -89,6 +109,9 @@ _EVERY_DAY_AT_1_30PM = "30 13 * * *"
 # 14:30 — each 30min after the previous quota-hungry full-market job.
 _EVERY_DAY_AT_2PM = "0 14 * * *"
 _EVERY_DAY_AT_2_30PM = "30 14 * * *"
+# Transaction backfill runs after the daily history jobs so the shared quota
+# is not consumed before the higher-value price/history feeds.
+_EVERY_DAY_AT_3PM = "0 15 * * *"
 # Symbol-detail full-market refresh at night (21:00) — well after all the
 # after-close backfills have finished so the shared API quota is fully
 # available for the nightly symbol-detail refresh.
@@ -96,6 +119,78 @@ _EVERY_NIGHT_AT_9PM = "0 21 * * *"
 
 # Tehran weekend: Thursday + Friday (Python weekday 3/4).
 _TEHRAN_WEEKEND_DAYS = (3, 4)
+
+# These jobs are registered by ``apps.scheduler.app`` rather than by this
+# registry, but they still perform BrsApi-backed data collection. Keep them
+# in the same allow-list so one operator setting cannot silently apply to only
+# part of the provider schedule.
+SCHEDULER_DATA_JOB_NAMES = frozenset(
+    {
+        "SyncNavAllJob",
+        "SyncNavAlertedFundsJob",
+        "SyncAlertedSymbolsJob",
+    }
+)
+
+
+def parse_job_interval_overrides(
+    raw: str | None,
+    *,
+    allowed_names: Collection[str] | None = None,
+) -> dict[str, int]:
+    """Parse operator-supplied BrsApi job intervals.
+
+    Values are seconds and deliberately bounded to one minute through one
+    day. The mapping changes only scheduler cadence; market-hours gates and
+    the shared quota governor remain in force.
+    """
+    if not raw or not raw.strip():
+        return {}
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError("BRSAPI_JOB_INTERVALS must be a JSON object") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("BRSAPI_JOB_INTERVALS must be a JSON object")
+
+    result: dict[str, int] = {}
+    allowed = set(allowed_names) if allowed_names is not None else None
+    for name, value in payload.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("BRSAPI_JOB_INTERVALS contains an empty job name")
+        normalized_name = name.strip()
+        if allowed is not None and normalized_name not in allowed:
+            raise ValueError(f"{normalized_name}: unknown job in BRSAPI_JOB_INTERVALS")
+        if isinstance(value, bool):
+            raise ValueError(f"{name}: interval must be an integer in 60..86400 seconds")
+        if isinstance(value, float) and not value.is_integer():
+            raise ValueError(f"{name}: interval must be an integer in 60..86400 seconds")
+        try:
+            seconds = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name}: interval must be an integer in 60..86400 seconds") from exc
+        if seconds < 60 or seconds > 86_400:
+            raise ValueError(f"{name}: interval must be in 60..86400 seconds")
+        result[normalized_name] = seconds
+    return result
+
+
+def configured_interval_seconds(job_name: str) -> int | None:
+    """Return a validated interval override for any provider-backed job.
+
+    ``None`` means that the caller should retain its code-defined schedule.
+    The one-minute/day bounds and unknown-job rejection are shared with the
+    canonical BrsApi registry, so scheduler-owned NAV/alert jobs cannot drift
+    into a separate, weaker configuration contract.
+    """
+
+    allowed_names = {item.name for item in BRsAPI_SYNC_JOBS}
+    allowed_names.update(SCHEDULER_DATA_JOB_NAMES)
+    overrides = parse_job_interval_overrides(
+        getattr(brsapi_settings, "job_intervals", ""),
+        allowed_names=allowed_names,
+    )
+    return overrides.get(job_name)
 
 
 def _is_tehran_weekend(now: datetime | None = None) -> bool:
@@ -118,14 +213,14 @@ BRsAPI_SYNC_JOBS: list[BrsApiSyncJob] = [
     BrsApiSyncJob(
         name="brsapi_all_symbols",
         endpoint_config=BrsApiEndpoints.ALL_SYMBOLS,
-        cron=_EVERY_2_MIN,
-        description="Sync all TSETMC symbols (prices, volumes, orderbook)",
+        cron=_EVERY_1_MIN_FROM_MARKET_SESSION,
+        description="Sync all five TSETMC instrument groups (prices, volumes, orderbook) every minute",
         market_hours_only=True,
     ),
     BrsApiSyncJob(
         name="brsapi_index",
         endpoint_config=BrsApiEndpoints.INDEX,
-        cron=_EVERY_2_MIN,
+        cron=_EVERY_1_MIN,
         category="tsetmc",
         params={"type": "1"},
         description="Sync TSE main index",
@@ -134,10 +229,19 @@ BRsAPI_SYNC_JOBS: list[BrsApiSyncJob] = [
     BrsApiSyncJob(
         name="brsapi_index_farabours",
         endpoint_config=BrsApiEndpoints.INDEX,
-        cron=_EVERY_2_MIN,
+        cron=_EVERY_1_MIN,
         category="tsetmc",
         params={"type": "2"},
         description="Sync Farabours index",
+        market_hours_only=True,
+    ),
+    BrsApiSyncJob(
+        name="brsapi_index_selected",
+        endpoint_config=BrsApiEndpoints.INDEX,
+        cron=_EVERY_1_MIN,
+        category="tsetmc",
+        params={"type": "3"},
+        description="Sync selected TSETMC indices",
         market_hours_only=True,
     ),
     BrsApiSyncJob(
@@ -224,7 +328,8 @@ BRsAPI_SYNC_JOBS: list[BrsApiSyncJob] = [
         name="brsapi_gold_currency_pro",
         endpoint_config=BrsApiEndpoints.GOLD_CURRENCY_PRO,
         cron=_EVERY_5_MIN,
-        description="Sync gold, currency & crypto via Gold_Currency_Pro.php endpoint (Pro prices)",
+        enabled=False,
+        description="(DISABLED) Provider reports Gold_Currency_Pro.php removed (HTTP 403); use Gold_Currency.php",
     ),
     BrsApiSyncJob(
         name="brsapi_gold_currency_pro_history_24h",
@@ -258,20 +363,22 @@ BRsAPI_SYNC_JOBS: list[BrsApiSyncJob] = [
         name="brsapi_gold_coin_history",
         endpoint_config=BrsApiEndpoints.GOLD_COIN_HISTORY,
         cron=_EVERY_DAY_AT_6PM,
-        description="Sync historical gold & coin prices (daily after market close)",
+        enabled=False,
+        description="(DISABLED) Provider reports CoinHistory.php removed (HTTP 404); retain existing history only",
     ),
     BrsApiSyncJob(
         name="brsapi_currency_history",
         endpoint_config=BrsApiEndpoints.CURRENCY_HISTORY,
         cron=_EVERY_DAY_AT_6PM,
-        description="Sync historical currency prices (daily after market close)",
+        enabled=False,
+        description="(DISABLED) Provider reports CurrencyHistory.php removed (HTTP 404); retain existing history only",
     ),
     # ── Codal ───────────────────────────────────
     BrsApiSyncJob(
         name="brsapi_codal",
         endpoint_config=BrsApiEndpoints.CODAL_ANNOUNCEMENT,
-        cron=_EVERY_15_MIN,
-        description="Sync Codal announcements",
+        cron=_EVERY_1_HOUR,
+        description="Sync Codal announcements within the documented free-tier daily budget",
         market_hours_only=True,
         codal_window=True,
     ),
@@ -326,6 +433,16 @@ BRsAPI_SYNC_JOBS: list[BrsApiSyncJob] = [
         endpoint_config=BrsApiEndpoints.HISTORY_REALLEGAL,
         cron=_EVERY_DAY_AT_2_30PM,
         description="Daily 14:30 — AllSymbols + real/legal history for all symbols (chunked)",
+    ),
+    # ── Intraday transaction full-market backfill (daily) ──────────
+    # Transaction.php is symbol-scoped. The job refreshes all five
+    # AllSymbols groups, processes a quota-bounded chunk, and resumes by
+    # rotating the symbol list on subsequent trading days.
+    BrsApiSyncJob(
+        name="brsapi_transactions_all",
+        endpoint_config=BrsApiEndpoints.TRANSACTION,
+        cron=_EVERY_DAY_AT_3PM,
+        description="Daily 15:00 — AllSymbols + latest trading-day transactions for symbols (chunked)",
     ),
     # ── Symbol-detail full-market refresh (nightly) ──────────
     # Runs every night at 21:00 — after all the after-close backfills have
@@ -418,13 +535,28 @@ class BrsApiJobRegistry:
             result.append({
                 "name": job.name,
                 "enabled": job.enabled,
-                "cron": str(job.cron),
+                "cron": str(self.effective_cron(job)),
+                "default_cron": str(job.cron),
                 "description": job.description,
                 "endpoint": config.path if config else None,
                 "category": job.category or (config.category.value if config else "gold_desk"),
                 "market_hours_only": job.market_hours_only,
             })
         return result
+
+    def effective_cron(self, job: BrsApiSyncJob) -> str | int:
+        """Return the configured interval override or the job default."""
+        # A small standalone registry is useful in unit tests and tooling and
+        # may not have called ``register_many`` yet.  In that case validate
+        # against the canonical BrsApi job catalogue instead of treating every
+        # legitimate override as unknown.
+        allowed_names = set(self._jobs) or {item.name for item in BRsAPI_SYNC_JOBS}
+        allowed_names.update(SCHEDULER_DATA_JOB_NAMES)
+        overrides = parse_job_interval_overrides(
+            getattr(brsapi_settings, "job_intervals", ""),
+            allowed_names=allowed_names,
+        )
+        return overrides.get(job.name, job.cron)
 
     def toggle_job(self, job_name: str) -> dict[str, Any]:
         """
@@ -519,18 +651,19 @@ class BrsApiJobRegistry:
             else:
                 await self.run_job(job_name)
 
-        if isinstance(job.cron, int):
+        schedule = self.effective_cron(job)
+        if isinstance(schedule, int):
             self._scheduler.add_job(
                 _run,
                 trigger="interval",
-                seconds=job.cron,
+                seconds=schedule,
                 id=job.name,
                 name=job.description,
                 replace_existing=True,
                 timezone=tz,
             )
         else:
-            trigger = CronTrigger.from_crontab(job.cron, timezone=tz)
+            trigger = CronTrigger.from_crontab(schedule, timezone=tz)
             self._scheduler.add_job(
                 _run,
                 trigger=trigger,
@@ -554,7 +687,7 @@ class BrsApiJobRegistry:
 
         for job in self.enabled:
             self._add_job_to_scheduler(job)
-            logger.info("Registered APScheduler job: %s (cron=%s)", job.name, job.cron)
+            logger.info("Registered APScheduler job: %s (cron=%s)", job.name, self.effective_cron(job))
 
     async def _run_direct_job(self, job_name: str, *, force: bool = False) -> SyncReport | None:
         """Execute a job whose ``endpoint_config`` is None (direct function).
@@ -642,7 +775,7 @@ class BrsApiJobRegistry:
         if job.market_hours_only and not force:
             # Codal jobs use the wider office-hours window (announcements are
             # published after the session); everything else uses market hours.
-            gate_open = is_tehran_codal_window() if job.codal_window else is_tehran_market_open()
+            gate_open = is_tehran_codal_window() if job.codal_window else tehran_market_open_for_sync()
             if not gate_open:
                 logger.info(
                     "BrsApi job '%s' skipped: outside Tehran %s window (market_hours_only)",
@@ -691,6 +824,21 @@ class BrsApiJobRegistry:
                         r.duration_ms,
                     )
                 # Return the first report as summary
+                return reports[0] if reports else None
+
+            # AllSymbols type 1 alone omits commodity, futures, debt and
+            # housing-facility instruments. Fetch the five free-tier groups
+            # concurrently at the HTTP layer, then persist through one session.
+            if job_name == "brsapi_all_symbols":
+                reports = await service.sync_all_symbols_by_types(session)
+                for r in reports:
+                    logger.info(
+                        "AllSymbols/%s: %s (%d items in %.0fms)",
+                        r.endpoint,
+                        "OK" if r.success else "FAIL",
+                        r.items_count,
+                        r.duration_ms,
+                    )
                 return reports[0] if reports else None
 
             # ── Special handler: Gold_Currency_Pro 24h history ──
@@ -751,6 +899,10 @@ class BrsApiJobRegistry:
             if job_name == "brsapi_history_real_legal_all":
                 return await self._run_history_real_legal_all(session, service)
 
+            # ── Special handler: transaction full-market backfill ──
+            if job_name == "brsapi_transactions_all":
+                return await self._run_transactions_all(session, service)
+
             # ── Special handler: symbol-detail full-market refresh ──
             if job_name == "brsapi_symbol_details_all":
                 return await self._run_symbol_details_all(session, service)
@@ -780,7 +932,7 @@ class BrsApiJobRegistry:
     async def _run_candlesticks_all(
         self,
         session: Any,
-        service: BrsApiSyncService,
+        service: _BrsApiSyncService,
         *,
         max_symbols: int | None = None,
         sleep_s: float | None = None,
@@ -801,7 +953,7 @@ class BrsApiJobRegistry:
           4. For each symbol (up to ``max_symbols`` per run) sync all three
              candlestick types: adjusted (3), unadjusted (2), realtime (1).
 
-        The global rate limiter (1000 req/5min, 10000/day) is the real gate;
+        The shared budget governor (1000 req/5min, 5000/day by default) is the real gate;
         ``brsapi_settings.candle_req_delay`` (default 0.2s) is only a small
         politeness spacing and the daily chunk is bounded by
         (``brsapi_settings.candle_daily_max_symbols``, default 1000).
@@ -1021,7 +1173,7 @@ class BrsApiJobRegistry:
     async def _run_shareholders_all(
         self,
         session: Any,
-        service: BrsApiSyncService,
+        service: _BrsApiSyncService,
         *,
         max_symbols: int | None = None,
         sleep_s: float | None = None,
@@ -1080,19 +1232,29 @@ class BrsApiJobRegistry:
         if sleep_s is None:
             sleep_s = brsapi_settings.shareholder_req_delay
 
-        # 1. Refresh the live symbol list
-        symbols_report = await service.sync_all_symbols(session)
+        # 1. Refresh all five live symbol groups.  Shareholder coverage is
+        # required for stocks, ETFs, commodities listed on TSETMC, futures,
+        # debt and housing-facility instruments; a type-1-only refresh would
+        # silently omit four groups.
+        symbol_reports = await service.sync_all_symbols_by_types(
+            session, tuple(ALL_SYMBOLS_MARKET_TYPES)
+        )
+        symbols_success = bool(symbol_reports) and all(
+            report.success for report in symbol_reports
+        )
+        symbols_items_count = sum(report.items_count for report in symbol_reports)
         logger.info(
-            "Shareholder daily: AllSymbols refresh %s (%d items)",
-            "OK" if symbols_report.success else "FAIL",
-            symbols_report.items_count,
+            "Shareholder daily: AllSymbols types %s refresh %s (%d items)",
+            ",".join(ALL_SYMBOLS_MARKET_TYPES),
+            "OK" if symbols_success else "PARTIAL/FAIL",
+            symbols_items_count,
         )
         await session.commit()
 
         # If the fresh AllSymbols fetch succeeded but returned ZERO symbols
         # the market is almost certainly closed/holiday — skip instead of
         # re-syncing from the stale symbol list still held in snapshots.
-        if symbols_report.success and symbols_report.items_count == 0:
+        if symbols_success and symbols_items_count == 0:
             logger.info(
                 "Shareholder daily: AllSymbols returned 0 symbols — "
                 "market closed/holiday, skipping shareholder backfill",
@@ -1250,12 +1412,139 @@ class BrsApiJobRegistry:
             failed_symbols=failed,
         )
 
+    # ── Transaction full-market backfill (daily after close) ──
+
+    async def _run_transactions_all(
+        self,
+        session: Any,
+        service: _BrsApiSyncService,
+        *,
+        max_symbols: int | None = None,
+        sleep_s: float | None = None,
+        allow_weekend: bool = False,
+        progress: dict[str, Any] | None = None,
+    ) -> SyncReport | None:
+        """Fetch the latest trading-day transactions for a symbol chunk.
+
+        The endpoint is per-symbol, so the job refreshes all five market
+        groups first and then processes a bounded, resumable chunk. The
+        source-key constraint in ``brsapi_intraday_trades`` makes reruns
+        idempotent; no existing rows are deleted.
+        """
+        from sqlalchemy import select
+
+        from brsapi.models import IntradayTradeModel, SymbolSnapshotModel
+
+        if not allow_weekend and _is_tehran_weekend():
+            logger.info("Transaction daily: Tehran weekend — skipped to save quota")
+            return SyncReport(
+                endpoint=BrsApiEndpoints.TRANSACTION.path,
+                success=True,
+                items_count=0,
+                skipped=True,
+            )
+
+        if max_symbols is None:
+            max_symbols = brsapi_settings.transaction_daily_max_symbols
+        if sleep_s is None:
+            sleep_s = brsapi_settings.transaction_req_delay
+
+        symbol_reports = await service.sync_all_symbols_by_types(
+            session, tuple(ALL_SYMBOLS_MARKET_TYPES)
+        )
+        if not symbol_reports:
+            return None
+        symbols_success = all(report.success for report in symbol_reports)
+        symbols_items_count = sum(report.items_count for report in symbol_reports)
+        logger.info(
+            "Transaction daily: AllSymbols types %s refresh %s (%d items)",
+            ",".join(ALL_SYMBOLS_MARKET_TYPES),
+            "OK" if symbols_success else "PARTIAL/FAIL",
+            symbols_items_count,
+        )
+        await session.commit()
+        if symbols_success and symbols_items_count == 0:
+            return SyncReport(
+                endpoint=BrsApiEndpoints.TRANSACTION.path,
+                success=True,
+                items_count=0,
+                skipped=True,
+            )
+
+        result = await session.execute(select(SymbolSnapshotModel.symbol).distinct())
+        symbols = [row[0] for row in result if row[0]]
+        if not symbols:
+            return None
+
+        # Prioritise symbols with no stored transaction rows. Existing symbols
+        # remain in the queue and are refreshed on later runs.
+        existing = await session.execute(select(IntradayTradeModel.symbol).distinct())
+        have = {row[0] for row in existing if row[0]}
+        ordered = [symbol for symbol in symbols if symbol not in have]
+        ordered.extend(symbol for symbol in symbols if symbol in have)
+        if max_symbols <= 0:
+            max_symbols = len(ordered)
+        chunk = ordered[:max_symbols]
+
+        total_items = 0
+        ok = fail = 0
+        failed: list[str] = []
+        cancelled = False
+        start = time.monotonic()
+        for index, symbol in enumerate(chunk):
+            if progress is not None and progress.get("cancel_requested"):
+                cancelled = True
+                break
+            try:
+                report = await service.sync_transactions(session, symbol)
+                if report.success:
+                    ok += 1
+                    total_items += report.items_count
+                else:
+                    fail += 1
+                    failed.append(symbol)
+            except Exception as exc:  # noqa: BLE001 — isolate one symbol
+                fail += 1
+                failed.append(symbol)
+                logger.exception("Transaction daily %s failed: %s", symbol, exc)
+            if progress is not None:
+                progress.update({
+                    "status": "running",
+                    "total_symbols": len(chunk),
+                    "processed": index + 1,
+                    "ok": ok,
+                    "fail": fail,
+                    "items": total_items,
+                    "current_symbol": symbol,
+                })
+            if sleep_s > 0 and index < len(chunk) - 1:
+                await asyncio.sleep(sleep_s)
+
+        await session.commit()
+        duration_ms = (time.monotonic() - start) * 1000
+        error = None
+        if fail:
+            error = f"{fail} transaction requests failed"
+        if cancelled:
+            error = "Cancelled by user"
+        if progress is not None:
+            progress["status"] = "cancelled" if cancelled else "done"
+        return SyncReport(
+            endpoint=BrsApiEndpoints.TRANSACTION.path,
+            success=not fail,
+            items_count=total_items,
+            duration_ms=duration_ms,
+            error=error,
+            skipped=cancelled,
+            failed_symbols=failed,
+        )
+
     # ── History full-market backfills (daily after close) ──
 
     async def _run_history_price_all(
         self,
         session: Any,
-        service: BrsApiSyncService,
+        service: _BrsApiSyncService,
         **kwargs: Any,
     ) -> SyncReport | None:
         """Daily-after-close backfill of daily historical prices."""
@@ -1266,7 +1555,7 @@ class BrsApiJobRegistry:
     async def _run_history_real_legal_all(
         self,
         session: Any,
-        service: BrsApiSyncService,
+        service: _BrsApiSyncService,
         **kwargs: Any,
     ) -> SyncReport | None:
         """Daily-after-close backfill of the real/legal buy-sell breakdown."""
@@ -1277,7 +1566,7 @@ class BrsApiJobRegistry:
     async def _run_history_backfill(
         self,
         session: Any,
-        service: BrsApiSyncService,
+        service: _BrsApiSyncService,
         *,
         kind: str = "price",  # "price" | "real_legal"
         max_symbols: int | None = None,
@@ -1344,20 +1633,29 @@ class BrsApiJobRegistry:
         if sleep_s is None:
             sleep_s = default_delay
 
-        # 1. Refresh the live symbol list
-        symbols_report = await service.sync_all_symbols(session)
+        # 1. Refresh all five live symbol groups. History is not limited to
+        # type 1: ETFs, commodities, futures, debt, and housing instruments
+        # are also valid TSETMC symbols and must enter the daily queue.
+        symbol_reports = await service.sync_all_symbols_by_types(
+            session, tuple(ALL_SYMBOLS_MARKET_TYPES)
+        )
+        symbols_success = bool(symbol_reports) and all(
+            report.success for report in symbol_reports
+        )
+        symbols_items_count = sum(report.items_count for report in symbol_reports)
         logger.info(
-            "%s daily: AllSymbols refresh %s (%d items)",
+            "%s daily: AllSymbols types %s refresh %s (%d items)",
             label,
-            "OK" if symbols_report.success else "FAIL",
-            symbols_report.items_count,
+            ",".join(ALL_SYMBOLS_MARKET_TYPES),
+            "OK" if symbols_success else "PARTIAL/FAIL",
+            symbols_items_count,
         )
         await session.commit()
 
         # If the fresh AllSymbols fetch succeeded but returned ZERO symbols
         # the market is almost certainly closed/holiday — skip instead of
         # re-syncing from the stale symbol list still held in snapshots.
-        if symbols_report.success and symbols_report.items_count == 0:
+        if symbols_success and symbols_items_count == 0:
             logger.info(
                 "%s daily: AllSymbols returned 0 symbols — "
                 "market closed/holiday, skipping backfill",
@@ -1514,7 +1812,7 @@ class BrsApiJobRegistry:
     async def _run_symbol_details_all(
         self,
         session: Any,
-        service: BrsApiSyncService,
+        service: _BrsApiSyncService,
         *,
         max_symbols: int | None = None,
         sleep_s: float | None = None,
@@ -1541,7 +1839,7 @@ class BrsApiJobRegistry:
         ``max_symbols``, ``sleep_s``, ``allow_weekend`` and ``progress``
         (setting ``progress["cancel_requested"] = True`` stops the run).
         """
-        from sqlalchemy import select
+        from sqlalchemy import func, select
 
         from brsapi.models import SymbolDetailModel, SymbolSnapshotModel
 
@@ -1563,8 +1861,20 @@ class BrsApiJobRegistry:
         if sleep_s is None:
             sleep_s = brsapi_settings.symbol_detail_req_delay
 
-        # 1. Refresh the live symbol list
-        symbols_report = await service.sync_all_symbols(session)
+        # 1. Refresh all five live symbol groups.  The detail pass must not
+        # silently refresh only type=1 because the user-facing instrument
+        # registry includes commodities, futures, debt and housing facilities.
+        symbol_reports = await service.sync_all_symbols_by_types(
+            session, tuple(ALL_SYMBOLS_MARKET_TYPES)
+        )
+        symbols_report = SyncReport(
+            endpoint=BrsApiEndpoints.ALL_SYMBOLS.path,
+            success=all(report.success for report in symbol_reports),
+            items_count=sum(report.items_count for report in symbol_reports),
+            error="; ".join(
+                report.error for report in symbol_reports if report.error
+            ) or None,
+        )
         logger.info(
             "SymbolDetail daily: AllSymbols refresh %s (%d items)",
             "OK" if symbols_report.success else "FAIL",
@@ -1597,23 +1907,37 @@ class BrsApiJobRegistry:
             logger.warning("SymbolDetail daily: no symbols found — aborting")
             return None
 
-        # 3. Symbols already holding detail rows
-        have = await session.execute(
-            select(SymbolDetailModel.symbol).distinct()
+        # 3. Order by freshness so a capped run rotates across the whole
+        # market. Null/unknown timestamps are treated as oldest; this keeps
+        # missing or legacy rows ahead of symbols refreshed recently.
+        detail_last_result = await session.execute(
+            select(
+                SymbolDetailModel.symbol,
+                func.max(SymbolDetailModel.fetched_at).label("last_fetched"),
+            ).group_by(SymbolDetailModel.symbol)
         )
-        have_set = {row[0] for row in have if row[0]}
-        # Missing symbols first (fresh backfill), then already-synced ones.
-        missing = [s for s in symbols if s not in have_set]
-        done = [s for s in symbols if s in have_set]
-        ordered = missing + done
+        last_fetched = {
+            row[0]: row[1]
+            for row in detail_last_result
+            if row[0]
+        }
+
+        def freshness_key(symbol: str) -> tuple[bool, str, str]:
+            fetched_at = last_fetched.get(symbol)
+            return (
+                fetched_at is not None,
+                fetched_at.isoformat() if fetched_at is not None else "",
+                symbol,
+            )
+
+        ordered = sorted(symbols, key=freshness_key)
         # max_symbols <= 0 means "no limit" (whole market).
         if max_symbols <= 0:
             max_symbols = len(ordered)
         chunk = ordered[:max_symbols]
         logger.info(
-            "SymbolDetail daily: %d symbols total (%d missing) — processing %d today",
+            "SymbolDetail daily: %d symbols total — processing %d today",
             len(ordered),
-            len(missing),
             len(chunk),
         )
 
@@ -1738,6 +2062,14 @@ class BrsApiJobRegistry:
             TsetmcParser,
         )
 
+        # History.php uses one provider path for two payload contracts.  Do
+        # not key these two cases by path: the ``type`` default is part of the
+        # endpoint identity and determines the destination table.
+        if ep is BrsApiEndpoints.HISTORY_PRICE:
+            return TsetmcParser.parse_history_price
+        if ep is BrsApiEndpoints.HISTORY_REALLEGAL:
+            return TsetmcParser.parse_history_real_legal
+
         mapping = {
             BrsApiEndpoints.ALL_SYMBOLS.path: TsetmcParser.parse_all_symbols,
             BrsApiEndpoints.SYMBOL_DETAIL.path: TsetmcParser.parse_symbol_detail,
@@ -1791,6 +2123,12 @@ class BrsApiJobRegistry:
             SymbolSnapshotModel,
         )
 
+        # See _get_parser: the shared History.php path has two schemas.
+        if ep is BrsApiEndpoints.HISTORY_PRICE:
+            return HistoricalDailyModel
+        if ep is BrsApiEndpoints.HISTORY_REALLEGAL:
+            return HistoricalRealLegalModel
+
         mapping = {
             BrsApiEndpoints.ALL_SYMBOLS.path: SymbolSnapshotModel,
             BrsApiEndpoints.SYMBOL_DETAIL.path: SymbolDetailModel,
@@ -1819,6 +2157,49 @@ class BrsApiJobRegistry:
         return mapping.get(ep.path, SymbolSnapshotModel)
 
 
+# Register schedules without importing the Gold Desk execution stack.
+GOLD_DESK_JOBS: list[BrsApiSyncJob] = [
+    BrsApiSyncJob(
+        name="gold_snapshot",
+        endpoint_config=None,
+        cron=300,  # هر 5 دقیقه
+        description="Build gold market snapshot + persist to DB + cache in Redis",
+    ),
+    BrsApiSyncJob(
+        name="gold_score_persist",
+        endpoint_config=None,
+        cron=300,
+        description="Persist current decision score to history",
+    ),
+    BrsApiSyncJob(
+        name="gold_alert_evaluate",
+        endpoint_config=None,
+        cron=120,  # هر 2 دقیقه
+        description="Evaluate alert rules and fire events",
+    ),
+    BrsApiSyncJob(
+        name="gold_daily_history",
+        endpoint_config=None,
+        cron="0 21 * * *",  # هر شب 21:00
+        enabled=False,
+        description="(DISABLED) Daily historical bubble backfill — placeholder, not implemented",
+    ),
+    BrsApiSyncJob(
+        name="gold_fund_nav",
+        endpoint_config=None,
+        cron="5 21 * * *",  # هر شب 21:05
+        description="Persist daily gold fund NAV + P/NAV bubble rows",
+    ),
+    BrsApiSyncJob(
+        name="gold_portfolio_value",
+        endpoint_config=None,
+        cron="10 21 * * *",  # هر شب 21:10
+        description="Persist daily portfolio value snapshot (TWR / benchmark base)",
+    ),
+]
+
+
+
 # Global instance
 _registry: BrsApiJobRegistry | None = None
 
@@ -1828,15 +2209,7 @@ def get_brsapi_job_registry() -> BrsApiJobRegistry:
     if _registry is None:
         _registry = BrsApiJobRegistry()
         _registry.register_many(BRsAPI_SYNC_JOBS)
-        # GoldDesk jobs are function-based (``endpoint_config=None``) and were
-        # previously defined but never registered anywhere — which is why the
-        # ``gold_*`` tables stayed empty. Lazy import avoids a circular import.
-        try:
-            from brsapi.jobs.gold_desk_jobs import GOLD_DESK_JOBS
-
-            _registry.register_many(GOLD_DESK_JOBS)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("GoldDesk jobs not registered: %s", exc)
+        _registry.register_many(GOLD_DESK_JOBS)
     return _registry
 
 

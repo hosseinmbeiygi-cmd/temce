@@ -48,7 +48,17 @@ def _create_seeded_service() -> TrainingService:
 
 
 _service = _create_seeded_service()
+_services: dict[tuple[str, str | None], TrainingService] = {}
 
 
-def get_training_service() -> TrainingService:
+def get_training_service(
+    owner_id: str | None = None,
+    *,
+    tenant_id: str | None = None,
+) -> TrainingService:
+    if owner_id is not None:
+        key = (owner_id, tenant_id)
+        if key not in _services:
+            _services[key] = TrainingService(owner_id=owner_id, tenant_id=tenant_id)
+        return _services[key]
     return _service

@@ -18,15 +18,19 @@ class PortfolioManager:
         self._positions.clear()
         self._nav = initial_capital
 
-    def update_fill_sync(self, fill: FillEvent) -> None:
+    def update_fill_sync(self, fill: FillEvent) -> bool:
         """Synchronous version of update_fill — for deterministic sync backtests."""
         pos = self._positions.get(fill.instrument_id)
         if pos is None:
             pos = PositionState(instrument_id=fill.instrument_id)
             self._positions[fill.instrument_id] = pos
 
+        requested_quantity = fill.quantity
         cost = fill.price * fill.quantity
         if fill.side == "buy":
+            if self._cash < cost + fill.commission:
+                logger.warning("Insufficient cash for buy: %s", fill.instrument_id)
+                return False
             # FIFO tax lot: record the actual fill price, oldest-first.
             pos.lots.append((fill.quantity, fill.price))
             pos.lot_commissions.append(fill.commission)
@@ -37,16 +41,24 @@ class PortfolioManager:
             if pos.quantity < fill.quantity:
                 logger.warning("Insufficient position for sell: %s (has %d, needs %d)", fill.instrument_id, pos.quantity, fill.quantity)
                 fill.quantity = pos.quantity
+                if fill.quantity <= 0:
+                    return False
+                scale = fill.quantity / requested_quantity
+                fill.commission *= scale
+                fill.slippage *= scale
 
             # FIFO: realize PnL against the oldest lots, not a blended average.
             # Net of entry/exit commissions so it reconciles with cash.
-            pos.realized_pnl += consume_lots_fifo(
+            realized = consume_lots_fifo(
                 pos, fill.quantity, fill.price, fill.commission,
             )
+            pos.realized_pnl += realized
+            fill.net_pnl = realized
             pos.avg_price = lots_avg_price(pos.lots)
             self._cash += (fill.price * fill.quantity) - fill.commission
 
         self._nav = self.get_nav()
+        return True
 
     def mark_to_market_sync(self, prices: dict[str, float]) -> None:
         """Synchronous version of mark_to_market — for deterministic sync backtests."""
@@ -56,8 +68,8 @@ class PortfolioManager:
                 pos.current_price = price
         self._nav = self.get_nav()
 
-    async def update_fill(self, fill: FillEvent) -> None:
-        self.update_fill_sync(fill)
+    async def update_fill(self, fill: FillEvent) -> bool:
+        return self.update_fill_sync(fill)
 
     async def mark_to_market(self, prices: dict[str, float]) -> None:
         self.mark_to_market_sync(prices)
@@ -83,6 +95,10 @@ class PortfolioManager:
     def get_positions(self) -> dict[str, int]:
         """Return current position quantities keyed by instrument_id."""
         return {inst_id: pos.quantity for inst_id, pos in self._positions.items()}
+
+    def get_position_states(self) -> dict[str, PositionState]:
+        """Return position states for risk-management hooks and reporting."""
+        return dict(self._positions)
 
     def get_position(self, instrument_id: str) -> int:
         """Return current position quantity for a single instrument."""

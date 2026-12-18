@@ -38,6 +38,11 @@ ENDPOINT = EndpointConfig(
     path="/Tsetmc/AllSymbols.php",
     category=EndpointCategory.TSETMC,
 )
+NAV_ENDPOINT = EndpointConfig(
+    path="/Tsetmc/Nav.php",
+    category=EndpointCategory.TSETMC,
+    required_params=("key", "l18"),
+)
 URL = "http://test.local/Tsetmc/AllSymbols.php"
 
 
@@ -201,22 +206,17 @@ async def test_credential_rejection_is_provider_blocked_without_retry(
 # ── Retryable statuses ──────────────────────────────────────────────────────
 
 
-async def test_429_honours_retry_after_then_succeeds(make_client, sleeps) -> None:
-    transport = sequence(
-        httpx.Response(429, headers={"Retry-After": "2"}),
-        httpx.Response(200, json=[]),
-    )
+async def test_429_stops_and_observes_retry_after_for_the_next_job(make_client, sleeps) -> None:
+    transport = sequence(httpx.Response(429, headers={"Retry-After": "86400"}))
     client = await make_client(transport)
 
     result = await _fetch(client)
+    second_job = await _fetch(client)
 
-    assert result.success is True
-    assert transport.calls["n"] == 2
-    # WS1 added ±10 % jitter to prevent thundering-herd; check the base is correct.
-    assert len(sleeps) == 1
-    assert abs(sleeps[0] - 2.0) <= 2.0 * 0.11, (
-        f"Expected Retry-After delay ~2.0 s (±10 % jitter), got {sleeps[0]}"
-    )
+    assert result.error_code == second_job.error_code == "quota_exhausted"
+    assert transport.calls["n"] == 1
+    assert sleeps == []
+    assert client._provider_window_hold - asyncio.get_running_loop().time() > 86390
 
 
 @pytest.mark.parametrize("status", [408, 500, 502, 503, 504])
@@ -233,7 +233,7 @@ async def test_transient_status_is_retried_then_succeeds(make_client, sleeps, st
     assert transport.calls["n"] == 2
 
 
-@pytest.mark.parametrize("status", [429, 500, 503])
+@pytest.mark.parametrize("status", [500, 503])
 async def test_retry_budget_is_bounded(make_client, sleeps, status) -> None:
     transport = sequence(httpx.Response(status))  # always the same failure
     client = await make_client(transport, max_retries=2)
@@ -259,6 +259,36 @@ async def test_404_is_invalid_param_without_retry(make_client) -> None:
     result = await _fetch(client)
 
     assert result.error_code == "invalid_param"
+    assert transport.calls["n"] == 1
+
+
+async def _async_true() -> bool:
+    return True
+
+
+async def test_nav_dependency_failed_is_explicit_no_data(make_client, monkeypatch) -> None:
+    """A confirmed fund without a NAV row is not a transport failure."""
+    transport = sequence(
+        httpx.Response(
+            424,
+            json={
+                "code_http": 424,
+                "successful": False,
+                "status": "dependency_failed",
+                "message_error": "source has no NAV observation",
+            },
+        )
+    )
+    client = await make_client(transport, max_retries=3)
+    monkeypatch.setattr(
+        "brsapi.nav_policy.provider_nav_allowed",
+        lambda *_args, **_kwargs: _async_true(),
+    )
+
+    result = await client.fetch(NAV_ENDPOINT, params={"l18": "آتی1"})
+
+    assert result.success is False
+    assert result.error_code == "nav_no_data"
     assert transport.calls["n"] == 1
 
 

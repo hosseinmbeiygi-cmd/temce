@@ -4,11 +4,14 @@
 ``isotonic_calibration`` and ``diagnostic_runs``/``diagnostic_findings`` used to
 exist only because a service ran ``CREATE TABLE IF NOT EXISTS`` at runtime. A
 clean production database (migrations only) lacked them. Migration ``0119``
-provides the canonical definition.
+provides the canonical definition. Runtime DDL has since been removed; the
+calibration table remains in the migration because the service still queries
+it, not because it owns a runtime schema bootstrap.
 
 These tests need no database: they check the migration structure and, crucially,
-that the frozen DDL has not drifted from the DDL the services still ship (a
-divergence would mean the migration and the runtime path disagree).
+that the frozen DDL has not drifted from the DDL the remaining runtime-owned
+tables still ship. Retired runtime DDL is checked separately so removing a
+startup ``CREATE TABLE`` cannot silently remove the canonical migration.
 """
 
 from __future__ import annotations
@@ -81,14 +84,13 @@ def test_0119_defines_the_expected_tables() -> None:
 
 
 def test_0119_ddl_matches_service_source_ddl() -> None:
-    """The migration DDL must match the DDL the services still ship."""
+    """The migration DDL must match DDL still owned by runtime services."""
     module = _load_migration()
     frozen = {name: _extract_create_blocks(ddl)[name] for name, ddl in module._TABLES}
 
     sources = {
         "signal_performance": "services/signal_performance_tracker.py",
         "signal_weight_accuracy": "services/signal_performance_tracker.py",
-        "calibration_models": "services/probability_calibrator.py",
         "isotonic_calibration": "services/isotonic_calibrator.py",
         "diagnostic_runs": "services/diagnostics_runner.py",
         "diagnostic_findings": "services/diagnostics_runner.py",
@@ -107,6 +109,16 @@ def test_0119_ddl_matches_service_source_ddl() -> None:
             )
 
     assert not drift, "0119 DDL drifted from the service source DDL:\n  " + "\n  ".join(drift)
+
+
+def test_0119_retains_calibration_schema_after_runtime_ddl_removal() -> None:
+    """The queried calibration schema remains migration-owned and DDL-free at runtime."""
+    module = _load_migration()
+    names = {name for name, _ddl in module._TABLES}
+    assert "calibration_models" in names
+
+    source = (_ROOT / "services/probability_calibrator.py").read_text(encoding="utf-8")
+    assert "calibration_models" not in _extract_create_blocks(source)
 
 
 def test_0119_creates_pending_signal_index() -> None:

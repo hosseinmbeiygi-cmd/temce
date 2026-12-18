@@ -1,6 +1,6 @@
 """
 Sync intraday trades for ALL funds (top-50 + gold/silver/sectoral + others)
-with a hard cap of 10,000 BrsApi requests.
+with a hard cap of 1,500 BrsApi requests.
 
 Strategy:
   - Concurrency 4 to stay well under the 12 req/min Transaction rate limit.
@@ -25,6 +25,7 @@ from brsapi.models.tsetmc import (
     IntradayTradeModel,
     SymbolSnapshotModel,
 )
+from brsapi.rate_limiter import DEFAULT_GLOBAL_DAILY_LIMIT
 from brsapi.services.sync_service import BrsApiSyncService
 from core import database
 from core.time import now_tehran, now_utc
@@ -32,7 +33,16 @@ from core.time import now_tehran, now_utc
 REPORT = Path("data") / "top50_funds_intraday" / "sync_all_capped.json"
 CONCURRENCY = 4
 WALKBACK_DAYS = 14
-MAX_REQUESTS = 10_000
+MAX_REQUESTS = DEFAULT_GLOBAL_DAILY_LIMIT
+
+
+def validate_request_cap(max_requests: int, *, daily_limit: int = DEFAULT_GLOBAL_DAILY_LIMIT) -> int:
+    """Reject a run cap that could exceed the provider-safe daily ceiling."""
+    if max_requests < 1:
+        raise ValueError("max_requests must be positive")
+    if max_requests > daily_limit:
+        raise ValueError(f"max_requests cannot exceed the configured daily limit ({daily_limit})")
+    return max_requests
 
 
 def _jalali_dates_back(n: int) -> list[str]:
@@ -74,6 +84,7 @@ async def _missing_for(s, symbols: list[str]) -> list[str]:
 
 
 async def main(walkback_days: int = WALKBACK_DAYS, max_requests: int = MAX_REQUESTS) -> None:
+    max_requests = validate_request_cap(max_requests)
     await database.init_database()
     factory = database.async_session_factory
 
@@ -92,12 +103,23 @@ async def main(walkback_days: int = WALKBACK_DAYS, max_requests: int = MAX_REQUE
     counters: Counter = Counter()
     failures: list[tuple[str, str]] = []
     progress_lock = asyncio.Lock()
+    request_budget_lock = asyncio.Lock()
     done = 0
     stop_event = asyncio.Event()
     request_count = 0
 
+    async def _reserve_request() -> bool:
+        """Reserve a provider request before any concurrent worker calls it."""
+        nonlocal request_count
+        async with request_budget_lock:
+            if request_count >= max_requests:
+                stop_event.set()
+                return False
+            request_count += 1
+            return True
+
     async def _run(sym: str) -> None:
-        nonlocal done, request_count
+        nonlocal done
         if stop_event.is_set():
             return
         async with sem:
@@ -111,10 +133,11 @@ async def main(walkback_days: int = WALKBACK_DAYS, max_requests: int = MAX_REQUE
                 for d in candidate_dates:
                     if stop_event.is_set():
                         break
+                    if not await _reserve_request():
+                        break
+                    used += 1
                     try:
                         r = await svc.sync_transactions(session=s, symbol=sym, date=d)
-                        request_count += 1
-                        used += 1
                         if r.success and r.items_count > 0:
                             total += r.items_count
                             break
@@ -124,9 +147,6 @@ async def main(walkback_days: int = WALKBACK_DAYS, max_requests: int = MAX_REQUE
                             last_err = r.error[:120]
                     except Exception as e:
                         last_err = str(e)[:120]
-                    if request_count >= max_requests:
-                        stop_event.set()
-                        break
                 if total > 0:
                     counters["ok"] += 1
                     counters["ticks"] += total

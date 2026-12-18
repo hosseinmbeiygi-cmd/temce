@@ -24,6 +24,7 @@ import secrets
 import time as _time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import HTTPException, Request
@@ -96,12 +97,21 @@ class TieredTokenBucketLimiter:
     already aggregates cross-worker; these buckets enforce the per-user
     tier shape locally in every worker. The clock offset is shared across
     all buckets so tests advance time deterministically.
+
+    ``Tier.daily_quota`` (0 = unlimited) is enforced here as a UTC calendar-day
+    counter on the same test-controllable clock. Before this, ``daily_quota`` was
+    declared on every tier and read by nothing, so a plan sold with a daily cap
+    had no cap at all.
     """
 
     def __init__(self, max_subjects: int = 100_000) -> None:
         self._buckets: dict[str, TokenBucket] = {}
+        self._daily: dict[str, tuple[str, int]] = {}  # subject -> (day_key, count)
         self._clock_offset = 0.0
         self._max_subjects = max_subjects
+
+    def _now(self) -> float:
+        return _time.time() + self._clock_offset
 
     def advance_time(self, seconds: float) -> None:
         """Advance every bucket's clock (test determinism)."""
@@ -130,12 +140,50 @@ class TieredTokenBucketLimiter:
             for k in list(self._buckets)[: len(self._buckets) // 2]:
                 del self._buckets[k]
 
+    def _daily_exhausted(self, subject: str, tier: Tier) -> bool:
+        """True when the subject already consumed today's hard daily quota."""
+        if tier.daily_quota <= 0:
+            return False  # 0 = unlimited (institutional)
+        day_key = datetime.fromtimestamp(self._now(), tz=UTC).strftime("%Y-%m-%d")
+        prev_day, count = self._daily.get(subject, (day_key, 0))
+        if prev_day != day_key:
+            count = 0
+        return count >= tier.daily_quota
+
+    def _record_daily(self, subject: str, tier: Tier) -> None:
+        if tier.daily_quota <= 0:
+            return
+        day_key = datetime.fromtimestamp(self._now(), tz=UTC).strftime("%Y-%m-%d")
+        prev_day, count = self._daily.get(subject, (day_key, 0))
+        self._daily[subject] = (day_key, count + 1 if prev_day == day_key else 1)
+
     def allow(self, subject: str, tier: Tier) -> bool:
-        """Try to consume one token for ``subject`` under ``tier`` limits."""
-        return self._bucket(subject, tier).try_acquire_sync()
+        """Try to consume one token for ``subject`` under ``tier`` limits.
+
+        Enforces both the token-bucket shape (rpm/burst) and ``daily_quota``.
+        """
+        if self._daily_exhausted(subject, tier):
+            return False
+        if not self._bucket(subject, tier).try_acquire_sync():
+            return False
+        self._record_daily(subject, tier)
+        return True
 
     def remaining(self, subject: str, tier: Tier) -> int:
         return int(self._bucket(subject, tier).available_sync)
+
+    def daily_remaining(self, subject: str, tier: Tier) -> int | None:
+        """Tokens left in today's hard cap; ``None`` when the tier is unmetered."""
+        if tier.daily_quota <= 0:
+            return None
+        day_key = datetime.fromtimestamp(self._now(), tz=UTC).strftime("%Y-%m-%d")
+        prev_day, count = self._daily.get(subject, (day_key, 0))
+        used = count if prev_day == day_key else 0
+        return max(0, tier.daily_quota - used)
+
+    def reset_daily_counters(self) -> None:
+        """Clear daily counters. Intended for tests and operational resets."""
+        self._daily.clear()
 
 
 _global_tier_limiter = TieredTokenBucketLimiter()
@@ -242,13 +290,57 @@ def verify_scoped_token(raw: str) -> ScopedToken:
     unknown = set(scopes) - SCOPES
     if tier not in TIERS or unknown:
         raise ScopedTokenError("token references unknown tier or scope")
+    token_id = str(payload.get("id", ""))
+    if token_id in _REVOKED_SCOPED_TOKENS:
+        raise ScopedTokenError("token has been revoked")
     return ScopedToken(
         tier=tier,
         scopes=scopes,
         owner=str(payload.get("o", "")),
-        token_id=str(payload.get("id", "")),
+        token_id=token_id,
         expires_at=float(payload.get("exp", 0.0)),
     )
+
+
+# Revocation registry for ``gdesk_`` keys.
+#
+# These tokens default to a 365-day TTL and were previously unrevocable: a leaked
+# key stayed valid for a year with no operator action available. The registry is
+# in-process on purpose — this module documents "No Redis/DB dependency: pure
+# in-process state with a test-controllable clock" and its companion limiter
+# (``_global_tier_limiter``) has the same shape, and the production compose pins
+# ``api.replicas: 1``. A durable backend is a deployment-scale change, not a
+# security fix, and must not silently become a hard dependency of the auth path.
+_REVOKED_SCOPED_TOKENS: set[str] = set()
+
+
+def revoke_scoped_token(token_id: str) -> bool:
+    """Invalidate a ``gdesk_`` key by its ``token_id`` from the *next* request.
+
+    Returns True when the id was newly revoked, False when it was already revoked
+    or empty. Does not touch already in-flight requests.
+    """
+    if not token_id or not token_id.strip():
+        return False
+    token_id = token_id.strip()
+    if token_id in _REVOKED_SCOPED_TOKENS:
+        return False
+    _REVOKED_SCOPED_TOKENS.add(token_id)
+    return True
+
+
+def is_scoped_token_revoked(token_id: str) -> bool:
+    return bool(token_id) and token_id.strip() in _REVOKED_SCOPED_TOKENS
+
+
+def revoked_scoped_token_ids() -> frozenset[str]:
+    """Snapshot of revoked ids (for admin surfaces and tests)."""
+    return frozenset(_REVOKED_SCOPED_TOKENS)
+
+
+def clear_scoped_token_revocations() -> None:
+    """Reset the registry. Intended for tests only."""
+    _REVOKED_SCOPED_TOKENS.clear()
 
 
 class ScopedTokenError(Exception):
@@ -376,10 +468,14 @@ __all__ = [
     "Tier",
     "TieredTokenBucketLimiter",
     "api_key_auth",
+    "clear_scoped_token_revocations",
     "create_scoped_token",
     "get_tier_limiter",
+    "is_scoped_token_revoked",
     "require_scopes",
     "resolve_tier",
+    "revoked_scoped_token_ids",
+    "revoke_scoped_token",
     "tier_subject_from_request",
     "verify_scoped_token",
 ]

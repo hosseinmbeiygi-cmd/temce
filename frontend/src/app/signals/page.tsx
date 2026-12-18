@@ -5,7 +5,6 @@ import { useQuery } from "@tanstack/react-query";
 import Link from "next/link";
 import AppLayout from "@/components/layout/AppLayout";
 import { apiGet } from "@/lib/api";
-import SSRSafe from "@/components/SSRSafe";
 import SignalCard from "@/components/signals/SignalCard";
 import SignalDetailModal from "@/components/signals/SignalDetailModal";
 import type { EnrichedSignal } from "@/lib/types";

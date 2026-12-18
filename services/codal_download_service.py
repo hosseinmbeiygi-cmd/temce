@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import os
 import time
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -38,6 +40,7 @@ from core.time import utc_now_naive
 from models.codal_financial import CodalFinancialStatementModel
 from services.codal_accounting_service import _parse_filename, parse_report
 from services.codal_financial_statement_import import classify_report_type
+from services.codal_symbol_analysis import official_url
 
 logger = get_logger(__name__)
 
@@ -49,6 +52,42 @@ os.makedirs(CODAL_DOWNLOAD_DIR, exist_ok=True)
 
 # C5: Persian/Arabic digits → ASCII for filenames.
 _DIGIT_TRANS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "0123456789" * 2)
+
+
+_MAX_EXCEL_BYTES = 30_000_000
+
+
+def _is_codal_excel(body: bytes) -> bool:
+    """Recognize an OOXML workbook or the legacy HTML table export."""
+    if not body or len(body) > _MAX_EXCEL_BYTES:
+        return False
+    if body.startswith(b"PK"):
+        try:
+            with zipfile.ZipFile(io.BytesIO(body)) as archive:
+                return {"[Content_Types].xml", "xl/workbook.xml"} <= set(archive.namelist())
+        except (OSError, zipfile.BadZipFile):
+            return False
+    sample = body[:262_144].lower()
+    if any(marker in sample for marker in (
+        b"captcha", b"access denied", b"request rejected", b"just a moment",
+        b'type="password"', b"type='password'",
+    )):
+        return False
+    return b"<table" in sample and b"<tr" in sample and (b"<td" in sample or b"<th" in sample)
+
+
+def _is_cached_excel(path: Path) -> bool:
+    try:
+        with path.open("rb") as source:
+            return _is_codal_excel(source.read(_MAX_EXCEL_BYTES + 1))
+    except OSError:
+        return False
+
+
+def _write_new(path: Path, body: bytes) -> None:
+    # Keep legacy files, and never overwrite a file another worker saved.
+    with path.open("xb") as target:
+        target.write(body)
 
 
 @dataclass
@@ -88,7 +127,7 @@ class CodalDownloadService:
         if self._http_client is None:
             self._http_client = httpx.AsyncClient(
                 timeout=60.0,
-                follow_redirects=True,
+                follow_redirects=False,
                 headers={
                     "User-Agent": (
                         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -200,24 +239,38 @@ class CodalDownloadService:
             filename = f"{safe_symbol}_codal_{date_publish}_{link_digest}{ext}"
             filepath = os.path.join(sym_dir, filename)
 
-            # Skip if already downloaded
-            if os.path.exists(filepath) and os.path.getsize(filepath) > 100:
+            cached = Path(filepath)
+            if cached.exists() and not await asyncio.to_thread(_is_cached_excel, cached):
+                # A legacy HTML error page was sometimes saved as .xlsx.
+                # Preserve it, but never count it or pass it to the parser.
+                cached = cached.with_name(f"{cached.stem}_verified{cached.suffix}")
+            filepath = str(cached)
+            if await asyncio.to_thread(_is_cached_excel, cached):
                 return {"status": "exists", "filepath": filepath, "symbol": symbol, "title": _title}
+            if cached.exists():
+                return {"status": "failed", "reason": "existing verified path is invalid", "symbol": symbol}
 
-            # Handle relative URLs (prepend BrsApi base)
-            if dl_link.startswith('/'):
-                dl_link = f'https://api.brsapi.ir{dl_link}'
-            elif not dl_link.startswith('http'):
-                dl_link = f'https://{dl_link}'
+            # Links in v2 point to the official Codal hosts. Relative paths
+            # belong to Codal too; never turn one into an unmetered BrsApi call.
+            url = official_url(dl_link)
+            if not url:
+                return {"status": "failed", "reason": "not an official Codal URL", "symbol": symbol}
 
             # Download
             async with semaphore:
                 try:
                     client = await self._get_client()
-                    resp = await client.get(dl_link)
+                    resp = await client.get(url)
                     resp.raise_for_status()
 
-                    await asyncio.to_thread(Path(filepath).write_bytes, resp.content)
+                    if not await asyncio.to_thread(_is_codal_excel, resp.content):
+                        return {"status": "failed", "reason": "response is not a Codal workbook or table export", "symbol": symbol}
+                    try:
+                        await asyncio.to_thread(_write_new, cached, resp.content)
+                    except FileExistsError:
+                        if not await asyncio.to_thread(_is_cached_excel, cached):
+                            raise
+                        return {"status": "exists", "filepath": filepath, "symbol": symbol, "title": _title}
 
                     return {
                         "status": "downloaded",

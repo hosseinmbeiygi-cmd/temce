@@ -34,7 +34,10 @@ export default function AnalyticsPanel() {
   });
 
   const volatilityMutation = useMutation({
-    mutationFn: (p: typeof volParams) => apiPost<{ success: boolean; data: VolatilityAnalysis }>("/options/analytics/volatility", { options_chain: [{ strike: p.strike, price: p.option_price, type: p.option_type }], stock_price: p.stock_price, historical_vol: 0.35 }),
+    mutationFn: (p: typeof volParams) => {
+      const qs = new URLSearchParams({ stock_price: String(p.stock_price), historical_vol: "0.35" });
+      return apiPost<{ success: boolean; data: VolatilityAnalysis }>(`/options/analytics/volatility?${qs.toString()}`, [{ strike: p.strike, price: p.option_price, type: p.option_type }]);
+    },
     onError: (err: Error) => toast.error(err.message),
   });
 
@@ -182,11 +185,11 @@ export default function AnalyticsPanel() {
               <div className="grid grid-cols-2 gap-3 text-xs">
                 <div className="bg-surface-800/40 rounded-xl p-3 text-center">
                   <p className="text-surface-500 text-[10px]">IV</p>
-                  <p className="text-lg font-bold text-surface-200 font-mono" dir="ltr">{fmtPct(volatilityMutation.data.data.average_iv / 100)}</p>
+                  <p className="text-lg font-bold text-surface-200 font-mono" dir="ltr">{fmtPct(volatilityMutation.data.data.iv_surface.length ? volatilityMutation.data.data.average_iv : null)}</p>
                 </div>
                 <div className="bg-surface-800/40 rounded-xl p-3 text-center">
                   <p className="text-surface-500 text-[10px]">HV</p>
-                  <p className="text-lg font-bold text-surface-200 font-mono" dir="ltr">{fmtPct(volatilityMutation.data.data.historical_vol / 100)}</p>
+                  <p className="text-lg font-bold text-surface-200 font-mono" dir="ltr">{fmtPct(volatilityMutation.data.data.historical_vol)}</p>
                 </div>
               </div>
               <div className="bg-surface-800/30 rounded-xl p-3 text-xs text-surface-300 leading-relaxed">

@@ -79,12 +79,14 @@ async def verify_websocket_token(websocket: WebSocket) -> bool:
         return False
 
     try:
-        from core.security.tokens import decode_access_token, is_token_revoked
+        # Single source of truth (AUTH-03): validate_access_token rejects
+        # refresh-type tokens (30-day credential, same signing key) and
+        # enforces the password-change iat cutoff — the old inline
+        # decode+is_token_revoked pair accepted both.
+        from core.security.tokens import validate_access_token
 
-        payload = decode_access_token(token)
-        if await is_token_revoked(payload.get("jti")):
-            return False
-    except Exception:  # noqa: BLE001 — any decoding failure means "not authenticated"
+        await validate_access_token(token)
+    except Exception:  # noqa: BLE001 — any validation failure means "not authenticated"
         logger.warning("WebSocket handshake rejected: invalid access token")
         return False
     return True

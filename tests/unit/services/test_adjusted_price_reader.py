@@ -110,11 +110,12 @@ class TestQueryShaping:
         assert "ORDER BY d.trade_date DESC" not in sql
         assert "d.price_last IS NOT NULL" in sql  # filter before the factor join
 
-    def test_raw_query_is_the_pre_0108_loader(self):
+    def test_raw_query_keeps_unadjusted_prices_on_true_trade_date(self):
         sql = reader.build_candle_query(reader.RAW_SOURCE, adjusted=False)
-        assert "FROM daily_history d" in sql
+        assert "FROM brsapi_historical_daily d" in sql
         assert "_adj" not in sql
-        assert "NULL AS trade_date_shamsi" in sql
+        assert "d.date AS trade_date_shamsi" in sql
+        assert "jalali_to_gregorian(d.date) AS trade_date" in sql
         assert "price_last IS NOT NULL" in sql
 
     def test_unknown_source_is_a_programming_error(self):
@@ -211,7 +212,7 @@ class TestSourceResolution:
     async def test_explicit_override_bypasses_the_dial(self):
         session = _RecordingSession(None)
         await reader.load_daily_candles(session, "TEST", 5, adjusted=False)
-        assert "FROM daily_history d" in session.last_sql
+        assert "FROM brsapi_historical_daily d" in session.last_sql
 
         await reader.load_daily_candles(session, "TEST", 5, adjusted=True)
         assert f"FROM {reader.ADJUSTED_VIEW} d" in session.last_sql

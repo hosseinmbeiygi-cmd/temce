@@ -17,6 +17,7 @@ stubbed ``NewsService`` — no DB, no HTTP server.
 
 from __future__ import annotations
 
+import ast
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
@@ -28,6 +29,7 @@ from apps.api.endpoints.news import (
     list_news,
     news_by_category,
     normalize_news_category,
+    trending_news,
 )
 from core.result import PaginatedResult, Result
 from domain.news.news_item import NewsItem
@@ -82,6 +84,50 @@ class TestCategoryAliases:
 
     def test_stock_market_maps_to_market(self):
         assert normalize_news_category("stock_market") == "market"
+
+
+def test_news_sources_health_is_admin_only_because_notify_has_external_side_effect() -> None:
+    """The health route must not let anonymous reads trigger Telegram alerts."""
+    source = (
+        __import__("pathlib").Path(__file__).resolve().parents[3]
+        / "apps"
+        / "api"
+        / "endpoints"
+        / "news.py"
+    ).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.AsyncFunctionDef) or node.name != "news_sources_health":
+            continue
+        for decorator in node.decorator_list:
+            if not (
+                isinstance(decorator, ast.Call)
+                and isinstance(decorator.func, ast.Attribute)
+                and decorator.func.attr == "get"
+            ):
+                continue
+            dependencies = next(
+                (kw.value for kw in decorator.keywords if kw.arg == "dependencies"),
+                None,
+            )
+            assert isinstance(dependencies, ast.List)
+            assert any(
+                isinstance(dep, ast.Call)
+                and isinstance(dep.func, ast.Name)
+                and dep.func.id == "Depends"
+                and dep.args
+                and isinstance(dep.args[0], ast.Call)
+                and isinstance(dep.args[0].func, ast.Name)
+                and dep.args[0].func.id == "require_roles"
+                and any(
+                    isinstance(arg, ast.Constant) and arg.value == "admin"
+                    for arg in dep.args[0].args
+                )
+                for dep in dependencies.elts
+            )
+            return
+    raise AssertionError("news_sources_health route was not found")
 
     def test_canonical_values_pass_through(self):
         for cat in ("market", "companies", "economic", "political", "international"):
@@ -138,6 +184,56 @@ class TestListNewsCategoryFilter:
         returned = result.data.items
         assert [i.id for i in returned] == ["n1"]
 
+    @pytest.mark.asyncio
+    async def test_market_snapshot_failure_is_not_reported_as_empty_success(self):
+        service = _stub_service([])
+        session = AsyncMock()
+        session.execute.side_effect = RuntimeError("snapshot table unavailable")
+
+        result = await list_news(
+            page=1,
+            page_size=50,
+            service=service,
+            session=session,
+        )
+
+        assert result.success is False
+        assert result.error is not None
+        assert result.error["code"] == "source_error"
+
+
+@pytest.mark.asyncio
+async def test_category_market_snapshot_failure_is_not_reported_as_empty_success():
+    session = AsyncMock()
+    session.execute.side_effect = RuntimeError("snapshot table unavailable")
+
+    result = await news_by_category(
+        category="market",
+        page=1,
+        service=_stub_service([]),
+        session=session,
+    )
+
+    assert result.success is False
+    assert result.error is not None
+    assert result.error["code"] == "source_error"
+
+
+@pytest.mark.asyncio
+async def test_trending_market_snapshot_failure_is_not_reported_as_empty_success():
+    session = AsyncMock()
+    session.execute.side_effect = RuntimeError("snapshot table unavailable")
+
+    result = await trending_news(
+        limit=10,
+        service=_stub_service([]),
+        session=session,
+    )
+
+    assert result.success is False
+    assert result.error is not None
+    assert result.error["code"] == "source_error"
+
 
 class TestNewsByCategoryEndpoint:
     """``GET /news/category/{category}`` validation + alias routing."""
@@ -154,6 +250,26 @@ class TestNewsByCategoryEndpoint:
         )
         assert result.success is True
         assert [i.id for i in result.data] == ["n1"]
+
+    @pytest.mark.asyncio
+    async def test_category_is_applied_in_repository_query(self):
+        service = _stub_service([_news_item("companies", "n1")])
+
+        result = await news_by_category(
+            category="company",
+            page=2,
+            service=service,
+            session=AsyncMock(),
+        )
+
+        assert result.success is True
+        service.list_all.assert_awaited_once_with(
+            2,
+            50,
+            date_from=None,
+            date_to=None,
+            category="companies",
+        )
 
     @pytest.mark.asyncio
     async def test_legacy_company_accepted_and_matches_companies(self):
@@ -191,6 +307,19 @@ class TestNewsByCategoryEndpoint:
         assert result.error is not None and "Invalid category" in result.error["message"]
         # Error message must advertise the canonical plural.
         assert "companies" in result.error["message"]
+
+    @pytest.mark.asyncio
+    async def test_empty_category_returns_no_fabricated_news(self):
+        """A missing feed must remain empty, never become a fake article."""
+        result = await news_by_category(
+            category="economic",
+            page=1,
+            service=_stub_service([]),
+            session=AsyncMock(),
+        )
+
+        assert result.success is True
+        assert result.data == []
 
 
 class TestIngestionAliasNormalization:

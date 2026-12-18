@@ -278,7 +278,9 @@ class GeneticOptimizer:
 class StrategyGenerator:
     """Auto-generate, optimize, and filter trading strategies."""
 
-    def __init__(self) -> None:
+    def __init__(self, owner_id: str | None = None, tenant_id: str | None = None) -> None:
+        self.owner_id = owner_id
+        self.tenant_id = tenant_id
         self.simulator = BacktestSimulator()
         self._running = False
         self._progress = 0
@@ -643,7 +645,29 @@ class StrategyGenerator:
 
 # Global singleton
 _generator = StrategyGenerator()
+_generators: dict[tuple[str, str | None], StrategyGenerator] = {}
 
 
-def get_strategy_generator() -> StrategyGenerator:
-    return _generator
+def get_strategy_generator(
+    owner_id: str | None = None,
+    *,
+    tenant_id: str | None = None,
+) -> StrategyGenerator:
+    """Return a strategy generator isolated to one authenticated owner.
+
+    The no-argument form is retained for legacy scripts that run outside the
+    HTTP request path. API handlers must pass the authenticated owner and,
+    when available, the trusted tenant so an in-memory progress/result/history
+    buffer cannot cross user or tenant boundaries.
+    """
+    if owner_id is None:
+        return _generator
+    if not owner_id.strip():
+        raise ValueError("owner_id is required when selecting an isolated generator")
+    tenant_key = str(tenant_id).strip() if tenant_id and str(tenant_id).strip() else None
+    key = (owner_id, tenant_key)
+    generator = _generators.get(key)
+    if generator is None:
+        generator = StrategyGenerator(owner_id=owner_id, tenant_id=tenant_key)
+        _generators[key] = generator
+    return generator

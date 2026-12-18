@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -30,6 +30,32 @@ class NewsRequest(BaseModel):
     search: str = ""
     page: int = 1
     page_size: int = 50
+
+
+class NewsCreateRequest(BaseModel):
+    """Validated payload for the editorial news write endpoint.
+
+    ``NewsRequest`` is the legacy read/filter contract and intentionally does
+    not contain a title.  Reusing it for POST silently discarded the title
+    before calling ``NewsService.create``.  Keep the read contract stable and
+    give the write route its own explicit schema.
+    """
+
+    title: str = Field(min_length=1)
+    content: str = ""
+    summary: str = ""
+    source: str = ""
+    url: str = ""
+    publish_date: datetime | None = None
+    author: str = ""
+    category: str = ""
+    sentiment: float = 0.0
+    sentiment_label: str = ""
+    symbols: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    is_processed: bool = False
+    data_source: str = "manual"
+    extra: dict[str, Any] = Field(default_factory=dict)
 
 
 class NewsResponse(BaseModel):

@@ -17,14 +17,7 @@ from __future__ import annotations
 from services.fund_scoring import FundMetrics, FundScoreResult, compute_fund_score
 from services.fund_service import FundService
 from services.fund_sync_service import FundSyncService
-
-# Re-export canonical type inference (was duplicated in funds.py endpoint)
-try:
-    from apps.api.endpoints.funds import _infer_fund_type
-except ImportError:
-    def _infer_fund_type(name: str | None, symbol: str | None = None) -> str:
-        return "سهامی"
-
+from services.fund_taxonomy import infer_fund_type as _infer_fund_type
 
 __all__ = [
     "FundService",

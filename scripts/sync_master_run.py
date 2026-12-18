@@ -17,7 +17,7 @@ Usage:
     python scripts/sync_master_run.py --phases 6         # Only phase 6 (screener)
     python scripts/sync_master_run.py --symbols 50       # First 50 symbols only
     python scripts/sync_master_run.py --cron             # Production cron mode (skip long ops)
-    python scripts/sync_master_run.py --daily-limit 3000 # Custom daily limit
+    python scripts/sync_master_run.py --daily-limit 1500 # Custom daily limit
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 
 # Apply network fix BEFORE any HTTP requests
+from brsapi.rate_limiter import DEFAULT_GLOBAL_DAILY_LIMIT
 from core.fix_network import fix_network
 
 fix_network()
@@ -46,6 +47,19 @@ def _print(msg: str) -> None:
     except UnicodeEncodeError:
         safe = msg.encode("ascii", errors="replace").decode("ascii")
         print(safe)
+
+
+def parse_daily_limit(value: str) -> int:
+    """Parse a master-sync cap without allowing free-tier over-allocation."""
+    try:
+        limit = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("daily limit must be an integer") from exc
+    if limit < 1 or limit > DEFAULT_GLOBAL_DAILY_LIMIT:
+        raise argparse.ArgumentTypeError(
+            f"daily limit must be between 1 and {DEFAULT_GLOBAL_DAILY_LIMIT}"
+        )
+    return limit
 
 
 async def main() -> None:
@@ -65,8 +79,8 @@ async def main() -> None:
         help="Max symbols per phase (default: 200, 0=all)",
     )
     parser.add_argument(
-        "--daily-limit", type=int, default=5000,
-        help="BrsApi daily request limit (default: 5000)",
+        "--daily-limit", type=parse_daily_limit, default=DEFAULT_GLOBAL_DAILY_LIMIT,
+        help="BrsApi daily request limit (default: 1500; maximum: 1500)",
     )
     parser.add_argument(
         "--cron", action="store_true",

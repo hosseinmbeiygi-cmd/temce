@@ -147,6 +147,33 @@ def test_signal_performance_tracker_never_targets_canonical_signal_accuracy() ->
         )
 
 
+def test_quant_signal_orchestrator_does_not_mutate_signal_schema_at_runtime() -> None:
+    """Signal generation must rely on migration-owned tables, never runtime DDL."""
+    path = _ROOT / "services/quant_signal_orchestrator.py"
+    blocks = _extract_create_blocks(path.read_text(encoding="utf-8"))
+
+    assert "signal_accuracy" not in blocks, (
+        "quant_signal_orchestrator.py must not CREATE signal_accuracy at runtime; "
+        "the canonical schema is migration-owned and a live API request must not "
+        "perform schema mutation."
+    )
+    assert "calibration_models" not in blocks, (
+        "quant_signal_orchestrator.py must not CREATE calibration_models at runtime; "
+        "the canonical schema is migration-owned."
+    )
+
+
+def test_probability_calibrator_does_not_mutate_calibration_schema_at_runtime() -> None:
+    """Calibration reads/writes must fail closed when migration state is absent."""
+    path = _ROOT / "services/probability_calibrator.py"
+    blocks = _extract_create_blocks(path.read_text(encoding="utf-8"))
+
+    assert "calibration_models" not in blocks, (
+        "probability_calibrator.py must not CREATE calibration_models from a "
+        "request path; deploy the schema through Alembic instead."
+    )
+
+
 def test_no_runtime_ddl_forks_an_orm_table() -> None:
     """General guard: runtime DDL must not enumerate different columns than the ORM.
 

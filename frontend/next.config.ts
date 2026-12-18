@@ -1,13 +1,43 @@
-import { withSentryConfig } from "@sentry/nextjs/config";
 import path from "path";
 import type { NextConfig } from "next";
+import { createRequire } from "node:module";
+
+type SentryConfigWrapper = (config: NextConfig, options?: Record<string, unknown>) => NextConfig;
+type SentryConfigModule = { withSentryConfig: SentryConfigWrapper };
+const requireSentry = createRequire(import.meta.url);
+
+const withSentryConfig: SentryConfigWrapper = process.env.SENTRY_AUTH_TOKEN
+  // Keep local config inspection and development startup free of Sentry's
+  // heavyweight module graph. CI/production still loads it when a real token
+  // is present so source-map upload behavior is unchanged.
+  ? (requireSentry("@sentry/nextjs/config") as SentryConfigModule).withSentryConfig
+  : (config) => config;
+
+const frontendRoot = path.resolve(__dirname);
 
 const nextConfig: NextConfig = {
   output: "standalone",
-  outputFileTracingRoot: path.resolve(__dirname, ".."),
+  // Keep Turbopack and output tracing inside this app. The monorepo root also
+  // contains large data, cache, and Python trees that made the first dev page
+  // compile look like a database hang on Windows.
+  outputFileTracingRoot: frontendRoot,
+  turbopack: {
+    root: frontendRoot,
+  },
+  // The backend's redirect_slashes answers /alerts with a 307 to /alerts/ while
+  // Next normalizes the other way (308 to the slashless path) — the pair formed
+  // an infinite redirect loop that killed every fetch to a root-level API route
+  // (/api/v1/alerts* → "Failed to fetch"). Pass trailing slashes through to the
+  // rewrite untouched and let the backend match them directly.
+  skipTrailingSlashRedirect: true,
   allowedDevOrigins: process.env.ALLOWED_DEV_ORIGINS?.split(",").map((s) => s.trim()).filter(Boolean) ?? ["127.0.0.1"],
   experimental: {
     optimizePackageImports: ["recharts", "@tanstack/react-query", "framer-motion", "lucide-react", "lightweight-charts"],
+    // Dev/standalone rewrite proxy default is 30s; heavy market aggregations
+    // (/market/enriched-heatmap, /brsapi/crypto, /news) legitimately take longer
+    // under load, and the 30s cutoff surfaced as HTTP 500 "socket hang up" while
+    // the backend returned 200 seconds later. Match the API client's long timeout.
+    proxyTimeout: 120_000,
   },
 
   // ------ Server-Side Proxy ---------------------------------------------------------------------------------------

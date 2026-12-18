@@ -13,9 +13,12 @@ got blocked.
 ``BrsApiBudgetGovernor`` closes that gap by making the global counters
 PERSISTENT and SHARED across processes/restarts:
 
-  1. **Daily counter** — Redis ``INCRBY`` (atomic across processes) keyed by
+  1. **AIO daily counter** — Redis ``INCRBY`` (atomic across processes) keyed by
      the Tehran calendar date, TTL until Tehran midnight + slack. Falls back
-     to a JSON file (``json/brsapi/budget_state.json``), then to memory.
+     to a JSON file (``json/brsapi/budget_state.json``). A production
+     governor fails closed if neither persistent backend is available. All
+     AIO endpoints debit this counter; only the Market_CGCC paths are kept in
+     a separate provider bucket and do not debit AIO.
   2. **5-min window** — Redis sorted set of request timestamps (pruned
      sliding window) shared by every process. Falls back to the in-process
      limiter window.
@@ -35,20 +38,47 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
+import os
 import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from logging import getLogger
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from brsapi.rate_limiter import RateLimitExhaustedError
+from brsapi.rate_limiter import (
+    DEFAULT_GLOBAL_5MIN_LIMIT,
+    DEFAULT_GLOBAL_DAILY_LIMIT,
+    RateLimitExhaustedError,
+)
 
 logger = getLogger(__name__)
 
 TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 FIVE_MINUTES_SECONDS = 300
+MIN_REQUEST_SPACING_SECONDS = 0.35
+# Market_CGCC is a separate allowance from AIO.  Each of these three
+# endpoints has its own 1,500-request daily bucket; they must never share one
+# counter with each other or with the AIO counter.
+_MARKET_CGCC_PATHS = frozenset({
+    "/market/commodity.php",
+    "/market/cryptocurrency.php",
+    "/market/gold_currency.php",
+})
+
+_COMMODITY_PATH = "/market/commodity.php"
+# BrsApi states that Market_CGCC is outside the AIO package.  Do not classify
+# TSETMC AllSymbols/Index as free: they are still part of the AIO ceiling.
+_FREE_ENDPOINTS = _MARKET_CGCC_PATHS
+_COMMODITY_DAILY_LIMIT = 1500
+
+
+def _market_cgcc_key(endpoint: str) -> str:
+    """Return a stable Redis/file key suffix for one Market_CGCC endpoint."""
+    return endpoint.casefold().strip("/").replace("/", "_").replace(".", "_")
 
 # Keep the daily key alive ~1h past Tehran midnight (safety slack).
 _DAY_TTL_SLACK = 3600
@@ -60,18 +90,74 @@ _REDIS_CONNECT_TIMEOUT = 2.0
 # on EVERY new client instance when Redis is down — e.g. in unit tests).
 _REDIS_RETRY_INTERVAL = 60.0
 
-# Redis-side check-and-reserve.  A plain INCRBY followed by a Python check
-# consumes quota even when the request is rejected at the limit boundary.
+# Both shared counters are tested and reserved in the same Redis transaction.
+# Negative codes: -1 daily, -2 rolling window, -3 302 cooldown,
+# -4 dispatch spacing, -5 upstream request hold, -6 commodity daily cap.
 _RESERVE_DAILY_LUA = """
+redis.replicate_commands()
+local redis_time = redis.call('TIME')
+local now = tonumber(redis_time[1]) + tonumber(redis_time[2]) / 1000000
+local raw_block = redis.call('GET', KEYS[3])
+if raw_block and tonumber(cjson.decode(raw_block)['blocked_until'] or '0') > now then
+    return -3
+end
+local quota_until = tonumber(redis.call('GET', KEYS[5]) or '0')
+if quota_until > now then
+    return -5
+end
 local current = tonumber(redis.call('GET', KEYS[1]) or '0')
 local requested = tonumber(ARGV[1])
 local limit = tonumber(ARGV[2])
-if current + requested > limit then
+local charge_daily = ARGV[9] ~= '1'
+local market_cgcc = ARGV[8] == '1'
+-- A legacy aggregate key may exist from the old shared-counter format.  Using
+-- it as a floor for every endpoint is conservative and prevents a migration
+-- from silently overspending one of the newly independent buckets.
+local market_cgcc_used = tonumber(redis.call('GET', KEYS[7]) or redis.call('GET', KEYS[4]) or '0')
+if market_cgcc and market_cgcc_used + requested > tonumber(ARGV[11]) then
+    return -6
+end
+if charge_daily and current + requested > limit then
     return -1
 end
-local new_value = redis.call('INCRBY', KEYS[1], requested)
-redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]))
+redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now - 300)
+if redis.call('ZCARD', KEYS[2]) + requested > tonumber(ARGV[5]) then
+    return -2
+end
+local latest = redis.call('ZREVRANGE', KEYS[2], 0, 0, 'WITHSCORES')
+if #latest > 0 and now - tonumber(latest[2]) < tonumber(ARGV[4]) then
+    return -4
+end
+local new_value = current
+if charge_daily then
+    new_value = redis.call('INCRBY', KEYS[1], requested)
+    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]))
+else
+    redis.call('INCRBY', KEYS[6], requested)
+    redis.call('EXPIRE', KEYS[6], tonumber(ARGV[3]))
+end
+if market_cgcc then
+    redis.call('SET', KEYS[7], market_cgcc_used + requested, 'EX', tonumber(ARGV[3]))
+end
+if ARGV[8] == '1' then
+    redis.call('INCRBY', KEYS[4], requested)
+    redis.call('EXPIRE', KEYS[4], tonumber(ARGV[3]))
+end
+for i = 1, requested do
+    redis.call('ZADD', KEYS[2], now, ARGV[6] .. ':' .. i)
+end
+redis.call('EXPIRE', KEYS[2], tonumber(ARGV[7]))
 return new_value
+"""
+
+_REPORT_RATE_HOLD_LUA = """
+redis.replicate_commands()
+local redis_time = redis.call('TIME')
+local now = tonumber(redis_time[1]) + tonumber(redis_time[2]) / 1000000
+local previous = tonumber(redis.call('GET', KEYS[1]) or '0')
+local target = math.max(previous, now + tonumber(ARGV[1]))
+redis.call('SET', KEYS[1], tostring(target), 'EX', math.ceil(target - now) + 1)
+return tostring(target)
 """
 
 _LAST_REDIS_ATTEMPT_AT = 0.0
@@ -87,6 +173,10 @@ class BudgetBlockedError(Exception):
     cascade from hammering an account the server already flagged as over
     quota.
     """
+
+
+class BudgetPersistenceUnavailableError(BudgetBlockedError):
+    """Raised when a production governor cannot persist the shared quota."""
 
 
 class BudgetSoftRejectError(RateLimitExhaustedError):
@@ -143,9 +233,13 @@ class BrsApiBudgetGovernor:
 
         self._limiter = rate_limiter or get_rate_limiter()
         self._usage_recorder = usage_recorder  # optional reporting sink
-        self._daily_limit = daily_limit if daily_limit is not None else self._limiter._daily_limit
-        self._five_min_limit = (
-            five_min_limit if five_min_limit is not None else self._limiter._five_min_limit
+        self._daily_limit = min(
+            DEFAULT_GLOBAL_DAILY_LIMIT,
+            daily_limit if daily_limit is not None else self._limiter._daily_limit,
+        )
+        self._five_min_limit = min(
+            DEFAULT_GLOBAL_5MIN_LIMIT,
+            five_min_limit if five_min_limit is not None else self._limiter._five_min_limit,
         )
         self._fail_fast = (
             self._limiter._fail_fast if fail_fast is None else fail_fast
@@ -165,14 +259,25 @@ class BrsApiBudgetGovernor:
             else float(brsapi_settings.budget_block_cooldown_seconds)
         )
         self._state_file = Path(state_file or brsapi_settings.budget_state_file or DEFAULT_STATE_FILE)
+        self._backend_mode = (
+            "redis" if redis_client is not None else
+            "file" if state_file is not None else brsapi_settings.budget_backend
+        )
 
         self._lock = asyncio.Lock()
         self._initialized = False
         self._init_error: str | None = None
         self._backend = "none"  # "redis" | "file" | "memory"
+        self._persistence_unavailable = False
 
         # In-memory fallbacks / mirrors
         self._block = _BlockState()
+        self._rate_limit_until = 0.0
+        self._last_memory_dispatch: float | None = None
+        self._memory_cgcc_date = ""
+        self._memory_cgcc_count = 0
+        self._memory_cgcc_counts: dict[str, int] = {}
+        self._memory_free_count = self._memory_commodity_count = 0
 
     # ── Tehran time helpers ──────────────────────────────
 
@@ -203,38 +308,46 @@ class BrsApiBudgetGovernor:
                 return
             try:
                 if self._persist:
-                    if self._redis is None:
+                    choice = self._backend_mode
+                    if self._redis is None and choice != "file":
                         self._redis = await self._connect_redis()
-                    if self._redis is not None:
+                    if choice == "auto":
+                        choice = await asyncio.to_thread(self._choose_local_backend, self._redis is not None)
+                    if (
+                        choice == "redis"
+                        and self._redis is None
+                        and self._backend_mode == "auto"
+                        and await asyncio.to_thread(self._try_load_file)
+                    ):
+                        # A previous auto-mode run may have pinned Redis in
+                        # the state file.  Keep the same persisted counter on
+                        # this host during a temporary Redis outage instead
+                        # of falling to an independent process-memory budget.
+                        self._backend = "file"
+                        logger.warning(
+                            "BrsApi Redis unavailable; using the existing file budget state in auto mode"
+                        )
+                    elif choice == "redis" and self._redis is not None:
                         self._backend = "redis"
                         await self._load_block_redis()
+                    elif choice == "file" and await asyncio.to_thread(self._try_load_file):
+                        self._backend = "file"
                     else:
-                        # ING-07: Redis unavailable — budget counters will reset on
-                        # restart.  Emit ERROR so ops notices before a 302-block.
-                        if self._try_load_file():
-                            self._backend = "file"
-                            logger.error(
-                                "BrsApi budget governor: Redis unavailable — using FILE "
-                                "fallback (%s).  Counters survive restart only if this "
-                                "path is on a writable persistent volume.",
-                                self._state_file,
-                            )
-                        else:
-                            self._backend = "memory"
-                            logger.error(
-                                "BrsApi budget governor: Redis unavailable AND file "
-                                "fallback failed — using MEMORY backend.  Budget "
-                                "counters will RESET on every restart; risk of "
-                                "re-triggering a 302 provider block.",
-                            )
+                        self._backend = "memory"
+                        self._persistence_unavailable = True
+                        logger.error(
+                            "BrsApi persistent budget backend (%s) unavailable; live calls blocked",
+                            choice,
+                        )
                 else:
                     self._backend = "memory"
             except Exception as exc:  # noqa: BLE001
                 self._init_error = str(exc)
                 self._backend = "memory"
+                self._persistence_unavailable = bool(self._persist)
                 logger.error(
-                    "BrsApi budget governor init failed (%s) — MEMORY only. "
-                    "Budget counters will reset on restart.",
+                    "BrsApi budget governor init failed (%s). Live calls will be "
+                    "blocked until a persistent budget backend is available.",
                     exc,
                 )
             await self._seed_limiter_from_persisted()
@@ -243,6 +356,15 @@ class BrsApiBudgetGovernor:
     async def _ensure_initialized(self) -> None:
         if not self._initialized:
             await self.initialize()
+
+    def _ensure_live_budget_backend(self) -> None:
+        """Prevent production requests when the shared quota cannot persist."""
+        if self._persist and (
+            self._persistence_unavailable or self._backend == "memory"
+        ):
+            raise BudgetPersistenceUnavailableError(
+                "BrsApi live calls blocked: persistent budget backend unavailable"
+            )
 
     async def _connect_redis(self) -> Any | None:
         global _LAST_REDIS_ATTEMPT_AT
@@ -298,16 +420,61 @@ class BrsApiBudgetGovernor:
 
     # ── File fallback ────────────────────────────────────
 
+    @contextlib.contextmanager
+    def _file_lock(self) -> Iterator[None]:
+        """Hold an OS lock on a stable sidecar, never on the replaced JSON."""
+        self._state_file.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self._state_file.with_name(self._state_file.name + ".lock")
+        with lock_path.open("a+b") as lock:
+            lock.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+                try:
+                    yield
+                finally:
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+
+    def _read_file(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self._state_file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        if not isinstance(data, dict):
+            raise ValueError("invalid budget state")
+        return data
+
+    def _choose_local_backend(self, redis_available: bool) -> Literal["redis", "file"]:
+        """Pin auto mode for local workers so cache outages never reset quota."""
+        with self._file_lock():
+            raw = self._read_file()
+            pinned = raw.get("backend")
+            if pinned in ("redis", "file"):
+                return pinned
+            if pinned is not None:
+                raise ValueError("invalid pinned budget backend")
+            # Retain counters from the existing legacy JSON where present.
+            choice = "redis" if redis_available and self._file_used(raw) == 0 else "file"
+            raw["backend"] = choice
+            self._write_file(raw)
+            return choice
+
     def _try_load_file(self) -> bool:
         try:
-            if not self._state_file.exists():
-                self._file_daily_count = 0
-                return True  # will be created on the first record
-            raw = json.loads(self._state_file.read_text(encoding="utf-8"))
-            today = self._tehran_today()
-            self._file_daily_count = (
-                int(raw.get("count", 0) or 0) if raw.get("date") == today else 0
-            )
+            with self._file_lock():
+                raw = self._read_file()
+            self._file_daily_count = self._file_used(raw)
+            self._rate_limit_until = float(raw.get("rate_limit_until", 0))
             b = raw.get("block") or {}
             self._block = _BlockState(
                 blocked_until=float(b.get("blocked_until", 0) or 0),
@@ -320,34 +487,132 @@ class BrsApiBudgetGovernor:
             logger.warning("BrsApi budget governor: state file load failed (%s)", exc)
             return False
 
+    def _file_used(self, raw: dict[str, Any], today: str | None = None) -> int:
+        count = int(raw.get("count", 0) or 0) if raw.get("date") == (today or self._tehran_today()) else 0
+        if count < 0:
+            raise ValueError("negative persisted budget counter")
+        return count
+
+    def _write_file(self, data: dict[str, Any]) -> None:
+        tmp = self._state_file.with_suffix(".json.tmp")
+        with tmp.open("w", encoding="utf-8") as dest:
+            json.dump(data, dest, ensure_ascii=False)
+            dest.flush()
+            os.fsync(dest.fileno())
+        tmp.replace(self._state_file)
+
     def _persist_file(self) -> None:
-        try:
-            self._state_file.parent.mkdir(parents=True, exist_ok=True)
-            data = {
-                "date": self._tehran_today(),
-                "count": int(self._limiter._daily_count or 0),
-                "block": {
-                    "blocked_until": self._block.blocked_until,
-                    "last_302_at": self._block.last_302_at,
-                    "last_302_location": self._block.last_302_location,
-                    "count": self._block.count,
-                },
+        with self._file_lock():
+            raw = self._read_file()
+            raw["block"] = {
+                "blocked_until": self._block.blocked_until,
+                "last_302_at": self._block.last_302_at,
+                "last_302_location": self._block.last_302_location,
+                "count": self._block.count,
             }
-            tmp = self._state_file.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(self._state_file)
-            self._file_daily_count = int(self._limiter._daily_count or 0)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "BrsApi budget governor: state file write failed (%s) — memory only",
-                exc,
+            self._write_file(raw)
+
+    def _reserve_file(self, tokens: int, endpoint: str) -> tuple[int, float]:
+        with self._file_lock():
+            raw = self._read_file()
+            now = time.time()
+            today = self._tehran_today()
+            used = self._file_used(raw, today)
+            if float((raw.get("block") or {}).get("blocked_until", 0)) > now:
+                raise BudgetBlockedError("BrsApi key in persisted cooldown")
+            if float(raw.get("rate_limit_until", 0)) > now:
+                return -5, 0.0
+            free = endpoint in _FREE_ENDPOINTS
+            commodity = endpoint == _COMMODITY_PATH
+            same_day = raw.get("date") == today
+            free_used = int(raw.get("free_daily_count", 0)) if same_day else 0
+            legacy_cgcc_used = int(raw.get("market_cgcc_count", 0)) if same_day else 0
+            persisted_counts = raw.get("market_cgcc_counts") if same_day else {}
+            if not isinstance(persisted_counts, dict):
+                persisted_counts = {}
+            endpoint_key = _market_cgcc_key(endpoint)
+            # If the new per-endpoint map exists, a missing endpoint is a new
+            # bucket and starts at zero.  Only legacy state without that map
+            # falls back to the old aggregate counter.
+            endpoint_used = int(
+                persisted_counts.get(endpoint_key, 0)
+                if isinstance(raw.get("market_cgcc_counts"), dict)
+                else legacy_cgcc_used
             )
-            self._backend = "memory"
+            if market_cgcc := endpoint in _MARKET_CGCC_PATHS:
+                if endpoint_used + tokens > _COMMODITY_DAILY_LIMIT:
+                    return -6, 0.0
+            commodity_used = int(
+                persisted_counts.get(_market_cgcc_key(_COMMODITY_PATH), 0)
+                if isinstance(raw.get("market_cgcc_counts"), dict)
+                else raw.get("commodity_daily_count", legacy_cgcc_used) or 0
+            ) if same_day else 0
+            if commodity and commodity_used + tokens > _COMMODITY_DAILY_LIMIT:
+                return -6, 0.0
+            if not free and used + tokens > self._daily_limit:
+                return -1, 0.0
+            window = sorted(t for t in raw.get("5min", []) if now - FIVE_MINUTES_SECONDS < t)
+            if len(window) + tokens > self._five_min_limit:
+                return -2, window[0] + FIVE_MINUTES_SECONDS - now if window else 1.0
+            if window:
+                spacing = window[-1] + MIN_REQUEST_SPACING_SECONDS - now
+                if spacing > 0:
+                    return -4, spacing
+            cgcc_used = legacy_cgcc_used
+            counts = dict(persisted_counts)
+            if market_cgcc:
+                counts[endpoint_key] = endpoint_used + tokens
+            raw.update({
+                "date": today,
+                "count": used + (0 if free else tokens),
+                "free_daily_count": free_used + (tokens if free else 0),
+                "commodity_daily_count": commodity_used + (tokens if commodity else 0),
+                "5min": window + [now] * tokens,
+                "market_cgcc_count": cgcc_used + (tokens if market_cgcc else 0),
+                "market_cgcc_counts": counts,
+            })
+            self._write_file(raw)
+            return int(raw["count"]), 0.0
+
+    def _persist_file_rate_hold(self, until: float) -> float:
+        with self._file_lock():
+            raw = self._read_file()
+            until = max(until, float(raw.get("rate_limit_until", 0)))
+            raw["rate_limit_until"] = until
+            self._write_file(raw)
+            return until
+
+    def _file_stats(self) -> tuple[int, int, int, int, int, dict[str, int]]:
+        with self._file_lock():
+            raw = self._read_file()
+            now = time.time()
+            same_day = raw.get("date") == self._tehran_today()
+            legacy = int(raw.get("market_cgcc_count", 0)) if same_day else 0
+            counts = raw.get("market_cgcc_counts") if same_day else {}
+            if not isinstance(counts, dict):
+                counts = {}
+            normalized = {
+                path: int(counts.get(_market_cgcc_key(path), 0) or 0)
+                for path in _MARKET_CGCC_PATHS
+            } if isinstance(raw.get("market_cgcc_counts"), dict) else dict.fromkeys(_MARKET_CGCC_PATHS, legacy)
+            commodity = normalized.get(_COMMODITY_PATH, legacy)
+            return (
+                self._file_used(raw),
+                sum(t > now - FIVE_MINUTES_SECONDS for t in raw.get("5min", [])),
+                legacy,
+                int(raw.get("free_daily_count", 0)) if same_day else 0,
+                commodity,
+                normalized,
+            )
 
     # ── Block state (302 heavy-file redirect) ────────────
 
     def _is_blocked_now(self) -> bool:
         return time.time() < self._block.blocked_until
+
+    def _reject_local_rate_hold(self) -> None:
+        if time.time() < self._rate_limit_until:
+            raise RateLimitExhaustedError("BrsApi upstream rate-limit hold still active")
 
     def _block_message(self) -> str:
         remain = max(0.0, self._block.blocked_until - time.time())
@@ -417,16 +682,19 @@ class BrsApiBudgetGovernor:
         if fail_fast is None:
             fail_fast = self._fail_fast
         await self._ensure_initialized()
+        self._ensure_live_budget_backend()
 
         if self._is_blocked_now():
             raise BudgetBlockedError(self._block_message())
+        self._reject_local_rate_hold()
 
+        if endpoint.casefold() in _FREE_ENDPOINTS:
+            return
+        used = await self._daily_used()
+        if used + tokens > self._daily_limit:
+            raise self._exhausted_error(used)
         if not fail_fast:
             return
-
-        used = await self._daily_used()
-        if used >= self._daily_limit:
-            raise self._exhausted_error(used)
         await self._gate_daily_usage(used, critical, endpoint)
 
         # Fast local gate via the in-process limiter (keeps the pre-existing
@@ -480,170 +748,166 @@ class BrsApiBudgetGovernor:
         fail_fast: bool | None = None,
         critical: bool = False,
     ) -> None:
-        """Acquire permission for one live request.
-
-        Enforces, in order: block cooldown → persisted daily hard cap → budget
-        tiers (warn / soft-reject non-critical) → shared 5-min window (Redis) →
-        the in-process limiter (buckets + local caps). Usage is persisted only
-        after the limiter grants the slot.
-        """
+        """Reserve every attempt, even when callers opt to wait for pacing."""
+        if type(tokens) is not int or tokens < 1 or tokens > self._five_min_limit:
+            raise ValueError("invalid BrsApi reservation size")
         if fail_fast is None:
             fail_fast = self._fail_fast
         await self._ensure_initialized()
+        self._ensure_live_budget_backend()
 
         if self._is_blocked_now():
             raise BudgetBlockedError(self._block_message())
+        self._reject_local_rate_hold()
 
-        reserved_daily = False
-        if fail_fast:
-            # The hard cap is checked first so a fully-spent budget always
-            # reports as exhausted, never as a soft rejection. Gating before the
-            # reservation keeps a shed request from touching the counter.
+        path = endpoint.casefold()
+        free = path in _FREE_ENDPOINTS
+        commodity = path == _COMMODITY_PATH
+        if not free:
             used = await self._daily_used()
-            if used >= self._daily_limit:
+            if used + tokens > self._daily_limit:
                 raise self._exhausted_error(used)
+        if fail_fast and not free:
             await self._gate_daily_usage(used, critical, endpoint)
-            if self._backend == "redis":
-                # Reserve atomically in Redis.  The Lua path does not mutate
-                # the counter when the request would exceed the cap.
-                used = await self._reserve_daily(tokens)
-                if used is None or used > self._daily_limit:
-                    # ``used > limit`` is the compatibility fallback for
-                    # clients without Redis EVAL; the Lua path returns None
-                    # and leaves the counter untouched.
-                    prior_used = await self._daily_used()
-                    raise self._exhausted_error(
-                        max(0, prior_used if used is None else used - tokens)
-                    )
-                reserved_daily = True
-            else:
-                used = await self._daily_used()
-                if used >= self._daily_limit:
-                    raise self._exhausted_error(used)
 
-        try:
-            await self._enforce_5min(fail_fast=fail_fast)
-            await self._limiter.acquire(
-                category,
-                tokens=tokens,
-                endpoint=endpoint,
-                fail_fast=fail_fast,
-            )
-        except BaseException:
-            # A reservation is not a granted request.  Release it when a
-            # later local/window gate rejects or the coroutine is cancelled.
-            if reserved_daily:
-                await self._release_daily(tokens)
-            raise
-
-        await self._record_used(tokens)
-
-    async def _reserve_daily(self, tokens: int) -> int | None:
-        """Reserve ``tokens`` without consuming quota for a rejected request.
-
-        Redis deployments use an atomic Lua check-and-set.  Lightweight test
-        doubles and older Redis-compatible clients that do not expose ``eval``
-        retain the conservative INCRBY fallback; that fallback is still
-        race-safe, but may count a boundary rejection.
-        """
-        today = self._tehran_today()
-        daily_key = f"{self._redis_prefix}:daily:{today}"
-        ttl = int(self._seconds_to_midnight()) + _DAY_TTL_SLACK
-        try:
-            if hasattr(self._redis, "eval"):
-                val = await self._redis.eval(
-                    _RESERVE_DAILY_LUA,
-                    1,
-                    daily_key,
-                    str(tokens),
-                    str(self._daily_limit),
-                    str(ttl),
-                )
-                value = int(val)
-                return None if value < 0 else value
-
-            # Compatibility fallback for minimal Redis clients.
-            val = await self._redis.incrby(daily_key, tokens)
-            await self._redis.expire(daily_key, ttl)
-            return int(val)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("BrsApi budget governor: daily reserve failed (%s)", exc)
-            # Degrade to the read-only check; the local limiter still enforces.
-            return await self._daily_used()
-
-    async def _release_daily(self, tokens: int) -> None:
-        """Undo a reservation when a later gate rejects the request."""
-        if self._backend != "redis" or self._redis is None or tokens <= 0:
-            return
-        try:
-            key = f"{self._redis_prefix}:daily:{self._tehran_today()}"
-            remaining = int(await self._redis.decrby(key, tokens))
-            if remaining <= 0:
-                await self._redis.delete(key)
-        except Exception as exc:  # noqa: BLE001
-            # Failing closed is safer than retrying a request, but the quota
-            # may remain conservatively over-counted until Tehran midnight.
-            logger.warning("Could not release BrsApi daily reservation: %s", exc)
-
-    async def _enforce_5min(self, fail_fast: bool) -> None:
-        """Shared sliding 5-min window (Redis backend only)."""
-        from brsapi.rate_limiter import RateLimitExhaustedError
-
-        if self._backend != "redis" or self._redis is None:
-            return  # the in-process limiter enforces its own window
-        key = f"{self._redis_prefix}:5min"
-        try:
+        market_cgcc = path in _MARKET_CGCC_PATHS
+        if self._backend == "memory":
+            # Test/custom-only backend. Protect the counter even when this
+            # governor's limit is lower than the injected local limiter.
+            async with self._lock:
+                if not free:
+                    used = await self._daily_used()
+                    if used + tokens > self._daily_limit:
+                        raise self._exhausted_error(used)
+                today = self._tehran_today()
+                if self._memory_cgcc_date != today:
+                    self._memory_cgcc_date = today
+                    self._memory_cgcc_count = 0
+                    self._memory_cgcc_counts = {}
+                    self._memory_free_count = self._memory_commodity_count = 0
+                endpoint_key = _market_cgcc_key(path)
+                endpoint_used = self._memory_cgcc_counts.get(endpoint_key, 0)
+                if market_cgcc and endpoint_used + tokens > _COMMODITY_DAILY_LIMIT:
+                    raise RateLimitExhaustedError("BrsApi commodity daily budget exhausted")
+                await self._acquire_local(category, tokens, endpoint, free)
+                if self._last_memory_dispatch is not None:
+                    wait = self._last_memory_dispatch + MIN_REQUEST_SPACING_SECONDS - time.monotonic()
+                    if wait > 0:
+                        await asyncio.sleep(wait)
+                self._last_memory_dispatch = time.monotonic()
+                if free:
+                    self._memory_free_count += tokens
+                if commodity:
+                    self._memory_commodity_count += tokens
+                if market_cgcc:
+                    self._memory_cgcc_count += tokens
+                    self._memory_cgcc_counts[endpoint_key] = endpoint_used + tokens
+        else:
+            # Apply local pacing, then make the shared reservation as late as
+            # possible. Failed, ambiguous or cancelled writes never send HTTP.
+            await self._acquire_local(category, tokens, endpoint, free)
             while True:
-                now = time.time()
-                await self._redis.zremrangebyscore(key, 0, now - FIVE_MINUTES_SECONDS)
-                count = int(await self._redis.zcard(key) or 0)
-                if count < self._five_min_limit:
-                    return
-                if fail_fast:
-                    raise RateLimitExhaustedError(
-                        f"BrsApi 5-min window full ({count}/{self._five_min_limit}) — "
-                        "request rejected to protect the key"
-                    )
-                oldest = await self._redis.zrange(key, 0, 0, withscores=True)
-                wait = (float(oldest[0][1]) + FIVE_MINUTES_SECONDS - now) if oldest else 1.0
-                await asyncio.sleep(min(max(wait, 0.1), 10.0))
-        except RateLimitExhaustedError:
-            raise  # never swallow the fail-fast rejection
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("BrsApi budget governor: 5-min check failed (%s)", exc)
+                if self._is_blocked_now():
+                    raise BudgetBlockedError(self._block_message())
+                self._reject_local_rate_hold()
+                try:
+                    if self._backend == "redis":
+                        reserved, wait = await self._reserve_daily(tokens, path)
+                    else:
+                        reserved, wait = await asyncio.to_thread(self._reserve_file, tokens, path)
+                except BudgetBlockedError:
+                    raise
+                except Exception as exc:
+                    raise BudgetPersistenceUnavailableError(
+                        "BrsApi live calls blocked: shared budget reservation failed"
+                    ) from exc
 
-    async def _record_used(self, tokens: int = 1) -> None:
-        if self._backend == "redis" and self._redis is not None:
-            # NOTE: the daily counter was already reserved atomically in
-            # ``acquire()`` — only the shared 5-min window is recorded here.
-            try:
-                now = time.time()
-                five_key = f"{self._redis_prefix}:5min"
-                member = f"{now:.6f}:{uuid.uuid4().hex[:8]}"
-                await self._redis.zadd(five_key, {member: now})
-                await self._redis.zremrangebyscore(five_key, 0, now - FIVE_MINUTES_SECONDS)
-                await self._redis.expire(five_key, _5MIN_TTL)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("BrsApi budget governor: redis record failed (%s)", exc)
-        elif self._backend == "file":
-            self._persist_file()
-        # memory backend: the in-process limiter already counted it
+                if reserved == -4:
+                    await asyncio.sleep(max(wait, 0.001))
+                    continue
+                if reserved == -5:
+                    raise RateLimitExhaustedError("BrsApi upstream rate-limit hold still active")
+                if reserved == -3:
+                    raise BudgetBlockedError("BrsApi key in persisted cooldown")
+                if reserved == -6:
+                    raise RateLimitExhaustedError("BrsApi commodity daily budget exhausted")
+                if reserved == -1:
+                    raise self._exhausted_error(await self._daily_used())
+                if reserved != -2:
+                    break
+                if fail_fast:
+                    raise RateLimitExhaustedError("BrsApi 5-min window full - request rejected")
+                await asyncio.sleep(min(max(wait, 0.1), 10.0))
 
         # Reporting sink — never let it break the request path.
-        if self._usage_recorder is not None:
+        if not free and self._usage_recorder is not None:
             try:
                 self._usage_recorder.record_used(tokens)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("BrsApi budget governor: usage recorder failed (%s)", exc)
 
+    async def _acquire_local(self, category: str, tokens: int, endpoint: str, free: bool) -> None:
+        if free:
+            await self._limiter.acquire(category, tokens=tokens, endpoint=endpoint, fail_fast=True, charge_daily=False)
+        else:
+            await self._limiter.acquire(category, tokens=tokens, endpoint=endpoint, fail_fast=True)
+
+    async def _reserve_daily(self, tokens: int, endpoint: str) -> tuple[int, float]:
+        now = time.time()
+        today = self._tehran_today()
+        key = f"{self._redis_prefix}:daily:{today}"
+        window = f"{self._redis_prefix}:5min"
+        cgcc_key = f"{self._redis_prefix}:market-cgcc:{today}"
+        endpoint_cgcc_key = (
+            f"{self._redis_prefix}:market-cgcc:{_market_cgcc_key(endpoint)}:{today}"
+        )
+        ttl = int(self._seconds_to_midnight()) + _DAY_TTL_SLACK
+        value = int(await self._redis.eval(
+            _RESERVE_DAILY_LUA, 7, key, window, f"{self._redis_prefix}:block", cgcc_key,
+            f"{self._redis_prefix}:rate-hold", f"{self._redis_prefix}:free:{today}",
+            endpoint_cgcc_key,
+            str(tokens), str(self._daily_limit), str(ttl), str(MIN_REQUEST_SPACING_SECONDS),
+            str(self._five_min_limit), uuid.uuid4().hex, str(_5MIN_TTL),
+            "1" if endpoint in _MARKET_CGCC_PATHS else "0",
+            "1" if endpoint in _FREE_ENDPOINTS else "0",
+            "1" if endpoint == _COMMODITY_PATH else "0",
+            str(_COMMODITY_DAILY_LIMIT),
+        ))
+        if value == -4:
+            return value, MIN_REQUEST_SPACING_SECONDS
+        if value != -2:
+            return value, 0.0
+        oldest = await self._redis.zrange(window, 0, 0, withscores=True)
+        return value, (float(oldest[0][1]) + FIVE_MINUTES_SECONDS - now) if oldest else 1.0
+
     async def _daily_used(self) -> int:
-        if self._backend == "redis" and self._redis is not None:
-            try:
+        try:
+            if self._backend == "redis" and self._redis is not None:
                 val = await self._redis.get(f"{self._redis_prefix}:daily:{self._tehran_today()}")
                 return int(val) if val is not None else 0
-            except Exception:  # noqa: BLE001
-                return 0
-        return int(self._limiter._daily_count or 0)
+            if self._backend == "file":
+                used, *_ = await asyncio.to_thread(self._file_stats)
+                return used
+            return int(self._limiter.status()["global"]["daily_count"])
+        except Exception as exc:
+            raise BudgetPersistenceUnavailableError(
+                "BrsApi live calls blocked: shared budget counter unreadable"
+            ) from exc
+
+    async def report_rate_limit(self, seconds: float) -> None:
+        """Hold future app requests across workers; independent of HTTP 302 blocks."""
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError("invalid upstream quota hold")
+        await self._ensure_initialized()
+        self._rate_limit_until = max(self._rate_limit_until, time.time() + seconds)
+        if self._backend == "redis" and self._redis is not None:
+            value = await self._redis.eval(
+                _REPORT_RATE_HOLD_LUA, 1, f"{self._redis_prefix}:rate-hold", str(seconds)
+            )
+            self._rate_limit_until = max(self._rate_limit_until, float(value))
+        elif self._backend == "file":
+            end = await asyncio.to_thread(self._persist_file_rate_hold, self._rate_limit_until)
+            self._rate_limit_until = max(self._rate_limit_until, end)
 
     async def report_302(self, location: str = "") -> None:
         """Record an HTTP 302 heavy-file redirect (server over-quota signal).
@@ -695,13 +959,38 @@ class BrsApiBudgetGovernor:
         used = await self._daily_used()
         blocked = self._is_blocked_now()
 
+        market_cgcc_used = free_used = commodity_used = 0
+        market_cgcc_counts: dict[str, int] = dict.fromkeys(_MARKET_CGCC_PATHS, 0)
         if self._backend == "redis" and self._redis is not None:
             try:
+                today = self._tehran_today()
+                market_cgcc_used = int(await self._redis.get(
+                    f"{self._redis_prefix}:market-cgcc:{today}"
+                ) or 0)
+                free_used = int(await self._redis.get(f"{self._redis_prefix}:free:{today}") or 0)
+                for path in _MARKET_CGCC_PATHS:
+                    endpoint_value = await self._redis.get(
+                        f"{self._redis_prefix}:market-cgcc:{_market_cgcc_key(path)}:{today}"
+                    )
+                    market_cgcc_counts[path] = (
+                        int(endpoint_value) if endpoint_value is not None else market_cgcc_used
+                    )
+                commodity_used = market_cgcc_counts[_COMMODITY_PATH]
                 window = int(await self._redis.zcard(f"{self._redis_prefix}:5min") or 0)
             except Exception:  # noqa: BLE001
                 window = len(self._limiter._5min_window)
+        elif self._backend == "file":
+            _, window, market_cgcc_used, free_used, commodity_used, market_cgcc_counts = await asyncio.to_thread(self._file_stats)
         else:
             window = len(self._limiter._5min_window)
+            if self._memory_cgcc_date == self._tehran_today():
+                market_cgcc_used = self._memory_cgcc_count
+                free_used = self._memory_free_count
+                commodity_used = self._memory_commodity_count
+                market_cgcc_counts = {
+                    path: self._memory_cgcc_counts.get(_market_cgcc_key(path), 0)
+                    for path in _MARKET_CGCC_PATHS
+                }
 
         def _iso(ts: float) -> str | None:
             return datetime.fromtimestamp(ts, tz=TEHRAN_TZ).isoformat() if ts else None
@@ -720,6 +1009,13 @@ class BrsApiBudgetGovernor:
                 "daily_date": self._tehran_today(),
                 "5min_count": window,
                 "5min_limit": self._five_min_limit,
+                "min_dispatch_spacing_ms": int(MIN_REQUEST_SPACING_SECONDS * 1000),
+                "market_cgcc_daily_count": market_cgcc_used,
+                "free_daily_count": free_used,
+                "commodity_daily_count": commodity_used,
+                "commodity_daily_limit": _COMMODITY_DAILY_LIMIT,
+                "market_cgcc_counts": market_cgcc_counts,
+                "market_cgcc_daily_limit": _COMMODITY_DAILY_LIMIT,
             },
             "block": {
                 "blocked": blocked,
@@ -727,6 +1023,8 @@ class BrsApiBudgetGovernor:
                 "last_302_at": _iso(self._block.last_302_at),
                 "last_302_location": self._block.last_302_location,
                 "302_count": self._block.count,
+                "upstream_rate_hold_until": _iso(self._rate_limit_until)
+                if self._rate_limit_until > time.time() else None,
                 "cooldown_seconds": self._block_cooldown,
             },
             "limiter": self._limiter.status(),

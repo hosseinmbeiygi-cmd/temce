@@ -12,10 +12,10 @@ Endpoints:
 from __future__ import annotations
 
 import contextlib
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +23,8 @@ from core.config import settings
 from core.database import get_session
 from core.logging import get_logger
 from schemas.common.responses import ApiResponse
+from services import tsetmc_backfill_control as direct_tsetmc
+from services.tsetmc_public_registry import catalog_response
 
 logger = get_logger(__name__)
 router = APIRouter()
@@ -95,9 +97,9 @@ PIPELINE_REGISTRY: list[dict[str, Any]] = [
         "source": "BrsApi / CODAL",
         "connector": "brsapi.client",
         "job_name": "SyncCodalJob",
-        "schedule": "هر ۶ ساعت",
-        "trigger": "interval(hours=6)",
-        "tables": ["codal_reports"],
+        "schedule": "هر ۳۰ دقیقه",
+        "trigger": "interval(minutes=30)",
+        "tables": ["brsapi_codal_announcements", "codal_reports"],
         "category": "codal",
         "status": "active",
     },
@@ -110,7 +112,7 @@ PIPELINE_REGISTRY: list[dict[str, Any]] = [
         "job_name": "CodalAttachmentDownloadJob",
         "schedule": "هر ۱۵ دقیقه",
         "trigger": "interval(minutes=15)",
-        "tables": ["codal_reports"],
+        "tables": ["brsapi_codal_attachments"],
         "category": "codal",
         "status": "active",
     },
@@ -122,7 +124,7 @@ PIPELINE_REGISTRY: list[dict[str, Any]] = [
         "connector": "brsapi.client",
         "job_name": "SyncNavAllJob",
         "schedule": "ساعت ۰۹:۰۰ و ۱۸:۰۰",
-        "trigger": "cron(hour=9,18)",
+        "trigger": "cron(hour=18,minute=5)",
         "tables": ["funds"],
         "category": "funds",
         "status": "active",
@@ -445,16 +447,31 @@ PIPELINE_REGISTRY: list[dict[str, Any]] = [
 # ── Freshness query registry ───────────────────────────────────────────────────
 # Maps table_name → (column, description) for freshness probing.
 # Only columns where the value represents actual source-data time, not write time.
+# Keep these names aligned with the ORM/table definitions: a stale column here
+# fails inside the per-table try/except and silently reports «نامشخص» even
+# though the table has fresh rows (quotes.trade_date and
+# codal_reports.published_at never existed, so both always showed as unknown).
 _FRESHNESS_COLUMNS: dict[str, tuple[str, str]] = {
-    "instruments": ("updated_at", "آخرین به‌روزرسانی ابزار"),
-    "quotes": ("trade_date", "تاریخ آخرین معامله"),
-    "codal_reports": ("published_at", "تاریخ آخرین گزارش کدال"),
+    # quotes.date is the ISO trade date and is indexed (ix_quotes_date), so
+    # MAX() is an index scan; MAX(gregorian_date) has no index and full-scanned
+    # 3.4M rows (~20s) on every freshness request.
+    "quotes": ("date", "تاریخ آخرین معامله"),
+    "codal_reports": ("gregorian_date", "تاریخ آخرین گزارش کدال"),
     "news_articles": ("published_at", "تاریخ آخرین خبر"),
-    "macro_indicators": ("date", "تاریخ آخرین داده ماکرو"),
-    "indicators": ("updated_at", "آخرین به‌روزرسانی اندیکاتور"),
+    # The old registry probed ``macro_indicators``/``indicators`` — tables no
+    # pipeline writes to — so the data-health page showed permanent critical
+    # "empty table" issues. Monitor the tables the jobs actually populate.
+    "gold_macro_indicators": ("as_of", "تاریخ آخرین داده ماکرو"),
+    "stock_indicators_snapshot": ("trade_date", "تاریخ آخرین اندیکاتور"),
     "alert_history": ("triggered_at", "آخرین هشدار فعال‌شده"),
     "funds": ("updated_at", "آخرین به‌روزرسانی صندوق"),
-    "provider_health": ("checked_at", "آخرین بررسی سلامت"),
+    # ``provider_health`` has no writer in any scheduled job (MonitoringSnapshot
+    # fills data_freshness/market_data_quality_events instead), so probing it
+    # produced a permanent critical "empty table" false alarm.
+    #
+    # ``instruments`` is an initial reference snapshot (created once, never
+    # refreshed); symbol freshness is tracked by the BrsApi sync status, so a
+    # MAX(created_at) probe only produced a permanent false "135 days old".
 }
 
 
@@ -547,16 +564,52 @@ async def _get_last_job_runs(session: AsyncSession) -> dict[str, dict[str, Any]]
     return result
 
 
+async def _get_last_brsapi_sync(session: AsyncSession) -> dict[str, Any] | None:
+    """Latest BrsApi sync-log row, for the aggregate registry card."""
+    with contextlib.suppress(Exception):
+        r = await session.execute(
+            text("""
+                SELECT status, items_count, duration_ms, completed_at, error_message
+                FROM brsapi_sync_log
+                ORDER BY completed_at DESC NULLS LAST
+                LIMIT 1
+            """)
+        )
+        row = r.fetchone()
+        if row:
+            return {
+                "status": row[0] or "unknown",
+                "items_count": int(row[1] or 0),
+                "duration_seconds": float(row[2] or 0) / 1000,
+                "completed_at": row[3].isoformat() if row[3] else None,
+                "error": (row[4] or "")[:200] or None,
+            }
+    return None
+
+
 async def _get_table_row_estimates(session: AsyncSession) -> dict[str, int]:
-    """Fast row estimates from pg_class statistics."""
+    """Fast row estimates per table.
+
+    Both statistics sources go stale in opposite directions:
+    ``pg_class.reltuples`` is only refreshed by ANALYZE/VACUUM (a freshly
+    written table reads 0), while ``pg_stat_user_tables.n_live_tup`` can lag at
+    0 after bulk loads without ANALYZE. Take the larger non-negative value so
+    neither direction hides a populated table.
+    """
     estimates: dict[str, int] = {}
     with contextlib.suppress(Exception):
         r = await session.execute(
             text("""
-                SELECT relname, GREATEST(reltuples, 0)::bigint
-                FROM pg_class
-                JOIN pg_namespace ON pg_namespace.oid = pg_class.relnamespace
-                WHERE nspname = 'public' AND relkind = 'r'
+                SELECT c.relname,
+                       GREATEST(
+                           COALESCE(c.reltuples, 0),
+                           COALESCE(s.n_live_tup, 0),
+                           0
+                       )::bigint
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
+                WHERE n.nspname = 'public' AND c.relkind = 'r'
             """)
         )
         for row in r.fetchall():
@@ -573,7 +626,16 @@ async def _get_table_freshness(session: AsyncSession) -> dict[str, str | None]:
                 text(f'SELECT MAX("{col}") FROM "{table}"')  # noqa: S608
             )
             val = r.scalar()
-            freshness[table] = val.isoformat() if val is not None else None
+            if val is None:
+                freshness[table] = None
+            elif isinstance(val, str):
+                # Several freshness columns are VARCHAR (e.g.
+                # news_articles.published_at); str has no .isoformat(), so the
+                # old code raised and the whole table reported «نامشخص» even
+                # though MAX() returned a usable timestamp.
+                freshness[table] = val
+            else:
+                freshness[table] = val.isoformat()
     return freshness
 
 
@@ -669,19 +731,29 @@ async def data_sources(
 ) -> ApiResponse[dict[str, Any]]:
     """Return the full pipeline registry enriched with DB-side run history."""
     last_runs = await _get_last_job_runs(session)
+    brsapi_sync = await _get_last_brsapi_sync(session)
 
     enriched: list[dict[str, Any]] = []
     for src in PIPELINE_REGISTRY:
         entry = dict(src)
         job_name = src["job_name"]
         last = last_runs.get(job_name)
-        if last:
+        if job_name == "BrsApi registry jobs":
+            # Aggregate placeholder: no job is dispatched under this name, so
+            # derive its status from the actual BrsApi sync log instead.
+            if brsapi_sync:
+                entry["last_run"] = brsapi_sync
+                entry["pipeline_status"] = (
+                    "ok" if brsapi_sync["status"] == "success" else "failing"
+                )
+            else:
+                entry["last_run"] = None
+                entry["pipeline_status"] = "unknown"
+        elif last:
             entry["last_run"] = last
             st = last["status"]
-            # Treat "registry-managed" jobs specially
-            if job_name == "BrsApi registry jobs":
-                entry["pipeline_status"] = "unknown"
-            elif st == "success":
+            if st in ("success", "skipped"):
+                # A gate closing (market hours / not due) is not a failure.
                 entry["pipeline_status"] = "ok"
             elif st == "running":
                 entry["pipeline_status"] = "running"
@@ -689,7 +761,12 @@ async def data_sources(
                 entry["pipeline_status"] = "failing"
         else:
             entry["last_run"] = None
-            entry["pipeline_status"] = "unknown"
+            # Registered/enabled but no recorded run yet — e.g. a daily cron
+            # job whose hour has not arrived since the last restart.  This is
+            # different from "unknown" (not registered at all).
+            entry["pipeline_status"] = (
+                "scheduled" if src.get("status") == "active" else "unknown"
+            )
         enriched.append(entry)
 
     categories = sorted({s["category"] for s in PIPELINE_REGISTRY})
@@ -743,3 +820,28 @@ def _staleness_label(seconds: float | None) -> str:
     if seconds < 86400:
         return f"{int(seconds / 3600)} ساعت پیش"
     return f"{int(seconds / 86400)} روز پیش"
+
+
+@router.get("/tsetmc-public-catalog")
+def direct_tsetmc_public_catalog() -> ApiResponse[dict[str, Any]]:
+    """Read passive endpoint metadata under the data-admin router guard."""
+    return ApiResponse(data=catalog_response())
+
+@router.get("/tsetmc-intraday")
+def direct_tsetmc_status():
+    """Admin-only; read the same worker state used by local downloads."""
+    try:
+        return ApiResponse(data=direct_tsetmc.status())
+    except OSError:
+        raise HTTPException(503, detail="direct_tsetmc_status_unavailable") from None
+
+
+@router.post("/tsetmc-intraday/start", status_code=202)
+def direct_tsetmc_start():
+    """Start the fixed local campaign; never accepts a URL, key, or command."""
+    try:
+        return ApiResponse(data=direct_tsetmc.start())
+    except direct_tsetmc.BackfillUnavailable as exc:
+        raise HTTPException(503 if exc.reason == "disabled" else 409, detail=exc.reason) from None
+    except OSError:
+        raise HTTPException(503, detail="direct_tsetmc_launch_unavailable") from None

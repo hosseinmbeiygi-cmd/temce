@@ -35,9 +35,11 @@ class PreBuySheet(TimestampMixin, Base):
     __tablename__ = "pre_buy_sheets"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     user_id: Mapped[str] = mapped_column(String(50), ForeignKey("users.id"), nullable=False, index=True)
     #: Broker symbol as typed by the user (Persian or Latin); no instruments FK because a
     #: sheet may be opened for a symbol that is not in the local table yet.
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbol: Mapped[str] = mapped_column(String(60), nullable=False, index=True)
     instrument_name: Mapped[str | None] = mapped_column(String(150), comment="نام شرکت از داده زنده")
     #: Which question bank this sheet is judged against — see ``core.question_bank.registry``.
@@ -90,10 +92,12 @@ class PreBuyReview(TimestampMixin, Base):
     __tablename__ = "pre_buy_reviews"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     sheet_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("pre_buy_sheets.id", ondelete="CASCADE"), nullable=False, index=True
     )
     user_id: Mapped[str] = mapped_column(String(50), ForeignKey("users.id"), nullable=False, index=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbol: Mapped[str] = mapped_column(String(60), nullable=False, index=True)
     #: Frozen with the submission: the same answer codes mean different stages under a
     #: different bank, so a review is only re-computable with the type it was judged as.

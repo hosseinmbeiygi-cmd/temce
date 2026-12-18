@@ -683,6 +683,7 @@ class TestAlertService:
     async def test_create_alert(self):
         from services.alert_service import AlertService
         mock_session = AsyncMock()
+        mock_session.add = MagicMock()
         service = AlertService(session=mock_session)
         result = await service.create_alert(
             user_id="user_001",
@@ -754,8 +755,10 @@ class TestAlertService:
         from models.alert import AlertModel
         from services.alert_service import AlertService
         mock_session = AsyncMock()
+        mock_session.add = MagicMock()
         alert = AlertModel(
             id="alr_001",
+            user_id="user_001",  # ownerless alerts are quarantined (no_owner), not fired
             instrument_id="inst_001",
             enabled=True,
             condition=json.dumps({"field": "price", "operator": "gte", "threshold": 50000}),

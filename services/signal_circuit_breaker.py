@@ -18,15 +18,13 @@ The tracker writes outcomes; this module reads them and produces
 tracker pure and avoids the breaker being pulled into the hot
 path of every outcome write.
 
-SIG-16 — wiring status (2026-11-16): this module has zero production
-callers.  ``QuantSignalOrchestrator.generate()`` and
-``MultiMarketSignalEngine`` do not invoke ``check_circuit_breaker()``
-or ``evaluate_circuit_breaker()``.  The module is complete and tested,
-but its verdict is never actually consulted before signals are
-dispatched.  To activate the circuit breaker, call
-``check_circuit_breaker()`` near the top of
-``QuantSignalOrchestrator.generate()`` and return an empty report when
-the breaker is open.
+SIG-16 — wiring status (2026-12-06):
+``QuantSignalOrchestrator.generate()`` now calls ``evaluate_cached()``
+before the signal engine by default.  An open breaker, or an unreadable
+accuracy ledger, returns a visible non-actionable empty report.  Callers
+that intentionally run an offline analysis can opt out explicitly with
+``enforce_circuit_breaker=False``; production scheduler/API paths keep the
+default fail-closed behaviour.
 """
 
 from __future__ import annotations

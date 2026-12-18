@@ -14,26 +14,19 @@ import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
 from apps.api.app import app
+from apps.api.dependencies import get_current_user, get_replica_session
 
 
 @pytest_asyncio.fixture
-async def client() -> AsyncClient:
+async def client(monkeypatch) -> AsyncClient:
+    monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: {"roles": ["user"]})
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         yield ac
 
 
-def _fake_get_session(session):
-    """Return an async generator that yields the provided session object."""
-
-    async def _gen():
-        yield session
-
-    return _gen
-
-
 @pytest.mark.asyncio
-async def test_screener_endpoint_uses_shared_market_watch_helper(client: AsyncClient) -> None:
+async def test_screener_endpoint_uses_shared_market_watch_helper(client: AsyncClient, monkeypatch) -> None:
     """GET /api/v1/screener should use ``fetch_market_watch`` from the shared helper."""
     instruments = [
         {"symbol": "TEST", "name": "Test Co", "market": "BOURS", "industry": "TEST"},
@@ -54,6 +47,7 @@ async def test_screener_endpoint_uses_shared_market_watch_helper(client: AsyncCl
 
     mock_fetch = AsyncMock(return_value=(instruments, market_watch))
     mock_session = AsyncMock()
+    monkeypatch.setitem(app.dependency_overrides, get_replica_session, lambda: mock_session)
 
     mock_screener_instance = MagicMock()
     mock_screener_instance.screen = AsyncMock(return_value=([], {"total": 0, "page": 1, "page_size": 10, "total_pages": 0}))
@@ -61,7 +55,6 @@ async def test_screener_endpoint_uses_shared_market_watch_helper(client: AsyncCl
 
     with (
         patch("services.market_watch_helper.fetch_market_watch", mock_fetch),
-        patch("core.database.get_session", _fake_get_session(mock_session)),
         patch("services.screener_service.ScreenerService", mock_screener_cls),
         patch("apps.api.endpoints.screener._cache_get", return_value=None),
         patch("apps.api.endpoints.screener._cache_set") as _,

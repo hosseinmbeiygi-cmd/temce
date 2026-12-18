@@ -15,6 +15,7 @@ Responsibilities:
 from __future__ import annotations
 
 from datetime import date
+from math import isfinite
 from typing import Any
 
 from core.logging import get_logger
@@ -26,6 +27,21 @@ from repositories.base_repository import InMemoryRepository
 from repositories.fund_repository import FundRepository, new_fund_id
 
 logger = get_logger(__name__)
+
+
+# The legacy domain objects do not carry enough information to map safely to
+# the canonical enterprise tables (a ``FundNAV.nav`` value does not say
+# whether it is issue, redemption, or statistical NAV; ``FundHolding`` lacks
+# period/type fields).  Never silently keep those records in process memory
+# when a DB-backed service is requested.
+CANONICAL_NAV_REPOSITORY_ERROR = (
+    "DB-backed fund history is available through canonical fund_nav_history; "
+    "the legacy FundNAV contract is not persisted"
+)
+CANONICAL_HOLDINGS_REPOSITORY_ERROR = (
+    "DB-backed fund holdings are available through canonical fund_holdings; "
+    "the legacy FundHolding contract is not persisted"
+)
 
 
 class FundNavRepository(InMemoryRepository[FundNAV]):
@@ -72,8 +88,13 @@ class FundService:
     ) -> None:
         self._session = session
         self.fund_repo = fund_repo or FundRepository(session=session)
-        self.nav_repo = nav_repo or FundNavRepository()
-        self.holding_repo = holding_repo or FundHoldingRepository()
+        # In-memory repositories remain available for explicit unit/test
+        # usage.  A DB-backed service must not expose a process-local shadow
+        # of the canonical persistent tables.
+        self.nav_repo = nav_repo if nav_repo is not None else (FundNavRepository() if session is None else None)
+        self.holding_repo = (
+            holding_repo if holding_repo is not None else (FundHoldingRepository() if session is None else None)
+        )
         self._seed_done = False
 
     # ── CRUD ──────────────────────────────────────────────────────
@@ -110,6 +131,13 @@ class FundService:
 
     async def create(self, name: str, symbol: str = "", **kwargs: Any) -> Result[Fund]:
         """Create a new fund and persist it."""
+        try:
+            candidate = float(kwargs.get("nav"))
+        except (TypeError, ValueError, OverflowError):
+            candidate = 0.0
+        kwargs["nav"] = candidate if candidate > 0 and isfinite(candidate) else None
+        if kwargs["nav"] is not None:
+            kwargs["extra"] = {**(kwargs.get("extra") or {}), "nav_basis": "nav"}
         fund = Fund(
             id=new_fund_id(),
             name=name,
@@ -151,22 +179,30 @@ class FundService:
         end_date: date | str | None = None,
     ) -> Result[list[FundNAV]]:
         """Get NAV history for a fund."""
+        if self.nav_repo is None:
+            return Result.fail(CANONICAL_NAV_REPOSITORY_ERROR, code="legacy_repository_not_persisted")
         sd = str(start_date) if start_date else ""
         ed = str(end_date) if end_date else ""
         return await self.nav_repo.get_by_fund(fund_id, sd, ed)
 
     async def save_nav(self, nav: FundNAV) -> Result[FundNAV]:
         """Save a NAV record."""
+        if self.nav_repo is None:
+            return Result.fail(CANONICAL_NAV_REPOSITORY_ERROR, code="legacy_repository_not_persisted")
         return await self.nav_repo.save(nav)
 
     # ── Holdings ──────────────────────────────────────────────────
 
     async def get_holdings(self, fund_id: str) -> Result[list[FundHolding]]:
         """Get holdings for a fund."""
+        if self.holding_repo is None:
+            return Result.fail(CANONICAL_HOLDINGS_REPOSITORY_ERROR, code="legacy_repository_not_persisted")
         return await self.holding_repo.get_by_fund(fund_id)
 
     async def save_holding(self, holding: FundHolding) -> Result[FundHolding]:
         """Save a holding record."""
+        if self.holding_repo is None:
+            return Result.fail(CANONICAL_HOLDINGS_REPOSITORY_ERROR, code="legacy_repository_not_persisted")
         return await self.holding_repo.save(holding)
 
     # ── Update from BrsApi ────────────────────────────────────────
@@ -186,6 +222,11 @@ class FundService:
         Returns:
             dict با داده‌های به‌روزرسانی‌شده
         """
+        if self._session is not None:
+            from brsapi.nav_policy import fund_nav_symbol
+
+            if not await fund_nav_symbol(self._session, symbol):
+                return {"symbol": symbol, "error": "NAV is not applicable to an unconfirmed fund"}
         enriched = await brsapi.get_enriched_symbol_detail(symbol)
         if not enriched:
             return {"symbol": symbol, "error": f"نماد {symbol} در BrsApi یافت نشد"}
@@ -215,13 +256,16 @@ class FundService:
         # be written as 1% of the units, which is a made-up liquidity number in 512 rows.
         raw_base_volume = enriched.get("base_volume")
         base_volume = int(raw_base_volume) if raw_base_volume else None
-        # NAV falls back to the last traded price, so record which of the two was stored: a
-        # fund page can then say «NAV خوانده نشد» instead of presenting a price as a valuation.
-        real_nav = float(enriched.get("nav") or 0)
-        nav = real_nav if real_nav > 0 else price_last
-        nav_basis = "nav" if real_nav > 0 else ("price_last" if price_last > 0 else "none")
-        nav_change = nav - price_yesterday if price_yesterday > 0 else 0
-        nav_change_pct = round((nav_change / price_yesterday) * 100, 2) if price_yesterday > 0 else 0.0
+        # Do not copy the stock-market quote or yesterday's closing price
+        # into the NAV or NAV-change columns.
+        try:
+            candidate = float(enriched.get("nav"))
+        except (TypeError, ValueError, OverflowError):
+            candidate = 0.0
+        nav = candidate if candidate > 0 and isfinite(candidate) else None
+        nav_basis = "nav" if nav is not None else "none"
+        nav_change = None
+        nav_change_pct = None
 
         # ── Try to find existing fund ──
         existing = await self.get_by_symbol(symbol)
@@ -231,12 +275,12 @@ class FundService:
             if fund is None:
                 return {"symbol": symbol, "error": "صندوق یافت نشد"}
             # Update fields
-            fund.nav = nav
             fund.total_units = shares_count
             extra = fund.extra or {}
+            if nav is not None:
+                fund.nav = nav
+                extra.update({"nav_basis": nav_basis, "nav_change": nav_change, "nav_change_pct": nav_change_pct})
             extra.update({
-                "nav_change": nav_change,
-                "nav_change_pct": nav_change_pct,
                 "price_last": price_last,
                 "price_close": price_close,
                 "price_yesterday": price_yesterday,
@@ -246,7 +290,6 @@ class FundService:
                 "trade_value": trade_value,
                 "trade_count": trade_count,
                 "base_volume": base_volume,
-                "nav_basis": nav_basis,
                 "market_value": market_value,
                 "buy_real_volume": buy_real,
                 "buy_legal_volume": buy_legal,
@@ -340,14 +383,15 @@ class FundService:
         than as a price, volume or market value of zero.
         """
         extra = fund.extra or {}
+        genuine_nav = fund.nav if extra.get("nav_basis") == "nav" else None
         return {
             "symbol": fund.symbol,
             "name": fund.name,
             "isin": fund.isin or "",
             "fund_type": fund.fund_type or "",
-            "nav": fund.nav,
-            "nav_change": extra.get("nav_change"),
-            "nav_change_pct": extra.get("nav_change_pct"),
+            "nav": genuine_nav,
+            "nav_change": extra.get("nav_change") if genuine_nav is not None else None,
+            "nav_change_pct": extra.get("nav_change_pct") if genuine_nav is not None else None,
             "price_last": extra.get("price_last"),
             "price_close": extra.get("price_close"),
             "price_yesterday": extra.get("price_yesterday"),

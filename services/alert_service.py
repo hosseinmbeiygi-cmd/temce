@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import json
 import math
-from datetime import UTC, datetime
-from typing import Any
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from typing import Any, cast
 
-from core.database import AsyncSession, or_, select
+from core.database import AsyncSession, and_, or_, select
 from core.ids import new_id
 from core.logging import get_logger
 from core.result import Result
@@ -44,6 +45,16 @@ CONDITION_FIELDS = frozenset(_FIELD_ALIASES.values())
 # contract must not depend on UI behaviour: an alert created without the key used to
 # re-trigger on every 2-minute EvaluateAlertsJob pass (audit F1, 2026-11-28).
 DEFAULT_COOLDOWN_MINUTES = 30.0
+TSETMC_ALERT_MARKETS = ("", "stock", "fund", "gold", "option", "ime", "equity", "etf")
+
+
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def validate_condition(condition: Any) -> str | None:
@@ -64,17 +75,21 @@ def validate_condition(condition: Any) -> str | None:
             return f"unknown condition field: {field}"
     if "operator" in condition:
         operator = condition.get("operator")
-        if operator is None or operator not in CONDITION_OPERATORS:
+        if not isinstance(operator, str) or operator not in CONDITION_OPERATORS:
             return f"unknown condition operator: {operator}"
     if "threshold" in condition:
         threshold = condition.get("threshold")
-        if threshold is None or isinstance(threshold, bool) or not isinstance(threshold, (int, float)) \
-                or not math.isfinite(float(threshold)):
+        if not _is_finite_number(threshold):
             return "condition threshold must be a number"
+        threshold_number = float(cast(int | float, threshold))
+        normalized_field = _normalize_field(condition.get("field", "price"))
+        if normalized_field in {"price", "volume"} and threshold_number <= 0:
+            return f"{normalized_field} threshold must be positive"
+        if normalized_field == "rsi" and not 0 <= threshold_number <= 100:
+            return "rsi threshold must be between 0 and 100"
     if "cooldown_minutes" in condition:
         cooldown = condition.get("cooldown_minutes")
-        if cooldown is None or isinstance(cooldown, bool) or not isinstance(cooldown, (int, float)) \
-                or cooldown < 0:
+        if not _is_finite_number(cooldown) or float(cast(int | float, cooldown)) < 0:
             return "cooldown_minutes must be a non-negative number"
     return None
 
@@ -106,8 +121,16 @@ def _condition_met(operator: str, value: float, threshold: float) -> bool:
 
 
 class AlertService:
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(self, session: AsyncSession, tenant_id: str | None = None, *,
+                 queue_threshold_notifications: bool = False) -> None:
         self.session = session
+        self.queue_threshold_notifications = queue_threshold_notifications
+        self.tenant_id = str(tenant_id).strip() if tenant_id and str(tenant_id).strip() else None
+
+    def _scope_stmt(self, stmt: Any) -> Any:
+        if self.tenant_id:
+            stmt = stmt.where(AlertModel.tenant_id == self.tenant_id)
+        return stmt
 
     async def list_alerts(
         self, page: int = 1, page_size: int = 50, *, user_id: str | None = None
@@ -122,6 +145,8 @@ class AlertService:
             if user_id is not None:
                 count_stmt = count_stmt.where(AlertModel.user_id == user_id)
                 items_stmt = items_stmt.where(AlertModel.user_id == user_id)
+            count_stmt = self._scope_stmt(count_stmt)
+            items_stmt = self._scope_stmt(items_stmt)
             result = await self.session.execute(
                 items_stmt.order_by(AlertModel.created_at.desc()).offset(offset).limit(page_size)
             )
@@ -147,6 +172,7 @@ class AlertService:
             alert = AlertModel(
                 id=new_id("alr"),
                 user_id=user_id or None,
+                tenant_id=self.tenant_id,
                 instrument_id=instrument_id,
                 symbol=symbol,
                 alert_type=alert_type,
@@ -171,6 +197,7 @@ class AlertService:
             stmt = select(AlertModel).where(AlertModel.id == alert_id)
             if user_id is not None:
                 stmt = stmt.where(AlertModel.user_id == user_id)
+            stmt = self._scope_stmt(stmt)
             result = await self.session.execute(stmt)
             alert = result.scalar_one_or_none()
             if not alert:
@@ -200,6 +227,7 @@ class AlertService:
             stmt = select(AlertModel).where(AlertModel.id == alert_id)
             if user_id is not None:
                 stmt = stmt.where(AlertModel.user_id == user_id)
+            stmt = self._scope_stmt(stmt)
             result = await self.session.execute(stmt)
             alert = result.scalar_one_or_none()
             if not alert:
@@ -221,22 +249,27 @@ class AlertService:
             # row is returned (audit SEC-05). ``user_id=None`` is admin-only.
             if user_id is not None:
                 owner = await self.session.scalar(
-                    select(AlertModel.id).where(
+                    self._scope_stmt(select(AlertModel.id).where(
                         AlertModel.id == alert_id, AlertModel.user_id == user_id
-                    )
+                    ))
                 )
                 if owner is None:
                     return Result.fail("Alert not found")
 
             offset = (page - 1) * page_size
             result = await self.session.execute(
-                select(AlertHistoryModel)
-                .where(AlertHistoryModel.alert_id == alert_id)
+                self._scope_stmt(select(AlertHistoryModel).join(
+                    AlertModel, AlertModel.id == AlertHistoryModel.alert_id
+                ).where(AlertHistoryModel.alert_id == alert_id))
                 .order_by(AlertHistoryModel.triggered_at.desc())
                 .offset(offset).limit(page_size)
             )
             total = await self.session.scalar(
-                select(sa_func.count(AlertHistoryModel.id)).where(AlertHistoryModel.alert_id == alert_id)
+                self._scope_stmt(
+                    select(sa_func.count(AlertHistoryModel.id))
+                    .join(AlertModel, AlertModel.id == AlertHistoryModel.alert_id)
+                    .where(AlertHistoryModel.alert_id == alert_id)
+                )
             )
             items = result.scalars().all()
             return Result.ok({
@@ -265,7 +298,7 @@ class AlertService:
             from core.database import func as sa_func
 
             total = await self.session.scalar(
-                select(sa_func.count(AlertModel.id)).where(AlertModel.user_id == user_id)
+                self._scope_stmt(select(sa_func.count(AlertModel.id)).where(AlertModel.user_id == user_id))
             )
             return int(total or 0)
         except Exception as e:  # noqa: BLE001 — a failed count must not break creation
@@ -283,8 +316,7 @@ class AlertService:
         if not (symbol or "").strip():
             return False
         try:
-            from sqlalchemy import text
-
+            from core.database import text
             from services.alert_engine.data import symbol_variants
 
             variants = list(dict.fromkeys(symbol_variants(symbol)))[:3]
@@ -307,7 +339,7 @@ class AlertService:
         """The Telegram chat linked to the alert's owner — the same resolution the
         alert-engine notifier uses (``users.telegram_chat_id``)."""
         try:
-            from sqlalchemy import text
+            from core.database import text
 
             row = (await self.session.execute(
                 text("SELECT telegram_chat_id FROM users WHERE id = :u"), {"u": user_id})).first()
@@ -318,7 +350,7 @@ class AlertService:
     async def _owner_bale_chat_id(self, user_id: str) -> str | None:
         """The Bale chat linked to the alert's owner (``users.bale_chat_id``)."""
         try:
-            from sqlalchemy import text
+            from core.database import text
 
             row = (await self.session.execute(
                 text("SELECT bale_chat_id FROM users WHERE id = :u"), {"u": user_id})).first()
@@ -352,16 +384,13 @@ class AlertService:
                 elif channel == "telegram":
                     from integrations.notifications.telegram_sender import TelegramSender
 
-                    chat_id = None
-                    if user_id:
-                        chat_id = await self._owner_chat_id(user_id)
-                        if not chat_id:
-                            # Telegram goes only to the chat linked to the alert's own owner
-                            # (same rule as the alert-engine notifier); falling back to the
-                            # global chat_id would send every user's alert to one shared chat.
-                            statuses[channel] = "not_configured"
-                            logger.info("[ALERT][TELEGRAM] no chat linked to alert owner: %s", message)
-                            continue
+                    # Alert recipients are always owner-scoped. The sender's
+                    # default channel is for system messages, not user alerts.
+                    chat_id = await self._owner_chat_id(user_id) if user_id else None
+                    if not chat_id:
+                        statuses[channel] = "not_configured"
+                        logger.info("[ALERT][TELEGRAM] no chat linked to alert owner")
+                        continue
                     res = await TelegramSender(chat_id=chat_id).send(message)
                     if res.success:
                         statuses[channel] = "delivered"
@@ -372,15 +401,11 @@ class AlertService:
                 elif channel == "bale":
                     from integrations.notifications.bale_sender import BaleSender
 
-                    bale_chat = None
-                    if user_id:
-                        bale_chat = await self._owner_bale_chat_id(user_id)
-                        if not bale_chat:
-                            # Same owner-scoping rule as Telegram: Bale goes only
-                            # to the chat linked to the alert's own owner.
-                            statuses[channel] = "not_configured"
-                            logger.info("[ALERT][BALE] no chat linked to alert owner: %s", message)
-                            continue
+                    bale_chat = await self._owner_bale_chat_id(user_id) if user_id else None
+                    if not bale_chat:
+                        statuses[channel] = "not_configured"
+                        logger.info("[ALERT][BALE] no chat linked to alert owner")
+                        continue
                     res = await BaleSender(chat_id=bale_chat).send(message)
                     if res.success:
                         statuses[channel] = "delivered"
@@ -403,12 +428,20 @@ class AlertService:
             pass
         return statuses
 
-    async def evaluate_and_trigger(self, instrument_id: str, symbol: str, field: str, value: float) -> list[dict[str, Any]]:
+    async def evaluate_and_trigger(
+        self,
+        instrument_id: str,
+        symbol: str,
+        field: str,
+        value: float,
+        market: str | None = None,
+        *,
+        allow_symbol_fallback: bool = True,
+    ) -> list[dict[str, Any]]:
         """Evaluate all enabled alerts for a symbol/instrument and trigger matches.
 
-        Alerts are matched by instrument_id OR symbol — the frontend form only
-        stores a symbol (instrument_id stays empty until resolved), so matching
-        on symbol alone must work. Field names are normalized so a condition
+        Alerts are matched by instrument_id, with a symbol fallback for
+        unresolved alerts. Field names are normalized so a condition
         stored with field="price" matches pipeline data under "price_last".
 
         Top-level failures (e.g. the alerts table missing or the query itself
@@ -416,22 +449,41 @@ class AlertService:
         can surface the failure instead of silently reporting zero triggers.
         Per-alert errors are isolated and logged individually.
         """
+        current_field = _normalize_field(field)
+        if current_field not in CONDITION_FIELDS or not _is_finite_number(value):
+            return []
+        if (current_field == "price" and value <= 0) or (current_field == "volume" and value < 0):
+            return []
+        if current_field == "rsi" and not 0 <= value <= 100:
+            return []
         triggered: list[dict[str, Any]] = []
         try:
-            # Match by instrument_id OR symbol — but only include the branches
-            # that actually have a value. The frontend stores alerts with an
-            # empty instrument_id, so matching on instrument_id == "" alone
-            # would pull EVERY symbol's alerts into every evaluation.
+            # A stable ID is authoritative. A name-only quote may match only
+            # unresolved alerts, never an alert bound to an instrument ID.
             match_clauses: list[Any] = []
             if instrument_id:
                 match_clauses.append(AlertModel.instrument_id == instrument_id)
-            if symbol:
-                match_clauses.append(AlertModel.symbol == symbol)
+            if symbol and allow_symbol_fallback:
+                match_clauses.append(and_(AlertModel.symbol == symbol, or_(
+                    AlertModel.instrument_id.is_(None), AlertModel.instrument_id == "",
+                )))
             if not match_clauses:
                 return []
-            result = await self.session.execute(
-                select(AlertModel).where(or_(*match_clauses), AlertModel.enabled.is_(True))
-            )
+            predicates: list[Any] = [or_(*match_clauses), AlertModel.enabled.is_(True)]
+            if market:
+                normalized_market = market.strip().lower()
+                if normalized_market == "stock":
+                    predicates.append(or_(
+                        AlertModel.market.is_(None),
+                        AlertModel.market.in_(TSETMC_ALERT_MARKETS),
+                    ))
+                else:
+                    predicates.append(AlertModel.market == normalized_market)
+            # Claim the alert until its history and cooldown are committed.
+            # Another overlapping worker skips the claimed row rather than
+            # sending the same notification while this transaction is active.
+            statement = self._scope_stmt(select(AlertModel).where(*predicates)).with_for_update(skip_locked=True)
+            result = await self.session.execute(statement)
             alerts = result.scalars().all()
             now = datetime.now(UTC).replace(tzinfo=None)
             for alert in alerts:
@@ -447,10 +499,13 @@ class AlertService:
                     continue
                 try:
                     cond = json.loads(alert.condition) if isinstance(alert.condition, str) else alert.condition or {}
-                    threshold = float(cond.get("threshold", 0))
+                    # Incomplete and malformed legacy conditions remain
+                    # readable without being interpreted as a zero threshold.
+                    if validate_condition(cond) or "threshold" not in cond:
+                        continue
+                    threshold = float(cond["threshold"])
                     operator = cond.get("operator", "gte")
-                    trigger_field = _normalize_field(str(cond.get("field", field)))
-                    current_field = _normalize_field(field)
+                    trigger_field = _normalize_field(cond.get("field", "price"))
 
                     if trigger_field != current_field:
                         continue
@@ -465,12 +520,10 @@ class AlertService:
                         DEFAULT_COOLDOWN_MINUTES if raw_cooldown is None else float(raw_cooldown)
                     )
                     if cooldown_minutes > 0 and alert.last_triggered:
-                        from datetime import timedelta
-
                         last = alert.last_triggered
                         if getattr(last, "tzinfo", None) is not None:
-                            last = last.replace(tzinfo=None)
-                        if now - last < timedelta(minutes=cooldown_minutes):
+                            last = last.astimezone(UTC).replace(tzinfo=None)
+                        if (now - last).total_seconds() / 60 < cooldown_minutes:
                             continue
 
                     if not _condition_met(operator, value, threshold):
@@ -478,10 +531,32 @@ class AlertService:
 
                     channels = json.loads(alert.channels) if isinstance(alert.channels, str) and alert.channels else []
                     message = f"{symbol} {current_field} reached {value} (threshold: {threshold})"
-                    statuses = await self._deliver_by_channel(message, channels, user_id=getattr(alert, "user_id", None))
+                    history_id = new_id("alh")
+                    if self.queue_threshold_notifications:
+                        statuses = {}
+                        if isinstance(channels, list) and any(key in channels for key in ("telegram", "bale")):
+                            from services.alert_engine import notifier
+
+                            owner, tenant = alert.user_id, alert.tenant_id
+                            async with self.session.begin_nested():
+                                prefs = await notifier.load_delivery_preferences(self.session, owner, tenant)
+                                selected = replace(
+                                    prefs, telegram_enabled="telegram" in channels and prefs.telegram_enabled is True,
+                                    bale_enabled="bale" in channels and prefs.bale_enabled is True,
+                                )
+                                if selected.telegram_enabled or selected.bale_enabled:
+                                    current_utc = now.replace(tzinfo=UTC)
+                                    await notifier.notify(
+                                        self.session, user_id=owner, tenant_id=tenant, severity="material_change",
+                                        event_type="threshold_trigger", title=message, body="", symbol=symbol,
+                                        dedupe_key=f"threshold:{history_id}", prefs=selected, now=current_utc,
+                                        valid_until=current_utc + timedelta(minutes=max(15, min(cooldown_minutes or 30, 60))),
+                                    )
+                    else:
+                        statuses = await self._deliver_by_channel(message, channels, user_id=getattr(alert, "user_id", None))
                     delivered = any(status == "delivered" for status in statuses.values())
                     history = AlertHistoryModel(
-                        id=new_id("alh"),
+                        id=history_id,
                         alert_id=alert.id,
                         trigger_value=value,
                         message=message,
@@ -525,7 +600,10 @@ class AlertService:
         so the nightly evaluation can notify on hit_target/hit_stop."""
         try:
             from models.signal import SignalModel
-            result = await self.session.execute(select(SignalModel).where(SignalModel.id == signal_id))
+            signal_stmt = select(SignalModel).where(SignalModel.id == signal_id)
+            if self.tenant_id:
+                signal_stmt = signal_stmt.where(SignalModel.tenant_id == self.tenant_id)
+            result = await self.session.execute(signal_stmt)
             sig = result.scalar_one_or_none()
             if not sig:
                 return Result.fail("Signal not found")
@@ -551,9 +629,9 @@ class AlertService:
         """Called by the nightly signal-eval job: notify all enabled subscribers
         of this signal about hit_target/hit_stop/expired_neutral."""
         try:
-            result = await self.session.execute(
+            result = await self.session.execute(self._scope_stmt(
                 select(AlertModel).where(AlertModel.signal_id == signal_id, AlertModel.enabled.is_(True))
-            )
+            ))
             alerts = result.scalars().all()
             now = datetime.now(UTC).replace(tzinfo=None)
             n = 0

@@ -81,16 +81,23 @@ async def budget_snapshot() -> dict:
     }
 
 
-async def stage_realtime(registry: BrsApiJobRegistry) -> None:
+async def stage_realtime(registry: BrsApiJobRegistry, job_timeout: float = 60.0) -> None:
+    """Refresh bulk tables, with a per-job timeout.
+
+    ``brsapi_all_symbols`` can stall for many minutes on the very large
+    snapshots table. Without a timeout a single job blocks every other table.
+    """
     for name in REALTIME_JOBS:
         t0 = time.monotonic()
         try:
-            report = await registry.run_job(name, force=True)
+            report = await asyncio.wait_for(registry.run_job(name, force=True), timeout=job_timeout)
             status = "skip" if report is None else ("ok" if report.success else "fail")
             items = 0 if report is None else report.items_count
             print(f"  [{status:4s}] {name:35s} items={items:<8d} {(time.monotonic() - t0):.1f}s")
+        except TimeoutError:
+            print(f"  [time] {name:35s} exceeded {job_timeout:.0f}s — skipped", flush=True)
         except Exception as exc:  # noqa: BLE001
-            print(f"  [err ] {name:35s} {type(exc).__name__}: {str(exc)[:100]}")
+            print(f"  [err ] {name:35s} {type(exc).__name__}: {str(exc)[:100]}", flush=True)
 
 
 async def stage_gold(date_start: str, date_end: str | None) -> None:
@@ -180,6 +187,8 @@ async def main() -> None:
     parser.add_argument("--kind", default="all", choices=["price", "real_legal", "candlesticks", "shareholders", "details", "all"])
     parser.add_argument("--symbols", type=int, default=500, help="Max symbols per backfill job")
     parser.add_argument("--delay", type=float, default=0.4, help="Sleep between symbols (seconds)")
+    parser.add_argument("--job-timeout", type=float, default=60.0,
+                        help="Max seconds per realtime job (stalled DB writes are skipped)")
     args = parser.parse_args()
 
     await db.init_database()
@@ -192,7 +201,7 @@ async def main() -> None:
 
     if args.stage in ("realtime", "all"):
         print("STAGE realtime")
-        await stage_realtime(registry)
+        await stage_realtime(registry, job_timeout=args.job_timeout)
     if args.stage in ("gold", "all"):
         print("STAGE gold")
         await stage_gold(start, None)

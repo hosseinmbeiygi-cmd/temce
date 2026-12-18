@@ -13,6 +13,8 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import FastAPI
 from httpx import AsyncClient
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from apps.api.endpoints import market_info
 from apps.api.endpoints.market import (
@@ -144,7 +146,7 @@ class _FailingBrsapi:
     async def get_enriched_snapshots(self, limit):
         raise RuntimeError("snapshots down")
 
-    async def get_commodity_prices(self):
+    async def get_commodity_prices(self, latest_only=False):
         raise RuntimeError("commodities down")
 
     async def get_crypto_prices(self):
@@ -221,9 +223,12 @@ def test_dashboard_result_failures_are_not_success() -> None:
 async def test_dashboard_http_keeps_result_envelope(client: AsyncClient, app: FastAPI) -> None:
     from apps.api.dependencies import get_brsapi_query_service, get_market_service
 
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    session = AsyncSession(engine)
+
     class _Service:
         async def get_overview(self):
-            return Result.ok({"gainers": 1})
+            return Result.ok({"gainers": await session.scalar(select(1))})
 
         async def get_index_values(self):
             return Result.ok([])
@@ -241,8 +246,9 @@ async def test_dashboard_http_keeps_result_envelope(client: AsyncClient, app: Fa
         async def get_enriched_snapshots(self, limit):
             return []
 
-        async def get_commodity_prices(self):
-            return []
+        async def get_commodity_prices(self, latest_only=False):
+            price = await session.scalar(select(12))
+            return [price] if latest_only else [10, price]
 
         async def get_crypto_prices(self):
             return []
@@ -254,11 +260,15 @@ async def test_dashboard_http_keeps_result_envelope(client: AsyncClient, app: Fa
     finally:
         app.dependency_overrides.pop(get_market_service, None)
         app.dependency_overrides.pop(get_brsapi_query_service, None)
+        await session.close()
+        await engine.dispose()
 
     assert resp.status_code == 200
     body = resp.json()
     assert body["success"] is True
     assert body["data"]["overview"]["value"]["gainers"] == 1
+    assert body["data"]["commodities"] == [12]
+    assert "errors" not in body["data"]
 
 
 @pytest.mark.asyncio

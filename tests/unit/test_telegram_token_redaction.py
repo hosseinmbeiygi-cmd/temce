@@ -52,13 +52,20 @@ async def test_send_failure_never_returns_or_logs_token(exc):
 
 
 @pytest.mark.asyncio
-async def test_send_photo_and_document_failures_are_redacted(tmp_path):
+async def test_send_photo_and_document_failures_are_redacted():
     sender = TelegramSender(bot_token=TOKEN, chat_id="42")
     exc = RuntimeError(f"x https://api.telegram.org/bot{TOKEN}/sendPhoto")
-    with patch("integrations.notifications.telegram_sender.httpx.AsyncClient", return_value=_client_raising(exc)):
-        result = await sender.send_photo("https://example.invalid/p.png")
-    assert not result.success
-    assert SECRET not in str(result.error)
+    mock_document = MagicMock()
+    mock_document.name = "sample.pdf"
+    mock_document.read_bytes.return_value = b"example document"
+    with patch("integrations.notifications.telegram_sender.httpx.AsyncClient", return_value=_client_raising(exc)), \
+            patch("core.paths.validate_safe_path", return_value=mock_document):
+        photo = await sender.send_photo("https://example.invalid/p.png")
+        document = await sender.send_document("sample.pdf")
+    for result in (photo, document):
+        assert not result.success
+        assert SECRET not in str(result.error)
+    mock_document.read_bytes.assert_called_once_with()
 
 
 @pytest.mark.asyncio

@@ -17,8 +17,9 @@ logger = get_logger(__name__)
 class ProposalService:
     """Business logic for the Approval Gateway MVP."""
 
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(self, session: AsyncSession, tenant_id: str | None = None) -> None:
         self.session = session
+        self.tenant_id = str(tenant_id).strip() if tenant_id and str(tenant_id).strip() else None
 
     async def create_proposal(
         self,
@@ -36,6 +37,7 @@ class ProposalService:
     ) -> dict[str, Any]:
         proposal = ProposalModel(
             id=new_id("prop"),
+            tenant_id=self.tenant_id,
             user_id=user_id,
             strategy_name=strategy_name,
             legs=legs,
@@ -56,12 +58,20 @@ class ProposalService:
         return {"id": proposal.id, "status": proposal.status, "strategy_name": proposal.strategy_name}
 
     async def list_proposals(
-        self, status: str = "pending", page: int = 1, page_size: int = 20
+        self,
+        status: str = "pending",
+        page: int = 1,
+        page_size: int = 20,
+        *,
+        owner_id: str | None,
     ) -> PaginatedResult[dict[str, Any]]:
+        stmt = select(ProposalModel).where(ProposalModel.status == status)
+        if self.tenant_id is not None:
+            stmt = stmt.where(ProposalModel.tenant_id == self.tenant_id)
+        if owner_id is not None:
+            stmt = stmt.where(ProposalModel.user_id == owner_id)
         stmt = (
-            select(ProposalModel)
-            .where(ProposalModel.status == status)
-            .order_by(ProposalModel.created_at.desc())
+            stmt.order_by(ProposalModel.created_at.desc())
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
@@ -92,8 +102,19 @@ class ProposalService:
             total_pages=max(1, (total + page_size - 1) // page_size),
         )
 
-    async def approve_proposal(self, proposal_id: str, approver_id: str, calc_version: str = "v1") -> dict[str, Any]:
+    async def approve_proposal(
+        self,
+        proposal_id: str,
+        approver_id: str,
+        calc_version: str = "v1",
+        *,
+        owner_id: str | None,
+    ) -> dict[str, Any]:
         stmt = select(ProposalModel).where(ProposalModel.id == proposal_id)
+        if self.tenant_id is not None:
+            stmt = stmt.where(ProposalModel.tenant_id == self.tenant_id)
+        if owner_id is not None:
+            stmt = stmt.where(ProposalModel.user_id == owner_id)
         result = await self.session.execute(stmt)
         proposal = result.scalar_one_or_none()
         if not proposal:
@@ -109,6 +130,7 @@ class ProposalService:
 
         audit = ProposalAuditModel(
             id=new_id("audit"),
+            tenant_id=self.tenant_id,
             proposal_id=proposal_id,
             action="approve",
             who=approver_id,
@@ -126,8 +148,19 @@ class ProposalService:
             "approved_at": proposal.approved_at.isoformat() if proposal.approved_at else None,
         }
 
-    async def reject_proposal(self, proposal_id: str, rejector_id: str, reason: str) -> dict[str, Any]:
+    async def reject_proposal(
+        self,
+        proposal_id: str,
+        rejector_id: str,
+        reason: str,
+        *,
+        owner_id: str | None,
+    ) -> dict[str, Any]:
         stmt = select(ProposalModel).where(ProposalModel.id == proposal_id)
+        if self.tenant_id is not None:
+            stmt = stmt.where(ProposalModel.tenant_id == self.tenant_id)
+        if owner_id is not None:
+            stmt = stmt.where(ProposalModel.user_id == owner_id)
         result = await self.session.execute(stmt)
         proposal = result.scalar_one_or_none()
         if not proposal:
@@ -141,6 +174,7 @@ class ProposalService:
 
         audit = ProposalAuditModel(
             id=new_id("audit"),
+            tenant_id=self.tenant_id,
             proposal_id=proposal_id,
             action="reject",
             who=rejector_id,

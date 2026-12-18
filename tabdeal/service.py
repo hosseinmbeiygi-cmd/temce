@@ -28,9 +28,28 @@ logger = get_logger(__name__)
 class TabdealService:
     """Service for fetching Tabdeal data and persisting to DB."""
 
-    def __init__(self, session: AsyncSession, client: TabdealClient):
+    def __init__(
+        self,
+        session: AsyncSession,
+        client: TabdealClient,
+        *,
+        owner_id: str | None = None,
+        tenant_id: str | None = None,
+    ):
         self.session = session
         self.client = client
+        self.owner_id = str(owner_id).strip() if owner_id else None
+        self.tenant_id = str(tenant_id).strip() if tenant_id else None
+
+    def _require_owner(self) -> str:
+        """Return the authenticated owner or fail closed for private data."""
+        if not self.owner_id:
+            raise PermissionError("Tabdeal owner scope is required")
+        return self.owner_id
+
+    def _tenant_filter(self, model):
+        """Return an exact tenant predicate; NULL legacy rows fail closed."""
+        return model.tenant_id == self.tenant_id if self.tenant_id else None
 
     # ── Orders ──────────────────────────────────────────────────
 
@@ -62,17 +81,24 @@ class TabdealService:
         return count
 
     async def _upsert_order(self, data: dict[str, Any], is_spot: bool = True) -> None:
+        owner_id = self._require_owner()
         order_id = data.get("orderId")
         if not order_id:
             return
-        stmt = select(TabdealOrderModel).where(
+        filters = [
             TabdealOrderModel.order_id == order_id,
             TabdealOrderModel.is_spot == is_spot,
-        )
+            TabdealOrderModel.owner_id == owner_id,
+        ]
+        if (tenant_filter := self._tenant_filter(TabdealOrderModel)) is not None:
+            filters.append(tenant_filter)
+        stmt = select(TabdealOrderModel).where(*filters)
         result = await self.session.execute(stmt)
         existing = result.scalar_one_or_none()
 
         fields = {
+            "owner_id": owner_id,
+            "tenant_id": self.tenant_id,
             "client_order_id": data.get("clientOrderId"),
             "symbol": data.get("symbol", ""),
             "tabdeal_symbol": data.get("tabdealSymbol"),
@@ -113,14 +139,24 @@ class TabdealService:
         return count
 
     async def _upsert_trade(self, data: dict[str, Any], is_spot: bool = True) -> None:
+        owner_id = self._require_owner()
         trade_id = data.get("id")
         if not trade_id:
             return
-        stmt = select(TabdealTradeModel).where(TabdealTradeModel.trade_id == trade_id)
+        filters = [
+            TabdealTradeModel.trade_id == trade_id,
+            TabdealTradeModel.is_spot == is_spot,
+            TabdealTradeModel.owner_id == owner_id,
+        ]
+        if (tenant_filter := self._tenant_filter(TabdealTradeModel)) is not None:
+            filters.append(tenant_filter)
+        stmt = select(TabdealTradeModel).where(*filters)
         result = await self.session.execute(stmt)
         existing = result.scalar_one_or_none()
 
         fields = {
+            "owner_id": owner_id,
+            "tenant_id": self.tenant_id,
             "order_id": data.get("orderId", 0),
             "symbol": data.get("symbol", ""),
             "tabdeal_symbol": data.get("tabdealSymbol"),
@@ -148,6 +184,8 @@ class TabdealService:
         """Fetch account info and store balance snapshots."""
         data = await self.client.account()
         account = TabdealAccountModel(
+            owner_id=self._require_owner(),
+            tenant_id=self.tenant_id,
             account_type=data.get("accountType"),
             can_trade=data.get("canTrade"),
             can_withdraw=data.get("canWithdraw"),
@@ -165,10 +203,14 @@ class TabdealService:
         # Upsert balances
         for b in data.get("balances", []):
             asset = b.get("asset", "")
-            stmt = select(TabdealBalanceModel).where(
+            filters = [
                 TabdealBalanceModel.asset == asset,
                 TabdealBalanceModel.account_id == account.id,
-            )
+                TabdealBalanceModel.owner_id == account.owner_id,
+            ]
+            if (tenant_filter := self._tenant_filter(TabdealBalanceModel)) is not None:
+                filters.append(tenant_filter)
+            stmt = select(TabdealBalanceModel).where(*filters)
             result = await self.session.execute(stmt)
             existing = result.scalar_one_or_none()
             free = _float(b.get("free")) or 0.0
@@ -178,7 +220,13 @@ class TabdealService:
                 existing.frozen = frozen
             else:
                 self.session.add(TabdealBalanceModel(
-                    account_id=account.id, asset=asset, free=free, frozen=frozen, is_spot=True,
+                    account_id=account.id,
+                    owner_id=account.owner_id,
+                    tenant_id=self.tenant_id,
+                    asset=asset,
+                    free=free,
+                    frozen=frozen,
+                    is_spot=True,
                 ))
 
         await self.session.commit()
@@ -235,7 +283,13 @@ class TabdealService:
     # ── Query helpers ───────────────────────────────────────────
 
     async def get_orders(self, symbol: str | None = None, status: str | None = None, is_spot: bool = True, limit: int = 100) -> list[dict]:
-        stmt = select(TabdealOrderModel).where(TabdealOrderModel.is_spot == is_spot)
+        filters = [
+            TabdealOrderModel.is_spot == is_spot,
+            TabdealOrderModel.owner_id == self._require_owner(),
+        ]
+        if (tenant_filter := self._tenant_filter(TabdealOrderModel)) is not None:
+            filters.append(tenant_filter)
+        stmt = select(TabdealOrderModel).where(*filters)
         if symbol:
             stmt = stmt.where(TabdealOrderModel.symbol == symbol)
         if status:
@@ -245,7 +299,13 @@ class TabdealService:
         return [_row_dict(r) for r in result.scalars().all()]
 
     async def get_trades(self, symbol: str | None = None, is_spot: bool = True, limit: int = 100) -> list[dict]:
-        stmt = select(TabdealTradeModel).where(TabdealTradeModel.is_spot == is_spot)
+        filters = [
+            TabdealTradeModel.is_spot == is_spot,
+            TabdealTradeModel.owner_id == self._require_owner(),
+        ]
+        if (tenant_filter := self._tenant_filter(TabdealTradeModel)) is not None:
+            filters.append(tenant_filter)
+        stmt = select(TabdealTradeModel).where(*filters)
         if symbol:
             stmt = stmt.where(TabdealTradeModel.symbol == symbol)
         stmt = stmt.order_by(TabdealTradeModel.created_at.desc()).limit(limit)
@@ -253,7 +313,15 @@ class TabdealService:
         return [_row_dict(r) for r in result.scalars().all()]
 
     async def get_account_snapshot(self) -> dict | None:
-        stmt = select(TabdealAccountModel).order_by(TabdealAccountModel.created_at.desc()).limit(1)
+        filters = [TabdealAccountModel.owner_id == self._require_owner()]
+        if (tenant_filter := self._tenant_filter(TabdealAccountModel)) is not None:
+            filters.append(tenant_filter)
+        stmt = (
+            select(TabdealAccountModel)
+            .where(*filters)
+            .order_by(TabdealAccountModel.created_at.desc())
+            .limit(1)
+        )
         result = await self.session.execute(stmt)
         account = result.scalar_one_or_none()
         if not account:
@@ -261,7 +329,13 @@ class TabdealService:
         return _row_dict(account)
 
     async def get_balances(self, account_id: int | None = None) -> list[dict]:
-        stmt = select(TabdealBalanceModel).where(TabdealBalanceModel.free > 0)
+        filters = [
+            TabdealBalanceModel.free > 0,
+            TabdealBalanceModel.owner_id == self._require_owner(),
+        ]
+        if (tenant_filter := self._tenant_filter(TabdealBalanceModel)) is not None:
+            filters.append(tenant_filter)
+        stmt = select(TabdealBalanceModel).where(*filters)
         if account_id:
             stmt = stmt.where(TabdealBalanceModel.account_id == account_id)
         stmt = stmt.order_by(TabdealBalanceModel.asset)

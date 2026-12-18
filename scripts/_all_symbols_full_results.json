@@ -1,0 +1,42 @@
+{
+  "types": [
+    {
+      "type": "1",
+      "success": true,
+      "outcome": "success",
+      "items": 1632,
+      "error": null
+    },
+    {
+      "type": "2",
+      "success": true,
+      "outcome": "success",
+      "items": 85,
+      "error": null
+    },
+    {
+      "type": "3",
+      "success": true,
+      "outcome": "success",
+      "items": 17,
+      "error": null
+    },
+    {
+      "type": "4",
+      "success": true,
+      "outcome": "success",
+      "items": 616,
+      "error": null
+    },
+    {
+      "type": "5",
+      "success": true,
+      "outcome": "success",
+      "items": 5,
+      "error": null
+    }
+  ],
+  "success": true,
+  "reports": 5,
+  "duration_seconds": 541.1
+}

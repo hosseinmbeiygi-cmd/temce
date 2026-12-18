@@ -70,9 +70,9 @@ def _inc_metric(name: str, labels: dict[str, str] | None = None, value: float = 
     Never raises — metric plumbing must not break the outcome path.
     """
     with contextlib.suppress(Exception):
-        from apps.api.metrics import get_prometheus_exporter
+        from integrations.observability.prometheus_exporter import get_shared_exporter
 
-        get_prometheus_exporter().inc(name, labels=labels, value=value)
+        get_shared_exporter().inc(name, labels=labels, value=value)
 
 
 class AccuracyOutcomeQueue:
@@ -311,7 +311,15 @@ class AccuracyOutcomeQueue:
                         "signal_confidence": outcome.signal_confidence,
                         "ml_score": outcome.ml_score,
                         "rule_score": outcome.rule_score,
-                        "generated_at": now,
+                        # Preserve the signal's original point-in-time.  A
+                        # queue retry/flush can happen much later and must not
+                        # rewrite the lineage to the persistence timestamp.
+                        "generated_at": (
+                            outcome.generated_at.astimezone(UTC).replace(tzinfo=None)
+                            if getattr(outcome, "generated_at", None) is not None
+                            and outcome.generated_at.tzinfo is not None
+                            else getattr(outcome, "generated_at", None)
+                        ),
                         "outcome_set_at": now,
                     },
                 )

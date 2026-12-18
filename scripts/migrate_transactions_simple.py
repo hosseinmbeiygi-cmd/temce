@@ -1,8 +1,7 @@
 #!/usr/bin/env python
 """Direct psycopg2 migration with Jalali date conversion."""
-import sqlite3
 import logging
-from datetime import datetime, date
+import sqlite3
 from pathlib import Path
 
 import psycopg2

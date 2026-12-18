@@ -183,6 +183,7 @@ class TestCacheLifecycle:
         info = small.cache_info()
         assert info["maxsize"] == 2
         assert info["currsize"] == 2
+        assert set(info["cached_symbols"]) == {"وبملت", "شستا"}
         assert info["misses"] == 4
 
         # Reloading an evicted symbol bumps the miss counter (disk reload);

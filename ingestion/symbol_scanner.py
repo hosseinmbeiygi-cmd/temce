@@ -14,11 +14,17 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
 from datetime import time as dt_time
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from core.logging import get_logger
 from core.result import Result
+from jobs.market_hours import (
+    is_market_holiday_calendar_covered,
+    is_market_holiday_calendar_verified,
+    load_market_holidays,
+)
 
 from .brs_api_client import DEFAULT_ALL_SYMBOLS_TYPE, BrsApiIngestionClient
 from .config import IngestionConfig
@@ -88,16 +94,18 @@ class MarketSession:
     def __init__(
         self,
         *,
-        open_time: str = "08:30",
-        close_time: str = "15:30",
+        open_time: str = "08:45",
+        close_time: str = "12:30",
         timezone_name: str = "Asia/Tehran",
         trading_weekdays: tuple[int, ...] = DEFAULT_TRADING_WEEKDAYS,
+        holiday_path: str | Path | None = None,
     ) -> None:
         self._tz = tehran_timezone()
         self._open = dt_time.fromisoformat(open_time)
         self._close = dt_time.fromisoformat(close_time)
         self._timezone_name = timezone_name
         self._weekdays = tuple(trading_weekdays)
+        self._holiday_path = holiday_path
 
     @classmethod
     def from_config(cls, config: IngestionConfig) -> MarketSession:
@@ -122,11 +130,24 @@ class MarketSession:
         return current.astimezone(self._tz)
 
     def is_trading_day(self, now: datetime | None = None) -> bool:
-        return self.local_now(now).weekday() in self._weekdays
+        local = self.local_now(now)
+        return local.weekday() in self._weekdays and self._calendar_allows(local)
+
+    def _calendar_allows(self, local: datetime) -> bool:
+        """Require a verified, covered Tehran calendar before polling."""
+        try:
+            if not is_market_holiday_calendar_verified(self._holiday_path):
+                return False
+            if not is_market_holiday_calendar_covered(local.date(), self._holiday_path):
+                return False
+            return local.date() not in load_market_holidays(self._holiday_path)
+        except Exception:  # noqa: BLE001 - unknown market state must close the gate
+            logger.warning("Market calendar check failed; blocking scanner gate", exc_info=True)
+            return False
 
     def in_market_hours(self, now: datetime | None = None) -> bool:
         local = self.local_now(now)
-        if local.weekday() not in self._weekdays:
+        if not self.is_trading_day(local):
             return False
         return self._open <= local.time() <= self._close
 
@@ -246,6 +267,13 @@ class AllSymbolsScanner:
             self._cadence.off_hours_seconds,
         )
         while not self._stop.is_set():
+            # Do not spend the shared BrsApi budget outside the configured
+            # Tehran trading window.  The delay alone is not sufficient: a
+            # loop restart at night would otherwise perform one immediate
+            # fetch before sleeping.
+            if not self._session.in_market_hours():
+                await self._sleep_next()
+                continue
             result = await self.scan_once()
             if result.success and result.value is not None and self._on_scan is not None:
                 try:

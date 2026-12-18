@@ -1,6 +1,8 @@
 """Test all pages for real data access."""
+import argparse
 import json
 import ssl
+import sys
 import urllib.error
 import urllib.request
 
@@ -56,14 +58,25 @@ PAGES = [
     ("/tests", "/tests", "Tests"),
 ]
 
-def test_api(url):
+
+def configure_console_encoding() -> None:
+    """Keep diagnostic output printable on Windows and CI consoles."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="replace")
+
+
+configure_console_encoding()
+
+def test_api(url, *, timeout: float = 10.0):
     """Test an API endpoint."""
     try:
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        resp = urllib.request.urlopen(req, timeout=10, context=ctx)
+        resp = urllib.request.urlopen(req, timeout=timeout, context=ctx)
         data = json.loads(resp.read())
         if isinstance(data, dict):
             success = data.get("success", True)
@@ -80,6 +93,18 @@ def test_api(url):
         return False, False, 0
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=10.0,
+        help="per-endpoint HTTP timeout in seconds (default: 10)",
+    )
+    args = parser.parse_args()
+
+    if args.timeout <= 0:
+        parser.error("--timeout must be greater than zero")
+
     print("=" * 80)
     print("REAL DATA ACCESS AUDIT")
     print("=" * 80)
@@ -87,7 +112,7 @@ if __name__ == "__main__":
     results = []
     for _page_path, api_path, desc in PAGES:
         full_api = f"{BASE_BE}{api_path}"
-        ok, success, count = test_api(full_api)
+        ok, success, count = test_api(full_api, timeout=args.timeout)
         status = "OK" if ok and success else "FAIL"
         icon = "✅" if status == "OK" else "❌"
         data_info = f"{count} records" if count > 0 else "empty"

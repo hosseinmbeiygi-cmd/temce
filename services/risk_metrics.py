@@ -196,18 +196,28 @@ class PortfolioRiskService:
     #: nothing at all rather than a confident number.
     WINDOW_DAYS = 120
 
-    def __init__(self, session: AsyncSession, thresholds: RiskThresholds | None = None) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        thresholds: RiskThresholds | None = None,
+        tenant_id: str | None = None,
+    ) -> None:
         self.session = session
         self.thresholds = thresholds or RiskThresholds()
+        self.tenant_id = tenant_id
 
     async def portfolios(self, user_id: str) -> list[dict[str, Any]]:
+        tenant_clause = " AND tenant_id = :tenant_id" if self.tenant_id else ""
+        params: dict[str, Any] = {"owner": user_id}
+        if self.tenant_id:
+            params["tenant_id"] = self.tenant_id
         rows = (
             await self.session.execute(
                 text(
                     "SELECT id, name, initial_capital, current_value, updated_at "
-                    "FROM portfolios WHERE owner = :owner ORDER BY name"
+                    f"FROM portfolios WHERE owner = :owner{tenant_clause} ORDER BY name"
                 ),
-                {"owner": user_id},
+                params,
             )
         ).fetchall()
         return [
@@ -248,9 +258,11 @@ class PortfolioRiskService:
         rows = (
             await self.session.execute(
                 text(
-                    "SELECT symbol, gregorian_date, price_close FROM brsapi_historical_daily "
-                    "WHERE symbol = ANY(:symbols) AND gregorian_date IS NOT NULL AND price_close > 0 "
-                    "ORDER BY symbol, gregorian_date"
+                    "SELECT symbol, jalali_to_gregorian(date) AS trade_day, price_close "
+                    "FROM brsapi_historical_daily "
+                    "WHERE symbol = ANY(:symbols) AND price_close > 0 "
+                    "AND jalali_to_gregorian(date) IS NOT NULL "
+                    "ORDER BY symbol, trade_day"
                 ),
                 {"symbols": list(symbols)},
             )

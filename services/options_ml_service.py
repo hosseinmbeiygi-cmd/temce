@@ -16,10 +16,9 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
-
-from core.trading_constants import TRADING_DAYS_PER_YEAR_GLOBAL
 from numpy.typing import NDArray
 
+from core.trading_constants import TRADING_DAYS_PER_YEAR_GLOBAL
 from domain.options.probability import expected_move as _analytic_move
 from domain.options.probability import max_pain_price as _aggregate_max_pain
 

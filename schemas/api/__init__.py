@@ -26,10 +26,17 @@ from schemas.api.indices import IndexListResponse, IndexRequest, IndexResponse
 from schemas.api.instruments import InstrumentCreate, InstrumentListResponse, InstrumentResponse, InstrumentUpdate
 from schemas.api.macro import MacroListResponse, MacroRequest, MacroResponse
 from schemas.api.manual_input import ManualInputRequest, ManualInputResponse
+from schemas.api.market_calculations import (
+    AdjustedBar,
+    AppliedCorporateAction,
+    MarketCalculationRequest,
+    MarketCalculationResponse,
+    MarketIndicatorRow,
+)
 from schemas.api.markets import MarketOverview, MarketSummaryResponse
 from schemas.api.metals import MetalListResponse, MetalRequest, MetalResponse
 from schemas.api.ml import MlPredictionRequest, MlPredictionResponse, MlTrainRequest, MlTrainResponse
-from schemas.api.news import NewsListResponse, NewsRequest, NewsResponse
+from schemas.api.news import NewsCreateRequest, NewsListResponse, NewsRequest, NewsResponse
 from schemas.api.options import (
     OptionListResponse,
     OptionRequest,
@@ -112,9 +119,15 @@ __all__ = [
     "MetalListResponse",
     "MlPredictionRequest",
     "MlPredictionResponse",
+    "AdjustedBar",
+    "AppliedCorporateAction",
+    "MarketCalculationRequest",
+    "MarketCalculationResponse",
+    "MarketIndicatorRow",
     "MlTrainRequest",
     "MlTrainResponse",
     "NewsRequest",
+    "NewsCreateRequest",
     "NewsResponse",
     "NewsListResponse",
     "OptionRequest",

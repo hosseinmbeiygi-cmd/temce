@@ -20,6 +20,7 @@ class ProposalModel(TimestampMixin, Base):
     __tablename__ = "proposals"
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     user_id: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
     strategy_name: Mapped[str] = mapped_column(String(100), nullable=False)
     legs: Mapped[str | None] = mapped_column(Text)  # JSON: legs of the strategy
@@ -45,6 +46,7 @@ class ProposalAuditModel(TimestampMixin, Base):
     __tablename__ = "proposal_audit"
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     proposal_id: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
     action: Mapped[str] = mapped_column(String(20), nullable=False)  # approve/reject/expire
     who: Mapped[str] = mapped_column(String(50), nullable=False)

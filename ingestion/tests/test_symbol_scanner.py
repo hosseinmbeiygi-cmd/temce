@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 
 from core.result import Result
+from ingestion.scanners.all_symbols import _is_market_open
 from ingestion.symbol_scanner import (
     AllSymbolsScanner,
     MarketSession,
@@ -46,6 +48,17 @@ class FakeClient:
 
 
 class FastSession(MarketSession):
+    def in_market_hours(self, now: datetime | None = None) -> bool:
+        return True
+
+    def next_delay(self, cadence: ScanCadence, now: datetime | None = None) -> float:
+        return 0.01
+
+
+class ClosedSession(MarketSession):
+    def in_market_hours(self, now: datetime | None = None) -> bool:
+        return False
+
     def next_delay(self, cadence: ScanCadence, now: datetime | None = None) -> float:
         return 0.01
 
@@ -56,10 +69,54 @@ def test_market_session_detects_open_hours() -> None:
     assert session.in_market_hours(WEDNESDAY_8PM) is False
 
 
+def test_market_session_uses_tehran_ingestion_window() -> None:
+    session = MarketSession()
+    assert session.in_market_hours(WEDNESDAY_10AM.replace(hour=8, minute=44)) is False
+    assert session.in_market_hours(WEDNESDAY_10AM.replace(hour=8, minute=45)) is True
+    assert session.in_market_hours(WEDNESDAY_10AM.replace(hour=12, minute=30)) is True
+    assert session.in_market_hours(WEDNESDAY_10AM.replace(hour=12, minute=31)) is False
+
+
+def test_market_session_closes_on_verified_holiday(tmp_path) -> None:
+    calendar = {
+        "verified": True,
+        "source": "test-calendar",
+        "version": "test-v1",
+        "coverage": {"from": "2026-09-01", "to": "2026-09-30"},
+        "holidays": ["2026-09-09"],
+    }
+    path = tmp_path / "market_holidays.json"
+    path.write_text(json.dumps(calendar), encoding="utf-8")
+
+    session = MarketSession(holiday_path=path)
+    assert session.in_market_hours(WEDNESDAY_10AM) is False
+
+
+def test_market_session_fails_closed_outside_calendar_coverage(tmp_path) -> None:
+    calendar = {
+        "verified": True,
+        "source": "test-calendar",
+        "version": "test-v1",
+        "coverage": {"from": "2026-09-01", "to": "2026-09-08"},
+        "holidays": [],
+    }
+    path = tmp_path / "market_holidays.json"
+    path.write_text(json.dumps(calendar), encoding="utf-8")
+
+    session = MarketSession(holiday_path=path)
+    assert session.in_market_hours(WEDNESDAY_10AM) is False
+
+
 def test_market_session_skips_weekend() -> None:
     session = MarketSession()
     assert session.is_trading_day(THURSDAY_10AM) is False
     assert session.in_market_hours(THURSDAY_10AM) is False
+
+
+def test_legacy_scan_gate_skips_thursday_and_preopen() -> None:
+    assert _is_market_open(THURSDAY_10AM) is False
+    assert _is_market_open(WEDNESDAY_10AM.replace(hour=8, minute=44)) is False
+    assert _is_market_open(WEDNESDAY_10AM.replace(hour=8, minute=45)) is True
 
 
 def test_next_delay_is_30s_in_market_hours() -> None:
@@ -77,7 +134,7 @@ def test_seconds_until_open_lands_on_saturday_open() -> None:
     session = MarketSession()
     opened = WEDNESDAY_8PM + timedelta(seconds=session.seconds_until_open(WEDNESDAY_8PM))
     assert opened.weekday() == 5  # Saturday
-    assert (opened.hour, opened.minute) == (8, 30)
+    assert (opened.hour, opened.minute) == (8, 45)
 
 
 async def test_scan_once_validates_and_counts() -> None:
@@ -122,3 +179,15 @@ async def test_run_loop_calls_on_scan_and_stops() -> None:
     assert seen
     assert client.calls >= 1
     assert scanner.scan_count == len(seen)
+
+
+async def test_run_loop_does_not_fetch_when_market_is_closed() -> None:
+    client = FakeClient(Result.ok([_row("فولاد")]))
+    scanner = AllSymbolsScanner(client, session=ClosedSession())
+    task = asyncio.create_task(scanner.run())
+    await asyncio.sleep(0.05)
+    scanner.stop()
+    await asyncio.wait_for(task, timeout=1.0)
+
+    assert client.calls == 0
+    assert scanner.scan_count == 0

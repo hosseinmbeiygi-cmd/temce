@@ -47,7 +47,10 @@ class MarketSession:
             from core.time import now_tehran
 
             current_time = now_tehran().time()
-        return time(8, 30) <= current_time < time(9, 0)
+        # Tehran's order-collection session begins at 08:45.  It is not a
+        # tradable continuous session, so callers must handle ``pre_open``
+        # explicitly and must not treat it as an execution window.
+        return time(8, 45) <= current_time < time(9, 0)
 
     def is_post_close(self, current_time: time | None = None) -> bool:
         if current_time is None:
@@ -61,7 +64,7 @@ class MarketSession:
         return day_name.strip().lower() in weekends
 
 
-PRE_OPEN = MarketSession("pre_open", time(8, 30), time(9, 0))
+PRE_OPEN = MarketSession("pre_open", time(8, 45), time(9, 0))
 CONTINUOUS = MarketSession("continuous", time(9, 0), time(12, 30))
 POST_CLOSE = MarketSession("post_close", time(12, 30), time(13, 0))
 
@@ -83,7 +86,10 @@ def get_current_session(dt: datetime | None = None) -> MarketSession:
 
 def is_market_open(dt: datetime | None = None) -> bool:
     session = get_current_session(dt)
-    return session.name in ("pre_open", "continuous")
+    # ``pre_open`` accepts/cancels orders but does not permit a confirmed
+    # execution signal.  Keep this helper execution-safe; callers that need
+    # the auction window should inspect ``get_current_session().name``.
+    return session.name == "continuous"
 
 
 def time_to_market_open(dt: datetime | None = None) -> timedelta:

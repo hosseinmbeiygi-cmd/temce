@@ -9,6 +9,7 @@
 - [نقش و جایگاه](#نقش-و-جایگاه)
 - [الگوی دو-بک‌اند](#الگوی-دو-بکاند)
 - [کلاس‌های پایه](#کلاسهای-پایه)
+- [نوشتن دسته‌ای (Bulk Upsert)](#نوشتن-دستهای-bulk-upsert)
 - [فهرست Repository ها](#فهرست-repository-ها)
 - [استفاده در Dependency Injection](#استفاده-در-dependency-injection)
 - [import های Lazy](#import-های-lazy)
@@ -71,11 +72,13 @@ class DbRepository(Generic[TDomain, TModel]):
 
     async def get(self, id: str) -> Result[TDomain]: ...
     async def save(self, entity: TDomain) -> Result[TDomain]: ...
+    async def bulk_save(self, entities: Sequence[TDomain], **options) -> Result[BulkWriteResult]: ...
     async def delete(self, id: str) -> Result[bool]: ...
     async def list(self, page=1, page_size=100) -> Result[PaginatedResult[TDomain]]: ...
 ```
 
-- `save` از `session.add + flush` استفاده می‌کند (commit در سطح session dependency).
+- `save` یک **upsert** است: روی PostgreSQL با `INSERT ... ON CONFLICT (pk) DO UPDATE` و روی SQLite/تست با `merge`؛ فیلدهایی که converter مقداردهی نکرده (مثل `created_at`) دست‌نخورده می‌مانند.
+- `bulk_save` چند موجودیت را در چند دستور multi-row می‌نویسد (بخش بعد).
 - `list` صفحه‌بندی می‌کند و `PaginatedResult` برمی‌گرداند.
 
 ### `BaseRepository` / `InMemoryRepository` — `repositories/base_repository.py`
@@ -85,6 +88,39 @@ class DbRepository(Generic[TDomain, TModel]):
 
 ---
 
+## نوشتن دسته‌ای (Bulk Upsert)
+
+برای tick/candle/quote/order-book snapshot با فرکانس بالا از `save` در حلقه استفاده نکنید. لایه Repository
+یک `INSERT ... ON CONFLICT` چندردیفی می‌سازد، ردیف‌ها را بر اساس سقف پارامترهای
+درایور تکه‌تکه می‌کند و **هیچ `LOCK TABLE`** نمی‌گیرد (PostgreSQL فقط قفل ردیف
+می‌گیرد):
+
+```python
+from repositories import BulkWriteResult, bulk_upsert
+
+# مسیر معمول: repository با session
+stats: Result[BulkWriteResult] = await quote_repo.bulk_save(
+    quotes,
+    conflict_target=("instrument_id", "date", "timeframe"),
+    batch_size=1_000,
+)
+
+# یا مستقیم روی مدل/Table برای داده‌ی خام
+await bulk_upsert(
+    session,
+    QuoteModel,
+    [{"id": "q1", "instrument_id": "i1", "date": "2026-11-30", "price_close": 105.0}],
+    conflict_target=["id"],
+)
+```
+
+- `batch_size` پیشنهادی است؛ ماژول آن را با سقف پارامتر درایور (asyncpg ~۳۲٬۷۶۷ و SQLite ۹۹۹) و عرض ردیف کوچک‌تر می‌کند.
+- `on_conflict="nothing"` برای درج idempotent و `"update"` برای به‌روزرسانی.
+- `conflict_target` باید با یک unique index واقعی بخواند. در hypertable تایم‌سری، ستون زمانِ partition باید داخل کلید باشد (مثلاً `("instrument_id", "timestamp")`).
+- `created_at` به‌صورت پیش‌فرض در `preserve_columns` است و در UPDATE بازنویسی نمی‌شود.
+- تابع خودش `commit`/`rollback` نمی‌کند؛ تراکنش مال `session_scope()` یا dependency است.
+
+---
 ## فهرست Repository ها
 
 | Repository | موجودیت | جدول | کوئری‌های ویژه |
@@ -116,8 +152,8 @@ class DbRepository(Generic[TDomain, TModel]):
 
 ```python
 async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
-    from core.database import get_session
-    async for session in get_session():
+    from core.database import session_scope
+    async with session_scope() as session:
         yield session
 
 def get_instrument_import_service(session: AsyncSession = Depends(get_db_session)):

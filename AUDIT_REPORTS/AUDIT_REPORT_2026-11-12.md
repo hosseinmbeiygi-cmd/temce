@@ -42,7 +42,7 @@
 1. `AUDIT_REPORT.md` — ۲۰۲۶-۰۸-۲۳، ۱۸ ادعای «اصلاح شد ✅»
 2. `docs/signal-pipeline-deep-diagnosis-en.md` — ۲۰۲۶-۰۹-۲۴، ادعاهای P0/P1
 3. `HIDDEN_ERRORS_REPORT.md` — ادعای ۲۳ خطای پنهان (۳ کرش بحرانی)
-4. `AUDIT_REPORTS/FULL_ANALYSIS_20261110.md` — ۲۰۲۶-۱۱-۱۰، ادعای رفع ۱۲ ایراد
+4. یافته‌های تجمیع‌شده از `FULL_ANALYSIS_20261110.md` — ۲۰۲۶-۱۱-۱۰، ادعای رفع ۱۲ ایراد؛ فایل قدیمی در `docs/TEMCE_DOCUMENTATION_CONSOLIDATED_20261213.md` ثبت و حذف شده است
 5. `AUDIT_REPORTS/MODULAR_TEMCE/` — ۳۶+ گزارش ماژولار (امنیت، داده، تست، استقرار)
 
 **روش:** جستجوی محتوایی مستقیم در کد (شماره خطReportها کهنه بودند)، تطبیق با `git log`، اجرای `ast.parse`، `python -m compileall -q` و `ruff check .`. عامل‌های تأیید کد به دلیل قطعی شبکه در میانهٔ کار از دسترس خارج شدند و تمام بررسی‌ها مستقیم با ابزار فایل/ترمینال تکمیل شد.

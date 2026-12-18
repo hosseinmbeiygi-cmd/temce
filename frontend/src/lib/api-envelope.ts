@@ -34,6 +34,8 @@ export interface ApiEnvelopeMeta {
   errorMessage: string | null;
   /** کد خطای ماشین‌خوان (`error.code`/`error.type`). */
   errorCode: string | null;
+  /** بک‌اند صریحاً این پیام را برای نمایش به کاربر نوشته است (`error.user_presentable`). */
+  errorUserPresentable: boolean;
   /** بدنهٔ خام `error` برای لاگ/عیب‌یابی. */
   errorDetail: unknown;
 }
@@ -42,7 +44,9 @@ export interface ApiEnvelopeMeta {
  * خطای «پاکت ناموفق»: HTTP 200 با `success:false`.
  *
  * پیام عمداً عمومی است — متن داخلی سرور (`error.message`) در `detail` می‌ماند
- * تا در UI لو نرود (همان قاعدهٔ C3 در `goldApi.ts`).
+ * تا در UI لو نرود (همان قاعدهٔ C3 در `goldApi.ts`)؛ مگر این‌که بک‌اند همان
+ * پیام را با `error.user_presentable: true` صریحاً برای کاربر نوشته باشد
+ * (مثل ردّهای موتور هشدار) که در این صورت پیام بک‌اند همان است.
  */
 export class ApiEnvelopeError extends Error {
   readonly code: string | null;
@@ -67,10 +71,10 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function readErrorFields(detail: unknown): { message: string | null; code: string | null } {
-  if (typeof detail === "string") return { message: detail, code: null };
+function readErrorFields(detail: unknown): { message: string | null; code: string | null; presentable: boolean } {
+  if (typeof detail === "string") return { message: detail, code: null, presentable: false };
   const obj = asRecord(detail);
-  if (!obj) return { message: null, code: null };
+  if (!obj) return { message: null, code: null, presentable: false };
   const message =
     typeof obj.message === "string"
       ? obj.message
@@ -79,7 +83,7 @@ function readErrorFields(detail: unknown): { message: string | null; code: strin
         : null;
   const code =
     typeof obj.code === "string" ? obj.code : typeof obj.type === "string" ? obj.type : null;
-  return { message, code };
+  return { message, code, presentable: obj.user_presentable === true };
 }
 
 /**
@@ -93,6 +97,7 @@ export function readEnvelopeMeta(response: unknown): ApiEnvelopeMeta {
     cacheHit: false,
     errorMessage: null,
     errorCode: null,
+    errorUserPresentable: false,
     errorDetail: null,
   };
   const obj = asRecord(response);
@@ -112,6 +117,7 @@ export function readEnvelopeMeta(response: unknown): ApiEnvelopeMeta {
     cacheHit,
     errorMessage: error.message,
     errorCode: error.code,
+    errorUserPresentable: error.presentable,
     errorDetail: obj.error ?? null,
   };
 }
@@ -136,9 +142,18 @@ export function assertSuccessEnvelope(response: unknown, endpoint = ""): void {
   const meta = readEnvelopeMeta(response);
   if (meta.success !== false) return;
   const label = endpoint || "API";
-  // متن داخلی فقط به کنسول می‌رود (قاعدهٔ C3) — نه به پیام خطای کاربر.
+  // متن داخلی سرور فقط به کنسول می‌رود (قاعدهٔ C3).
   if (typeof console !== "undefined") {
     console.warn(`[api] ${label}: پاسخ success=false`, meta.errorCode ?? meta.errorDetail ?? meta.errorMessage);
+  }
+  // استثنای قاعدهٔ C3: بک‌اند با `user_presentable: true` اعلام می‌کند این پیام
+  // عمداً برای کاربر نوشته شده (مثل ردّهای موتور هشدار) — پس همان را نشان بده.
+  if (meta.errorUserPresentable && meta.errorMessage) {
+    throw new ApiEnvelopeError(meta.errorMessage, {
+      code: meta.errorCode,
+      detail: meta.errorDetail,
+      dataAsOf: meta.dataAsOf,
+    });
   }
   const codeSuffix = meta.errorCode ? ` (${meta.errorCode})` : "";
   throw new ApiEnvelopeError(`${label}: داده در دسترس نیست${codeSuffix}`, {

@@ -16,6 +16,7 @@ class AlertChannel(StrEnum):
     WEBHOOK = "webhook"
     SLACK = "slack"
     TELEGRAM = "telegram"
+    BALE = "bale"
     CONSOLE = "console"
 
 

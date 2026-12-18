@@ -54,6 +54,9 @@ interface Commodity {
   time: string;
 }
 
+const EMPTY_COMMODITIES: Commodity[] = [];
+const EMPTY_LIVE_SYMBOLS: LiveSymbol[] = [];
+
 function fmtNum(n: number, digits = 0): string {
   if (n == null || !Number.isFinite(n)) return "—";
   return n.toLocaleString("fa-IR", { minimumFractionDigits: digits, maximumFractionDigits: digits });
@@ -95,8 +98,8 @@ export default function SearchPage() {
     refetchInterval: 30_000,
   });
 
-  const commodities = commoditiesResp ?? [];
-  const symbols: LiveSymbol[] = liveSymbolsResp?.data ?? [];
+  const commodities = commoditiesResp ?? EMPTY_COMMODITIES;
+  const symbols: LiveSymbol[] = liveSymbolsResp?.data ?? EMPTY_LIVE_SYMBOLS;
   const chainData: ChainData | undefined = chainResp?.data;
 
   const filteredSymbols = useMemo(() => {

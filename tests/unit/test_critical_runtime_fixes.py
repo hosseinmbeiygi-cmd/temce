@@ -252,7 +252,10 @@ class TestDatetimeCutoffs:
         session.execute = AsyncMock(return_value=MagicMock())
         session.execute.return_value.scalars.return_value.all.return_value = []
 
-        with patch.object(db, "async_session_factory", _patch_factory(session)):
+        with (
+            patch("jobs.market_hours.tehran_market_open_for_decision", return_value=True),
+            patch.object(db, "async_session_factory", _patch_factory(session)),
+        ):
             job = alert_jobs.EvaluateAlertsJob()
             result = await job.execute(_ctx())
 

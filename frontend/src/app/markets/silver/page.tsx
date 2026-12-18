@@ -22,6 +22,7 @@ import BacktestTab from "./components/BacktestTab";
 import MlTab from "./components/MlTab";
 import { AssistantRulesPanel } from "@/components/gold/SpecRulesCard";
 import { fa, faDateTime, faPct, fmtTr, isGoldText, isSilverText } from "./components/helpers";
+import MarketSignalGate from "@/components/MarketSignalGate";
 
 interface PriceItem {
   symbol?: string;
@@ -306,6 +307,7 @@ export default function SilverMarketPage() {
   return (
     <AppLayout title="بازار نقره" subtitle="تحلیل یکپارچه نقره، صندوق‌ها، آتی، پیش‌بینی، بک‌تست و ML — داده واقعی BrsApi">
       <div className="space-y-5">
+        <MarketSignalGate assetClass="silver" />
         <section className="rounded-3xl border border-primary-500/20 bg-gradient-to-br from-primary-950 via-card to-card p-5 text-white shadow-[var(--shadow-card-hover)] lg:p-6">
           <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
             <div>

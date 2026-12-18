@@ -66,6 +66,8 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
+    z.require_live_enabled()
+
     conn = psycopg2.connect(**z.PG_CONFIG)
     conn.autocommit = True
     try:

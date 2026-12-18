@@ -9,6 +9,7 @@ from typing import Any
 class JobResult:
     success: bool
     skipped: bool = False
+    cancelled: bool = False
     job_name: str = ""
     message: str = ""
     data: dict[str, Any] = field(default_factory=dict)
@@ -52,10 +53,24 @@ class JobResult:
             completed_at=now,
         )
 
+    @classmethod
+    def cancelled_result(cls, job_name: str = "", message: str = "Cancelled") -> JobResult:
+        now = datetime.now(UTC)
+        return cls(
+            success=False,
+            cancelled=True,
+            job_name=job_name,
+            message=message,
+            data={"status": "cancelled"},
+            started_at=now,
+            completed_at=now,
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "success": self.success,
             "skipped": self.skipped,
+            "cancelled": self.cancelled,
             "job_name": self.job_name,
             "message": self.message,
             "data": self.data,

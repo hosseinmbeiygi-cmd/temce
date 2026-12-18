@@ -15,6 +15,17 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from integrations.cache import KeyBuilder, MemoryCache, RedisClient, TTLManager
+    from integrations.cache.service import (
+        DailyConsolidationLock,
+        RateLimitDecision,
+        Redlock,
+        RedlockError,
+        RedlockHandle,
+        RedlockNode,
+        SlidingWindowRateLimiter,
+        StampedeStrategy,
+        cached,
+    )
     from integrations.filesystems import (
         LocalStorage,
         PathManager,
@@ -64,11 +75,23 @@ __all__ = [
     "QueryClient",
     "DocumentMapper",
     "AliasManager",
+    "Redlock",
+    "RedlockNode",
+    "RedlockHandle",
+    "RedlockError",
+    "DailyConsolidationLock",
+    "SlidingWindowRateLimiter",
+    "RateLimitDecision",
+    "StampedeStrategy",
+    "cached",
 ]
 
 # name -> submodule that defines it
 # NOTE: the four ``integrations.cache`` names are deprecated shims — the
-# platform's only cache is ``core.cache`` (see core/cache.py).
+# platform's only cache is ``core.cache`` (see core/cache.py). The
+# high-level service primitives (Redlock, SlidingWindowRateLimiter,
+# ``cached`` decorator) live in ``integrations.cache.service`` and are
+# the recommended public API.
 _EXPORTS: dict[str, str] = {
     "KeyBuilder": "integrations.cache",
     "MemoryCache": "integrations.cache",
@@ -96,6 +119,15 @@ _EXPORTS: dict[str, str] = {
     "QueryClient": "integrations.search",
     "DocumentMapper": "integrations.search",
     "AliasManager": "integrations.search",
+    "Redlock": "integrations.cache.service",
+    "RedlockNode": "integrations.cache.service",
+    "RedlockHandle": "integrations.cache.service",
+    "RedlockError": "integrations.cache.service",
+    "DailyConsolidationLock": "integrations.cache.service",
+    "SlidingWindowRateLimiter": "integrations.cache.service",
+    "RateLimitDecision": "integrations.cache.service",
+    "StampedeStrategy": "integrations.cache.service",
+    "cached": "integrations.cache.service",
 }
 
 

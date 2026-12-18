@@ -38,6 +38,7 @@ class GoldOptionIvHistoryModel(TimestampMixin, Base):
         primary_key=True,
         autoincrement=True,
     )
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     # Option contract code (the chain's contract_key).
     symbol: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     expiry: Mapped[str | None] = mapped_column(String(32))

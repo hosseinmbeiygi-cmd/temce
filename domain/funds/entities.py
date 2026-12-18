@@ -16,7 +16,7 @@ class Fund(BaseEntity):
     manager: str = ""
     custodian: str = ""
     currency: str = "IRR"
-    nav: float = 0.0
+    nav: float | None = 0.0
     total_units: int = 0
     unit_price: float = 0.0
     status: str = "active"
@@ -32,7 +32,7 @@ class Fund(BaseEntity):
         manager: str = "",
         custodian: str = "",
         currency: str = "IRR",
-        nav: float = 0.0,
+        nav: float | None = 0.0,
         total_units: int = 0,
         unit_price: float = 0.0,
         status: str = "active",

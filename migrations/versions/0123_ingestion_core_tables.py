@@ -11,7 +11,7 @@ Migration 0103 already assumed they existed (and silently skipped them if not).
 Tables added (all guarded with IF NOT EXISTS so a DB that had them created
 out-of-band is not broken):
   - trade_ticks          — per-tick trade events
-  - market_snapshots     — real-time snapshot rows
+  - ingestion_market_snapshots — real-time ingestion snapshot rows
   - orderbook_events     — bid/ask order-book levels
   - daily_ohlcv          — EOD OHLCV bars
   - instrument_external_ids — source → instrument mapping
@@ -59,7 +59,7 @@ def upgrade() -> None:
 
     op.execute(
         """
-        CREATE TABLE IF NOT EXISTS market_snapshots (
+        CREATE TABLE IF NOT EXISTS ingestion_market_snapshots (
             id              BIGSERIAL PRIMARY KEY,
             instrument_id   VARCHAR(50) NOT NULL REFERENCES instruments(id),
             last_price      NUMERIC(20,4),
@@ -79,12 +79,12 @@ def upgrade() -> None:
         """
     )
     op.execute(
-        "CREATE INDEX IF NOT EXISTS ix_market_snapshots_instrument "
-        "ON market_snapshots (instrument_id)"
+        "CREATE INDEX IF NOT EXISTS ix_ingestion_market_snapshots_instrument "
+        "ON ingestion_market_snapshots (instrument_id)"
     )
     op.execute(
-        "CREATE INDEX IF NOT EXISTS idx_market_snapshots_src_ts "
-        "ON market_snapshots (source_timestamp)"
+        "CREATE INDEX IF NOT EXISTS idx_ingestion_market_snapshots_src_ts "
+        "ON ingestion_market_snapshots (source_timestamp)"
     )
 
     op.execute(
@@ -174,5 +174,5 @@ def downgrade() -> None:
     op.execute("DROP TABLE IF EXISTS instrument_external_ids CASCADE")
     op.execute("DROP TABLE IF EXISTS daily_ohlcv CASCADE")
     op.execute("DROP TABLE IF EXISTS orderbook_events CASCADE")
-    op.execute("DROP TABLE IF EXISTS market_snapshots CASCADE")
+    op.execute("DROP TABLE IF EXISTS ingestion_market_snapshots CASCADE")
     op.execute("DROP TABLE IF EXISTS trade_ticks CASCADE")

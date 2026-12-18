@@ -248,9 +248,38 @@ def row_to_quote_kwargs_english(
     return kwargs
 
 
+_INT_FIELDS = {"volume", "trade_count", "ask_volume", "bid_volume"}
+_FLOAT_FIELDS = {
+    "price_close",
+    "price_open",
+    "price_high",
+    "price_low",
+    "price_last",
+    "price_change",
+    "price_change_pct",
+    "value",
+    "price_yesterday",
+    "price_first",
+    "price_max",
+    "price_min",
+    "ask_price",
+    "bid_price",
+}
+
+
 def _infer_field_type(field: str) -> str:
-    int_fields = {"volume", "trade_count", "ask_volume", "bid_volume"}
-    return "int" if field in int_fields else "float"
+    """Return the Python type bucket for a mapped quote field.
+
+    Text fields must not fall through to ``float``: a Gregorian date such as
+    ``20261130`` parsed as a float becomes ``20261130.0`` in the VARCHAR
+    ``quotes.date`` column, so the next import no longer finds the row and
+    inserts a duplicate instead of updating it.
+    """
+    if field in _INT_FIELDS:
+        return "int"
+    if field in _FLOAT_FIELDS:
+        return "float"
+    return "str"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -271,6 +300,9 @@ class QuoteImportService:
     ) -> None:
         self.quote_repo = quote_repo
         self.instrument_repo = instrument_repo
+        # AsyncSession is not safe for concurrent use. import_directory runs
+        # many file tasks; parsing stays concurrent, DB work is serialized.
+        self._db_lock = asyncio.Lock()
 
     async def import_directory(
         self,
@@ -437,44 +469,72 @@ class QuoteImportService:
 
         result["actual_symbol"] = actual_symbol
 
-        # 3. Resolve symbol → instrument_id
-        inst_result = await self.instrument_repo.get_by_symbol(actual_symbol)
-        if not inst_result.success:
-            result["errors"].append(
-                f"Symbol '{actual_symbol}' not found in instruments DB "
-                f"(from filename '{filename}')"
+        # 3+4. Resolve the instrument and upsert the whole file in one batch.
+        # The old loop issued get_by_date + save per row (two round-trips each);
+        # get_date_id_map + bulk_save needs two queries for the entire file.
+        async with self._db_lock:
+            inst_result = await self.instrument_repo.get_by_symbol(actual_symbol)
+            if not inst_result.success:
+                result["errors"].append(
+                    f"Symbol '{actual_symbol}' not found in instruments DB "
+                    f"(from filename '{filename}')"
+                )
+                return result
+            instrument = inst_result.value
+            if instrument is None:
+                result["errors"].append(f"Symbol '{actual_symbol}' not found in instruments DB")
+                return result
+
+            # Collapse duplicate dates inside one file: the previous sequential
+            # loop imported the first occurrence and updated the rest, so keep
+            # the last row (last write wins) and count the intermediate ones as
+            # updates.
+            by_date: dict[str, dict[str, Any]] = {}
+            occurrences: dict[str, int] = {}
+            for kw in kwargs_list:
+                kw["instrument_id"] = instrument.id
+                q_date = kw.get("date", "")
+                by_date[q_date] = kw
+                occurrences[q_date] = occurrences.get(q_date, 0) + 1
+
+            if not by_date:
+                return result
+
+            id_map_result = await self.quote_repo.get_date_id_map(
+                instrument.id, list(by_date)
             )
-            return result
-        instrument = inst_result.value
-        if instrument is None:
-            result["errors"].append(f"Symbol '{actual_symbol}' not found in instruments DB")
-            return result
+            if not id_map_result.success:
+                result["errors"].append(
+                    f"{actual_symbol}: could not read existing quote ids: "
+                    f"{id_map_result.error}"
+                )
+                return result
+            existing_ids = id_map_result.value or {}
 
-        # Fill in instrument_id for all rows
-        for kw in kwargs_list:
-            kw["instrument_id"] = instrument.id
-
-        # 4. Upsert each row
-        for kw in kwargs_list:
-            q_date = kw.get("date", "")
-            existing_result = await self.quote_repo.get_by_date(instrument.id, q_date)
-            existing = existing_result.value if existing_result.success else None
-
-            if existing:
-                kw["id"] = existing.id
-                kw["created_at"] = existing.created_at
-                quote = Quote(**kw)
-                save_result = await self.quote_repo.save(quote)
-                if save_result.success:
-                    result["updated"] += 1
+            quotes: list[Quote] = []
+            imported = 0
+            updated = 0
+            for q_date, kw in by_date.items():
+                was_existing = q_date in existing_ids
+                if was_existing:
+                    # Updating the known primary key preserves created_at and
+                    # avoids a second unique-index lookup.
+                    kw["id"] = existing_ids[q_date]
+                    updated += occurrences[q_date]
                 else:
-                    result["errors"].append(f"{actual_symbol} {q_date}: {save_result.error}")
+                    imported += 1
+                    updated += occurrences[q_date] - 1
+                quotes.append(Quote(**kw))
+
+            bulk_result = await self.quote_repo.bulk_save(quotes)
+            if bulk_result.success:
+                result["imported"] += imported
+                result["updated"] += updated
             else:
-                quote = Quote(**kw)
-                save_result = await self.quote_repo.save(quote)
-                if save_result.success:
-                    result["imported"] += 1
-                else:
-                    result["errors"].append(f"{actual_symbol} {q_date}: {save_result.error}")
+                # The batch is atomic: a failure means none of these rows were
+                # written, so the per-file counters stay at zero.
+                result["errors"].append(
+                    f"{actual_symbol}: bulk upsert failed: {bulk_result.error}"
+                )
 
         return result

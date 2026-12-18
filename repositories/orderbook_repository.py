@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+from collections.abc import Sequence
+from typing import Literal
 
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,6 +12,7 @@ from core.result import PaginatedResult, Result
 from domain.orderbook.entities import OrderBookSnapshot
 from models.orderbook import OrderbookModel
 from repositories.base_repository import InMemoryRepository
+from repositories.bulk import BulkWriteResult
 from repositories.db_base import DbRepository
 
 OrderBookSnapshotList = list[OrderBookSnapshot]
@@ -29,6 +32,44 @@ class OrderBookRepository:
         if self._db:
             return await self._db.save(entity)
         return await self._mem.save(entity)
+
+    async def bulk_save(
+        self,
+        entities: Sequence[OrderBookSnapshot],
+        *,
+        conflict_target: Sequence[str] | None = None,
+        update_columns: Sequence[str] | None = None,
+        preserve_columns: Sequence[str] = ("created_at",),
+        batch_size: int | None = None,
+        on_conflict: Literal["update", "nothing"] = "update",
+    ) -> Result[BulkWriteResult]:
+        """Insert or upsert many order-book snapshots in batches.
+
+        Snapshot capture writes the same JSON payload shape for every row,
+        so multi-row ``ON CONFLICT`` avoids one round-trip per snapshot.
+        ``conflict_target`` defaults to the primary key; pass the natural
+        key when the table has a matching unique index.
+        """
+        if self._db:
+            return await self._db.bulk_save(
+                entities,
+                conflict_target=conflict_target,
+                update_columns=update_columns,
+                preserve_columns=preserve_columns,
+                batch_size=batch_size,
+                on_conflict=on_conflict,
+            )
+        for entity in entities:
+            self._mem._store[entity.id] = entity
+        written = len({entity.id for entity in entities})
+        return Result.ok(
+            BulkWriteResult(
+                attempted=written,
+                written=written,
+                chunks=0 if not entities else 1,
+                deduplicated=len(entities) - written,
+            )
+        )
 
     async def delete(self, id: str) -> Result[bool]:
         if self._db:

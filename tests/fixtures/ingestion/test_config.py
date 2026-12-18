@@ -18,6 +18,8 @@ class TestIngestionConfig:
     def test_market_hours_enabled_by_default(self) -> None:
         config = IngestionConfig()
         assert config.market_hours_enabled is True
+        assert config.market_open == "08:45"
+        assert config.market_close == "12:30"
 
     def test_dedup_window_default(self) -> None:
         config = IngestionConfig()

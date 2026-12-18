@@ -15,6 +15,7 @@ class CodalAuditSummaryModel(Base):
     __tablename__ = "codal_audit_summary"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbol: Mapped[str] = mapped_column(String(50), unique=True, index=True)
     company_name: Mapped[str | None] = mapped_column(String(200))
     report_type: Mapped[str | None] = mapped_column(String(20))

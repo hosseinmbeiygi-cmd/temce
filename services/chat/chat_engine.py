@@ -59,7 +59,9 @@ class ChatEngine:
         portfolio_service: Any = None,
         brsapi_service: Any = None,
         brsapi_key: str | None = None,
+        tenant_id: str | None = None,
     ):
+        self._tenant_id = tenant_id
         # ── Level 7: Intent Classification ──
         self._intent_clf = IntentClassifier()
         texts, intents = zip(*DEFAULT_TRAINING_DATA, strict=False) if DEFAULT_TRAINING_DATA else ([], [])
@@ -78,7 +80,7 @@ class ChatEngine:
         self._sentiment = SentimentAnalyzer()
 
         # ── Level 15: Personalization ──
-        self._profile_store = ProfileStore()
+        self._profile_store = ProfileStore(tenant_id=tenant_id)
         self._personalizer = Personalizer(store=self._profile_store)
 
         # ── Level 16: News ──
@@ -97,7 +99,7 @@ class ChatEngine:
         )
 
         # ── Level 19: Learning ──
-        self._learning = LearningEngine()
+        self._learning = LearningEngine(tenant_id=tenant_id)
 
         # ── External services ──
         self._stock_assistant = stock_assistant

@@ -89,7 +89,7 @@ export default function MarketOverview() {
 
       <div className="mt-2.5 grid grid-cols-2 gap-2.5">
         <MiniMetric label="حجم معاملات" value={live?.volumeM != null ? `${fmtInt(live.volumeM)} م` : "—"} hint="میلیون سهم" />
-        <MiniMetric label="نسبت P/E بازار" value="—" hint="منبع داده متصل نیست" />
+        <MiniMetric label="نسبت P/E بازار" value="—" hint="در دسترس نیست" />
       </div>
 
       {tradeValueB != null && (

@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 
 from sqlalchemy import desc, select
+from sqlalchemy import func as sa_func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.result import PaginatedResult, Result
@@ -17,10 +18,19 @@ BacktestRunList = list[BacktestRun]
 BacktestTradeList = list[BacktestTrade]
 
 class BacktestRepository:
-    def __init__(self, session: AsyncSession | None = None) -> None:
+    def __init__(
+        self,
+        session: AsyncSession | None = None,
+        owner_id: str | None = None,
+        tenant_id: str | None = None,
+    ) -> None:
         self._session = session
+        self._owner_id = owner_id
+        self._tenant_id = tenant_id
         self._mem: InMemoryRepository[BacktestRun] = InMemoryRepository(BacktestRun)
-        self._db: _BacktestDbRepo | None = None if not session else _BacktestDbRepo(session)
+        self._db: _BacktestDbRepo | None = None if not session else _BacktestDbRepo(
+            session, owner_id=owner_id, tenant_id=tenant_id
+        )
 
     async def get(self, id: str) -> Result[BacktestRun]:
         if self._db:
@@ -73,14 +83,65 @@ class BacktestRepository:
 class _BacktestDbRepo(DbRepository[BacktestRun, BacktestRunModel]):
     model_class = BacktestRunModel
 
+    def __init__(
+        self,
+        session: AsyncSession,
+        owner_id: str | None = None,
+        tenant_id: str | None = None,
+    ) -> None:
+        super().__init__(session)
+        self.owner_id = owner_id
+        self.tenant_id = tenant_id
+
+    def _scope(self, statement):
+        if self.owner_id is not None:
+            statement = statement.where(BacktestRunModel.created_by == self.owner_id)
+        if self.tenant_id is not None:
+            statement = statement.where(BacktestRunModel.tenant_id == self.tenant_id)
+        return statement
+
+    async def get(self, id: str) -> Result[BacktestRun]:
+        stmt = self._scope(select(BacktestRunModel).where(BacktestRunModel.id == id))
+        result = await self.session.execute(stmt)
+        row = result.scalar_one_or_none()
+        if row is None:
+            return Result.fail(f"BacktestRunModel {id} not found")
+        return Result.ok(self._to_domain(row))
+
+    async def list(self, page: int = 1, page_size: int = 100) -> Result[PaginatedResult[BacktestRun]]:
+        base = self._scope(select(BacktestRunModel))
+        count_result = await self.session.execute(
+            select(sa_func.count()).select_from(base.subquery())
+        )
+        total = count_result.scalar() or 0
+        result = await self.session.execute(
+            base.order_by(desc(BacktestRunModel.created_at))
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        rows = result.scalars().all()
+        return Result.ok(
+            PaginatedResult(
+                items=[self._to_domain(row) for row in rows],
+                total=total,
+                page=page,
+                page_size=page_size,
+                total_pages=max(1, (total + page_size - 1) // page_size),
+            )
+        )
+
     async def get_by_status(self, status: str) -> Result[BacktestRunList]:
-        stmt = select(BacktestRunModel).where(BacktestRunModel.status == status).order_by(desc(BacktestRunModel.created_at))
+        stmt = self._scope(
+            select(BacktestRunModel).where(BacktestRunModel.status == status)
+        ).order_by(desc(BacktestRunModel.created_at))
         result = await self.session.execute(stmt)
         rows = result.scalars().all()
         return Result.ok([self._to_domain(r) for r in rows])
 
     async def get_by_strategy(self, strategy_name: str) -> Result[BacktestRunList]:
-        stmt = select(BacktestRunModel).where(BacktestRunModel.strategy_type == strategy_name).order_by(desc(BacktestRunModel.created_at))
+        stmt = self._scope(
+            select(BacktestRunModel).where(BacktestRunModel.strategy_type == strategy_name)
+        ).order_by(desc(BacktestRunModel.created_at))
         result = await self.session.execute(stmt)
         rows = result.scalars().all()
         return Result.ok([self._to_domain(r) for r in rows])
@@ -107,7 +168,10 @@ class _BacktestDbRepo(DbRepository[BacktestRun, BacktestRunModel]):
         return Result.ok(self._trade_to_domain(orm))
 
     async def get_trades_by_run(self, run_id: str) -> Result[BacktestTradeList]:
-        stmt = select(BacktestTradeModel).where(BacktestTradeModel.run_id == run_id).order_by(BacktestTradeModel.entry_date)
+        owned_run = self._scope(select(BacktestRunModel.id).where(BacktestRunModel.id == run_id))
+        stmt = select(BacktestTradeModel).where(
+            BacktestTradeModel.run_id.in_(owned_run)
+        ).order_by(BacktestTradeModel.entry_date)
         result = await self.session.execute(stmt)
         rows = result.scalars().all()
         return Result.ok([self._trade_to_domain(r) for r in rows])
@@ -115,7 +179,7 @@ class _BacktestDbRepo(DbRepository[BacktestRun, BacktestRunModel]):
     async def count(self) -> int:
         from sqlalchemy import func as sa_func
 
-        stmt = select(sa_func.count()).select_from(BacktestRunModel)
+        stmt = select(sa_func.count()).select_from(self._scope(select(BacktestRunModel)).subquery())
         result = await self.session.execute(stmt)
         return result.scalar() or 0
 
@@ -175,6 +239,7 @@ class _BacktestDbRepo(DbRepository[BacktestRun, BacktestRunModel]):
             total_pnl=0.0,
             total_return_pct=orm.total_return_pct or 0.0,
             status=orm.status or "draft",
+            created_by=orm.created_by,
             extra=extra,
             created_at=orm.created_at,
             # The table has no updated_at column (TimestampMixin defines only
@@ -199,5 +264,7 @@ class _BacktestDbRepo(DbRepository[BacktestRun, BacktestRunModel]):
             current_value=domain.current_capital or None,
             total_return_pct=domain.total_return_pct or None,
             metrics=metrics_json,
+            created_by=domain.created_by,
+            tenant_id=self.tenant_id,
             created_at=domain.created_at,
         )

@@ -27,6 +27,11 @@ class BacktestReportBuilder:
             "total_trades": data_in.get("total_trades", 0),
             "win_rate": data_in.get("win_rate", 0),
             "metrics": data_in.get("metrics", {}),
+            "run_id": data_in.get("run_id", data_in.get("id", "")),
+            "status": data_in.get("status", ""),
+            "symbols": data_in.get("symbols", []),
+            "equity_curve": data_in.get("equity_curve", []),
+            "trades": data_in.get("trades", []),
             "completed_at": str(data_in.get("completed_at", "")),
         }
         return Result.ok(data)

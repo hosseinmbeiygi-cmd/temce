@@ -5,6 +5,7 @@ from typing import Any
 from core.config import settings
 from core.result import Result
 from providers.base.http_client import HttpClient
+from providers.tsetmc.governance import TSETMC_PUBLIC_PROVIDER_KEY, TSETMC_PUBLIC_SPEC
 
 
 class TsetmcClient(HttpClient):
@@ -12,6 +13,9 @@ class TsetmcClient(HttpClient):
         super().__init__(
             base_url=settings.tsetmc_base_url,
             timeout=settings.provider_default_timeout,
+            max_retries=0,
+            provider_key=TSETMC_PUBLIC_PROVIDER_KEY,
+            provider_rate_limit_spec=TSETMC_PUBLIC_SPEC,
         )
 
     async def get_instruments(self) -> Result[Any]:

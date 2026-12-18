@@ -28,6 +28,7 @@ class Portfolio(BaseEntity):
         id: str,
         name: str,
         owner_id: str = "",
+        tenant_id: str | None = None,
         description: str = "",
         initial_capital: float = 0.0,
         current_capital: float = 0.0,
@@ -45,6 +46,7 @@ class Portfolio(BaseEntity):
         super().__init__(id, created_at, updated_at)
         self.name = name
         self.owner_id = owner_id
+        self.tenant_id = tenant_id
         self.description = description
         self.initial_capital = initial_capital
         self.current_capital = current_capital

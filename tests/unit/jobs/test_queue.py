@@ -111,6 +111,29 @@ def _decode(raw: str) -> dict:
     return json.loads(raw)
 
 
+@pytest.mark.asyncio
+async def test_stream_publisher_preserves_occurrence_key():
+    from unittest.mock import AsyncMock
+
+    client = AsyncMock()
+    publisher = JobQueuePublisher(redis_client=client, queue_name="test:jobs", token="fixture")
+    job_id = await publisher.publish("EvaluateAlertsJob", occurrence_id="scheduled_01")
+    assert job_id == "scheduled_01"
+    name, fields = client.xadd.await_args.args
+    assert name == "test:jobs:stream"
+    assert _decode(fields["payload"])["job_id"] == job_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", ["[]", "null", '{"job_name":"Sync","attempt":"bad"}'])
+async def test_invalid_queue_envelopes_are_counted_without_dispatch(raw):
+    dispatcher = FakeDispatcher()
+    consumer = JobQueueConsumer(redis_client=FakeRedis(), token="", dispatcher=dispatcher)
+    assert await consumer._handle_message(raw)
+    assert consumer.failed == 1
+    assert dispatcher.calls == []
+
+
 # ── RedisJobLock ─────────────────────────────────────────────────────────
 
 

@@ -51,6 +51,7 @@ class DecisionResult(TimestampMixin, Base):
     __tablename__ = "decision_results"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbol: Mapped[str] = mapped_column(String(20), nullable=False, index=True, comment="نماد بورسی")
     run_id: Mapped[str] = mapped_column(String(50), nullable=False, index=True, comment="شناسه اجرا")
     model_version: Mapped[str] = mapped_column(String(50), nullable=False, comment="نسخه مدل")

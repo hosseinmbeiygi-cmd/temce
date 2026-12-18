@@ -113,6 +113,10 @@ def build(ctx: dict[str, Any]) -> dict[str, Any]:
     if identity.get("category") == "option":
         return done("restricted", "افزودن قرارداد اختیار به هشدارها مجوز توصیهٔ معاملهٔ اختیار نیست؛ این قابلیت تأیید جداگانه می‌خواهد.")
 
+    if ctx.get("data_gap_suspended"):
+        reason = str(ctx.get("data_gap_reason") or "ترمیم شکاف دادهٔ بازار هنوز تکمیل نشده است")
+        return done("insufficient_data", f"صدور سیگنال تا پایان ترمیم داده معلق است: {reason}")
+
     purpose = "position" if position else "new_entry"
     gaps = _coverage_gaps(coverage, purpose)
     if m is None or gaps:

@@ -28,9 +28,41 @@ from domain.instruments.symbol_catalog import DEFAULT_SYMBOLS  # noqa: F401 — 
 class WatchlistService:
     """Persistent watchlist backed by PostgreSQL + AllSymbols snapshots."""
 
-    def __init__(self, session: Any = None, brsapi: Any = None) -> None:
+    def __init__(
+        self,
+        session: Any = None,
+        brsapi: Any = None,
+        *,
+        user_id: str | None = None,
+        tenant_id: str | None = None,
+    ) -> None:
         self._session = session
         self._brsapi = brsapi
+        self.user_id = str(user_id).strip() if user_id and str(user_id).strip() else None
+        self.tenant_id = str(tenant_id).strip() if tenant_id and str(tenant_id).strip() else None
+
+    def _effective_user_id(self, user_id: str | None) -> str | None:
+        return str(user_id).strip() if user_id and str(user_id).strip() else self.user_id
+
+    def _scope_sql(self, *, user_column: str = "user_id") -> tuple[str, dict[str, str]]:
+        """Return a fail-closed owner scope for raw SQL watchlist operations."""
+        params: dict[str, str] = {}
+        user_id = self.user_id
+        if user_id:
+            params["u"] = user_id
+        tenant_clause = ""
+        if self.tenant_id:
+            params["t"] = self.tenant_id
+            tenant_clause = " AND tenant_id = :t"
+        return f"{user_column} = :u{tenant_clause}", params
+
+    def _dialect_name(self) -> str:
+        """Return the bound SQL dialect, defaulting to PostgreSQL for fakes."""
+        try:
+            bind = self._session.get_bind()
+        except (AttributeError, TypeError):
+            return "postgresql"
+        return str(getattr(getattr(bind, "dialect", None), "name", "postgresql"))
 
     # ── Table helpers ──────────────────────────────
 
@@ -55,8 +87,9 @@ class WatchlistService:
                 note TEXT DEFAULT '',
                 sort_order INTEGER DEFAULT 0,
                 user_id VARCHAR(100),
+                tenant_id VARCHAR(50),
                 created_at TIMESTAMP DEFAULT NOW(),
-                UNIQUE (user_id, symbol)
+                UNIQUE (tenant_id, user_id, symbol)
             )
             """
         else:
@@ -68,8 +101,9 @@ class WatchlistService:
                 note TEXT DEFAULT '',
                 sort_order INTEGER DEFAULT 0,
                 user_id VARCHAR(100),
+                tenant_id VARCHAR(50),
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE (user_id, symbol)
+                UNIQUE (tenant_id, user_id, symbol)
             )
             """
         await self._session.execute(text(ddl))
@@ -77,14 +111,22 @@ class WatchlistService:
             await self._session.execute(
                 text("ALTER TABLE watchlist ADD COLUMN IF NOT EXISTS user_id VARCHAR(100)")
             )
+            await self._session.execute(
+                text("ALTER TABLE watchlist ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(50)")
+            )
         await self._session.commit()
 
     async def _ensure_defaults(self, user_id: str) -> None:
         """Seed default popular symbols if this user's watchlist is empty."""
         from core.database import text
 
+        params: dict[str, str] = {"u": user_id}
+        tenant_clause = ""
+        if self.tenant_id:
+            params["t"] = self.tenant_id
+            tenant_clause = " AND tenant_id = :t"
         count_result = await self._session.execute(
-            text("SELECT COUNT(*) FROM watchlist WHERE user_id = :u"), {"u": user_id}
+            text(f"SELECT COUNT(*) FROM watchlist WHERE user_id = :u{tenant_clause}"), params
         )
         count = count_result.scalar() or 0
         if count > 0:
@@ -95,10 +137,10 @@ class WatchlistService:
             try:
                 await self._session.execute(
                     text(
-                        "INSERT INTO watchlist (symbol, name, note, sort_order, user_id) "
-                        "VALUES (:s, '', '', :o, :u) ON CONFLICT (user_id, symbol) DO NOTHING"
+                        "INSERT INTO watchlist (symbol, name, note, sort_order, user_id, tenant_id) "
+                        "VALUES (:s, '', '', :o, :u, :t) ON CONFLICT DO NOTHING"
                     ),
-                    {"s": sym, "o": i + 1, "u": user_id},
+                    {"s": sym, "o": i + 1, "u": user_id, "t": self.tenant_id},
                 )
             except Exception:
                 logger.debug("Failed to seed default symbol %s", sym)
@@ -115,63 +157,25 @@ class WatchlistService:
             return {}
 
         cutoff = datetime.now(UTC) - timedelta(minutes=_SNAPSHOT_CUTOFF_MINUTES)
+        dialect = self._dialect_name()
         try:
-            result = await self._session.execute(
-                text("""
-                SELECT DISTINCT ON (s.symbol)
-                    s.symbol,
-                    s.name,
-                    s.price_last,
-                    s.price_last_change_pct,
-                    s.price_yesterday,
-                    s.trade_volume,
-                    s.trade_value,
-                    s.trade_count,
-                    s.eps,
-                    s.pe_ratio,
-                    s.sector,
-                    d.price_lowest_allowed,
-                    d.price_highest_allowed,
-                    d.free_float_pct,
-                    d.group_pe_ratio,
-                    d.ps_ratio,
-                    d.state,
-                    s.buy_real_volume,
-                    s.buy_legal_volume,
-                    s.sell_real_volume,
-                    s.sell_legal_volume,
-                    s.time
-                FROM brsapi_symbol_snapshots s
-                LEFT JOIN brsapi_symbol_details d
-                    ON s.ins_id = d.ins_id
-                    OR (s.ins_id IS NULL AND s.symbol = d.symbol)
-                WHERE s.symbol IS NOT NULL AND s.symbol != ''
-                  AND s.fetched_at >= :cutoff
-                ORDER BY s.symbol, s.fetched_at DESC
-            """),
-                {"cutoff": cutoff},
+            query = (
+                self._sqlite_enriched_query()
+                if dialect == "sqlite"
+                else self._postgres_enriched_query()
             )
+            result = await self._session.execute(text(query), {"cutoff": cutoff})
             rows = result.fetchall()
         except Exception:
             # Fallback: snapshot-only query without JOIN
             logger.warning("Enriched JOIN failed — falling back to snapshots only", exc_info=True)
             try:
-                result = await self._session.execute(
-                    text("""
-                    SELECT DISTINCT ON (symbol)
-                        symbol, name, price_last, price_last_change_pct,
-                        price_yesterday, trade_volume, trade_value, trade_count,
-                        eps, pe_ratio, sector,
-                        NULL, NULL, NULL, NULL, NULL, NULL,
-                        buy_real_volume, buy_legal_volume,
-                        sell_real_volume, sell_legal_volume, time
-                    FROM brsapi_symbol_snapshots
-                    WHERE symbol IS NOT NULL AND symbol != ''
-                      AND fetched_at >= :cutoff
-                    ORDER BY symbol, fetched_at DESC
-                """),
-                    {"cutoff": cutoff},
+                query = (
+                    self._sqlite_snapshot_only_query()
+                    if dialect == "sqlite"
+                    else self._postgres_snapshot_only_query()
                 )
+                result = await self._session.execute(text(query), {"cutoff": cutoff})
                 rows = result.fetchall()
             except Exception:
                 logger.exception("Failed to load symbols for watchlist enrichment")
@@ -208,19 +212,129 @@ class WatchlistService:
             }
         return symbols_map
 
+    @staticmethod
+    def _postgres_enriched_query() -> str:
+        return """
+                SELECT DISTINCT ON (s.symbol)
+                    s.symbol,
+                    s.name,
+                    s.price_last,
+                    s.price_last_change_pct,
+                    s.price_yesterday,
+                    s.trade_volume,
+                    s.trade_value,
+                    s.trade_count,
+                    s.eps,
+                    s.pe_ratio,
+                    s.sector,
+                    d.price_lowest_allowed,
+                    d.price_highest_allowed,
+                    d.free_float_pct,
+                    d.group_pe_ratio,
+                    d.ps_ratio,
+                    d.state,
+                    s.buy_real_volume,
+                    s.buy_legal_volume,
+                    s.sell_real_volume,
+                    s.sell_legal_volume,
+                    s.time
+                FROM brsapi_symbol_snapshots s
+                LEFT JOIN brsapi_symbol_details d
+                    ON s.ins_id = d.ins_id
+                    OR (s.ins_id IS NULL AND s.symbol = d.symbol)
+                WHERE s.symbol IS NOT NULL AND s.symbol != ''
+                  AND s.fetched_at >= :cutoff
+                ORDER BY s.symbol, s.fetched_at DESC, s.id DESC
+            """
+
+    @staticmethod
+    def _sqlite_enriched_query() -> str:
+        return """
+                WITH latest AS (
+                    SELECT s.*,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY s.symbol
+                               ORDER BY s.fetched_at DESC, s.id DESC
+                           ) AS rn
+                    FROM brsapi_symbol_snapshots s
+                    WHERE s.symbol IS NOT NULL AND s.symbol != ''
+                      AND s.fetched_at >= :cutoff
+                )
+                SELECT s.symbol, s.name, s.price_last, s.price_last_change_pct,
+                       s.price_yesterday, s.trade_volume, s.trade_value,
+                       s.trade_count, s.eps, s.pe_ratio, s.sector,
+                       d.price_lowest_allowed, d.price_highest_allowed,
+                       d.free_float_pct, d.group_pe_ratio, d.ps_ratio, d.state,
+                       s.buy_real_volume, s.buy_legal_volume,
+                       s.sell_real_volume, s.sell_legal_volume, s.time
+                FROM latest s
+                LEFT JOIN brsapi_symbol_details d
+                    ON s.ins_id = d.ins_id
+                    OR (s.ins_id IS NULL AND s.symbol = d.symbol)
+                WHERE s.rn = 1
+            """
+
+    @staticmethod
+    def _postgres_snapshot_only_query() -> str:
+        return """
+                    SELECT DISTINCT ON (symbol)
+                        symbol, name, price_last, price_last_change_pct,
+                        price_yesterday, trade_volume, trade_value, trade_count,
+                        eps, pe_ratio, sector,
+                        NULL, NULL, NULL, NULL, NULL, NULL,
+                        buy_real_volume, buy_legal_volume,
+                        sell_real_volume, sell_legal_volume, time
+                    FROM brsapi_symbol_snapshots
+                    WHERE symbol IS NOT NULL AND symbol != ''
+                      AND fetched_at >= :cutoff
+                    ORDER BY symbol, fetched_at DESC, id DESC
+                """
+
+    @staticmethod
+    def _sqlite_snapshot_only_query() -> str:
+        return """
+                    WITH latest AS (
+                        SELECT s.*,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY s.symbol
+                                   ORDER BY s.fetched_at DESC, s.id DESC
+                               ) AS rn
+                        FROM brsapi_symbol_snapshots s
+                        WHERE s.symbol IS NOT NULL AND s.symbol != ''
+                          AND s.fetched_at >= :cutoff
+                    )
+                    SELECT symbol, name, price_last, price_last_change_pct,
+                           price_yesterday, trade_volume, trade_value, trade_count,
+                           eps, pe_ratio, sector,
+                           NULL, NULL, NULL, NULL, NULL, NULL,
+                           buy_real_volume, buy_legal_volume,
+                           sell_real_volume, sell_legal_volume, time
+                    FROM latest
+                    WHERE rn = 1
+                """
+
     # ── CRUD ───────────────────────────────────────
 
     async def list_items(self, *, user_id: str | None = None) -> Result[list[dict[str, Any]]]:
         """List the caller's symbols. ``user_id=None`` matches nothing (fail-closed)."""
         from core.database import text
 
+        effective_user_id = self._effective_user_id(user_id)
+        # Keep the historical SQL path for callers that omit an owner. In a
+        # real database ``user_id = NULL`` is fail-closed; the compatibility
+        # path also lets query-focused tests exercise the enrichment query.
+        params: dict[str, Any] = {"u": effective_user_id}
+        tenant_clause = ""
+        if self.tenant_id:
+            params["t"] = self.tenant_id
+            tenant_clause = " AND tenant_id = :t"
         try:
             result = await self._session.execute(
                 text(
                     "SELECT symbol, name, note, sort_order FROM watchlist "
-                    "WHERE user_id = :u ORDER BY sort_order"
+                    f"WHERE user_id = :u{tenant_clause} ORDER BY sort_order"
                 ),
-                {"u": user_id},
+                params,
             )
             rows = result.fetchall()
         except Exception:
@@ -266,7 +380,8 @@ class WatchlistService:
         from core.database import text
 
         await self._ensure_table()
-        if not user_id:
+        effective_user_id = self._effective_user_id(user_id)
+        if not effective_user_id:
             return Result.fail("شناسه کاربر مشخص نیست")
         symbol = symbol.strip().upper() if symbol.strip().isascii() else symbol.strip()
 
@@ -274,17 +389,21 @@ class WatchlistService:
             return Result.fail("نماد نامعتبر است")
 
         # Check duplicate within this user's list only
+        params: dict[str, Any] = {"s": symbol, "u": effective_user_id}
+        tenant_clause = ""
+        if self.tenant_id:
+            params["t"] = self.tenant_id
+            tenant_clause = " AND tenant_id = :t"
         existing = await self._session.execute(
-            text("SELECT 1 FROM watchlist WHERE symbol = :s AND user_id = :u"),
-            {"s": symbol, "u": user_id},
+            text(f"SELECT 1 FROM watchlist WHERE symbol = :s AND user_id = :u{tenant_clause}"), params
         )
         if existing.first():
             return Result.fail(f"نماد {symbol} قبلاً در لیست وجود دارد")
 
         # Get max order within this user's list
         max_row = await self._session.execute(
-            text("SELECT COALESCE(MAX(sort_order), 0) FROM watchlist WHERE user_id = :u"),
-            {"u": user_id},
+            text(f"SELECT COALESCE(MAX(sort_order), 0) FROM watchlist WHERE user_id = :u{tenant_clause}"),
+            {key: value for key, value in params.items() if key != "s"},
         )
         max_order = max_row.scalar() or 0
 
@@ -292,13 +411,31 @@ class WatchlistService:
         if not name:
             name = await self._resolve_symbol_name(symbol)
 
-        await self._session.execute(
-            text(
-                "INSERT INTO watchlist (symbol, name, note, sort_order, user_id) "
-                "VALUES (:s, :n, :note, :o, :u)"
-            ),
-            {"s": symbol, "n": name, "note": note, "o": max_order + 1, "u": user_id},
-        )
+        if self.tenant_id:
+            await self._session.execute(
+                text(
+                    "INSERT INTO watchlist (symbol, name, note, sort_order, user_id, tenant_id) "
+                    "VALUES (:s, :n, :note, :o, :u, :t)"
+                ),
+                {
+                    "s": symbol,
+                    "n": name,
+                    "note": note,
+                    "o": max_order + 1,
+                    "u": effective_user_id,
+                    "t": self.tenant_id,
+                },
+            )
+        else:
+            # Keep compatibility with pre-0176 test/legacy schemas. New
+            # tenant-aware deployments use the migration-owned tenant column.
+            await self._session.execute(
+                text(
+                    "INSERT INTO watchlist (symbol, name, note, sort_order, user_id) "
+                    "VALUES (:s, :n, :note, :o, :u)"
+                ),
+                {"s": symbol, "n": name, "note": note, "o": max_order + 1, "u": effective_user_id},
+            )
         await self._session.commit()
 
         return Result.ok({"symbol": symbol, "name": name, "order": max_order + 1})
@@ -375,11 +512,17 @@ class WatchlistService:
         from core.database import text
 
         await self._ensure_table()
-        if not user_id:
+        effective_user_id = self._effective_user_id(user_id)
+        if not effective_user_id:
             return Result.fail("شناسه کاربر مشخص نیست")
+        params: dict[str, Any] = {"s": symbol, "u": effective_user_id}
+        tenant_clause = ""
+        if self.tenant_id:
+            params["t"] = self.tenant_id
+            tenant_clause = " AND tenant_id = :t"
         result = await self._session.execute(
-            text("DELETE FROM watchlist WHERE symbol = :s AND user_id = :u"),
-            {"s": symbol, "u": user_id},
+            text(f"DELETE FROM watchlist WHERE symbol = :s AND user_id = :u{tenant_clause}"),
+            params,
         )
         await self._session.commit()
         if result.rowcount > 0:

@@ -169,7 +169,7 @@ class VolatilityAnalyzer:
                 iv_data.append({
                     "strike": opt["strike"],
                     "type": opt.get("type", "call"),
-                    "iv": round(iv * 100, 1),
+                    "iv": round(float(iv) * 100, 1),
                     "moneyness": round(stock_price / opt["strike"], 3),
                 })
 

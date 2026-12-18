@@ -68,8 +68,8 @@ def test_trend_no_pattern():
 
 
 def test_spike_detected():
-    """spike > 5% در 3 روز."""
-    prices = [100, 100, 100, 106, 110]  # +10% در 3 روز
+    """spike > 10٪ در 3 روز (SPIKE_3D_THRESHOLD_PCT=10.0, strict >)."""
+    prices = [100, 100, 100, 106, 112]  # +12٪ در 3 روز
     p = _detect_spike(prices)
     assert p is not None
     assert p.pattern_type == "spike_crash"

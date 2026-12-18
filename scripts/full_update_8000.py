@@ -1,13 +1,13 @@
 #!/usr/bin/env python
 """
-Full Update with 8000 request cap.
+ Full Update with a provider-safe request cap.
 
 Updates all tables respecting BrsApiBudgetGovernor daily limit.
 Prioritizes real-time tables first, then backfills in chunks.
 
 Usage:
-    python scripts/full_update_8000.py              # 8000 limit
-    python scripts/full_update_8000.py --limit 3000 # custom limit
+    python scripts/full_update_8000.py              # configured free-tier limit
+    python scripts/full_update_8000.py --limit 1000 # custom limit
     python scripts/full_update_8000.py --dry-run    # plan only
 """
 
@@ -17,6 +17,7 @@ import time
 
 from brsapi.budget import get_budget_governor
 from brsapi.jobs.registry import BRsAPI_SYNC_JOBS, BrsApiJobRegistry
+from brsapi.rate_limiter import DEFAULT_GLOBAL_DAILY_LIMIT
 from core.time import now_utc
 
 # Priority order: real-time first, then daily backfills
@@ -65,7 +66,7 @@ ESTIMATED_COST = {
     "brsapi_ime_physical": 1,
 }
 
-# Chunk sizes that fit within 8000 budget
+# Chunk sizes that fit within the configured provider budget
 CHUNK_SIZES = {
     "brsapi_candlesticks_all": 400,  # 400*3=1200 reqs
     "brsapi_shareholders_all": 400,  # 400 reqs
@@ -75,7 +76,17 @@ CHUNK_SIZES = {
 }
 
 
-async def run_full_update(limit: int = 8000, dry_run: bool = False):
+def validate_run_limit(limit: int, *, daily_limit: int = DEFAULT_GLOBAL_DAILY_LIMIT) -> int:
+    """Reject a per-run cap above the shared provider daily ceiling."""
+    if limit < 1:
+        raise ValueError("limit must be positive")
+    if limit > daily_limit:
+        raise ValueError(f"limit cannot exceed the configured daily limit ({daily_limit})")
+    return limit
+
+
+async def run_full_update(limit: int = DEFAULT_GLOBAL_DAILY_LIMIT, dry_run: bool = False):
+    validate_run_limit(limit)
     governor = get_budget_governor()
     await governor.initialize()
     stats = await governor.stats()
@@ -84,7 +95,7 @@ async def run_full_update(limit: int = 8000, dry_run: bool = False):
     remaining_before = stats["global"]["daily_remaining"]
 
     print("=" * 70)
-    print("  Full Update - 8000 Request Cap")
+    print("  Full Update - Provider-Safe Request Cap")
     print("=" * 70)
     print(
         f"  Budget before: {used_before}/{stats['global']['daily_limit']} used ({stats['global']['daily_used_pct']}%)"
@@ -140,13 +151,13 @@ async def run_full_update(limit: int = 8000, dry_run: bool = False):
             print(f"     Stopping to protect key (used {used}/{current['global']['daily_limit']})")
             break
 
-        # Check 8000 cap specifically
+        # Check the per-run cap specifically
         requests_used_this_run = used - used_before
         if requests_used_this_run >= limit:
-            print(f"\n  🛑 8000 cap reached: {requests_used_this_run}/{limit} used this run")
+            print(f"\n  🛑 Run cap reached: {requests_used_this_run}/{limit} used this run")
             break
         if requests_used_this_run + estimated > limit:
-            print(f"\n  ⏭️ Skipping {job_name}: would exceed 8000 cap ({requests_used_this_run}+{estimated} > {limit})")
+            print(f"\n  ⏭️ Skipping {job_name}: would exceed run cap ({requests_used_this_run}+{estimated} > {limit})")
             continue
 
         print(f"\n  ▶ {job_name} (est. {estimated} reqs, remaining {remaining}, run {requests_used_this_run}/{limit})")
@@ -222,9 +233,9 @@ async def run_full_update(limit: int = 8000, dry_run: bool = False):
     print("=" * 70)
 
     if run_used > limit:
-        print(f"  ⚠️ WARNING: Exceeded 8000 cap by {run_used - limit} requests!")
+        print(f"  ⚠️ WARNING: Exceeded run cap by {run_used - limit} requests!")
     else:
-        print(f"  ✅ Within 8000 cap: {limit - run_used} requests spare")
+        print(f"  ✅ Within run cap: {limit - run_used} requests spare")
 
 
 async def get_session_for_registry(registry):
@@ -243,8 +254,8 @@ async def get_service(registry):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Full update with 8000 cap")
-    parser.add_argument("--limit", type=int, default=8000, help="Max requests this run (default 8000)")
+    parser = argparse.ArgumentParser(description="Full update with provider-safe cap")
+    parser.add_argument("--limit", type=int, default=DEFAULT_GLOBAL_DAILY_LIMIT, help="Max requests this run (default 1500)")
     parser.add_argument("--dry-run", action="store_true", help="Plan only, no execution")
     args = parser.parse_args()
     asyncio.run(run_full_update(limit=args.limit, dry_run=args.dry_run))

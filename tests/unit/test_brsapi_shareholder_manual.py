@@ -72,6 +72,9 @@ def _make_service(ok=True, items=20, symbols_count=10):
     service.sync_all_symbols = AsyncMock(return_value=SyncReport(
         endpoint="/Tsetmc/AllSymbols.php", success=True, items_count=symbols_count,
     ))
+    service.sync_all_symbols_by_types = AsyncMock(return_value=[SyncReport(
+        endpoint="/Tsetmc/AllSymbols.php", success=True, items_count=symbols_count,
+    ) for _ in range(5)])
     service.sync_shareholders = AsyncMock(return_value=SyncReport(
         endpoint="/Tsetmc/Shareholder.php", success=ok, items_count=items,
     ))
@@ -146,7 +149,9 @@ async def test_shareholder_backfill_allow_weekend_bypasses_guard(monkeypatch):
     assert report is not None
     assert report.skipped is not True
     assert report.items_count == 40          # 2 x 20
-    service.sync_all_symbols.assert_awaited_once()
+    service.sync_all_symbols_by_types.assert_awaited_once_with(
+        session, ("1", "2", "3", "4", "5")
+    )
 
 
 # ── Empty-market guard (holiday) ──────────────────────────────────────
@@ -184,9 +189,9 @@ async def test_shareholder_backfill_continues_on_symbols_api_error(monkeypatch):
     registry = BrsApiJobRegistry()
     session = _make_session(["فولاد", "فملی"])
     service = _make_service()
-    service.sync_all_symbols = AsyncMock(return_value=SyncReport(
+    service.sync_all_symbols_by_types = AsyncMock(return_value=[SyncReport(
         endpoint="/Tsetmc/AllSymbols.php", success=False, items_count=0, error="boom",
-    ))
+    ) for _ in range(5)])
 
     report = await registry._run_shareholders_all(session, service)
 

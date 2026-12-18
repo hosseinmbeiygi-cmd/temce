@@ -239,9 +239,11 @@ class Router:
         from apps.api.endpoints.codal_audit import router as codal_audit_router
         from apps.api.endpoints.codal_professional import router as codal_professional_router
         from apps.api.endpoints.compose import router as compose_router
+        from apps.api.endpoints.data_admin import router as data_admin_router
         from apps.api.endpoints.data_import import router as data_import_router
         from apps.api.endpoints.decision_engine import router as decision_engine_router
         from apps.api.endpoints.economic_calendar import router as economic_calendar_router
+        from apps.api.endpoints.entitlements import router as entitlements_router
         from apps.api.endpoints.forecast import router as forecast_router
         from apps.api.endpoints.forecast_engine import router as forecast_engine_router
         from apps.api.endpoints.fundamental import router as fundamental_router
@@ -292,7 +294,6 @@ class Router:
         from apps.api.endpoints.symbol_search import router as symbol_search_router
         from apps.api.endpoints.symbols import router as symbols_router
         from apps.api.endpoints.system import router as system_router
-        from apps.api.endpoints.data_admin import router as data_admin_router
         from apps.api.endpoints.tabdeal import router as tabdeal_router
         from apps.api.endpoints.tables import router as tables_router
         from apps.api.endpoints.tests_runner import router as tests_router
@@ -532,19 +533,19 @@ class Router:
             funds_nav_router,
             prefix="/funds/v2/nav",
             tags=["Funds NAV"],
-            dependencies=_require_user,
+            dependencies=_require_admin,
         )
         router.include_router(
             funds_ledger_router,
             prefix="/funds/v2/ledger",
             tags=["Funds Ledger"],
-            dependencies=_require_user,
+            dependencies=_require_admin,
         )
         router.include_router(
             funds_compliance_router,
             prefix="/funds/v2/compliance",
             tags=["Funds Compliance"],
-            dependencies=_require_user,
+            dependencies=_require_admin,
         )
         router.include_router(
             funds_regulator_router,
@@ -667,6 +668,12 @@ class Router:
             tags=["Admin Dashboard"],
             dependencies=_require_admin,
         )
+        router.include_router(
+            entitlements_router,
+            prefix="/admin/entitlements",
+            tags=["Entitlements"],
+            dependencies=_require_admin,
+        )
         # Mounted under /market-info so its /funds and /industries routes do not
         # collide with the dedicated funds_router (mounted at /funds).
         router.include_router(
@@ -690,7 +697,12 @@ class Router:
             tabdeal_router,
             prefix="/tabdeal",
             tags=["Tabdeal"],
-            dependencies=_require_user,
+            # Tabdeal currently uses one server-side exchange credential and
+            # its persisted account/order/trade rows have no owner scope.
+            # Keep the integration available to the private superuser while
+            # fail-closed for ordinary SaaS users until tenant-scoped
+            # credentials and migrations exist.
+            dependencies=_require_admin,
         )
         # Table browser exposes arbitrary database metadata/rows; keep it
         # restricted to administrators (never anonymous or optional-auth).
@@ -768,7 +780,7 @@ class Router:
             ingestion_router,
             prefix="/ingestion",
             tags=["Ingestion"],
-            dependencies=_require_user,
+            dependencies=_require_admin,
         )
         # Armor Dashboard — API for the Armor Dashboard (celery + next.js stack)
         from apps.api.endpoints.precompute import dashboard_router as armor_dashboard_router

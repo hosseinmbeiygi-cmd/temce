@@ -19,7 +19,7 @@ from app.alert_hub.schemas import (
     SymbolDecisionHubResponse,
     SymbolListEntry,
 )
-from apps.api.dependencies import get_current_user, get_db_session
+from apps.api.dependencies import TenantContext, get_db_session, get_tenant_context
 from core.logging import get_logger
 from schemas.common.responses import ApiResponse
 
@@ -31,9 +31,9 @@ router = APIRouter()
 @router.get("/")
 async def list_symbol_alerts(
     session: AsyncSession = Depends(get_db_session),
-    current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse:
-    items = await list_user_alerts(session, current_user["sub"])
+    items = await list_user_alerts(session, context.subject_id, tenant_id=context.tenant_id)
     return ApiResponse(success=True, data={"items": [SymbolListEntry(**it).model_dump() for it in items]})
 
 
@@ -41,9 +41,9 @@ async def list_symbol_alerts(
 async def add_symbol_to_alerts(
     req: SymbolAlertCreate,
     session: AsyncSession = Depends(get_db_session),
-    current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse:
-    user_id = current_user["sub"]
+    user_id = context.subject_id
     alert = await upsert_alert(
         session,
         user_id=user_id,
@@ -51,13 +51,16 @@ async def add_symbol_to_alerts(
         market=req.market,
         base_price=req.base_price,
         trigger_rules=req.trigger_rules,
+        tenant_id=context.tenant_id,
     )
 
     task = _make_task(req.symbol, req.market, user_id)
     try:
         orchestrator = AssessmentOrchestrator()
         assessment = await orchestrator.assess(task)
-        snapshot = await save_snapshot(session, task, assessment, user_id)
+        snapshot = await save_snapshot(
+            session, task, assessment, user_id, tenant_id=context.tenant_id
+        )
     except Exception as e:
         logger.warning("assessment failed for %s: %s", req.symbol, e)
         snapshot = None
@@ -89,13 +92,13 @@ def _make_task(symbol: str, market: str, user_id: str) -> Any:
 async def remove_symbol_alert(
     alert_id: str,
     session: AsyncSession = Depends(get_db_session),
-    current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse:
-    user_id = current_user["sub"]
-    ok = await deactivate_alert(session, alert_id, user_id)
+    user_id = context.subject_id
+    ok = await deactivate_alert(session, alert_id, user_id, tenant_id=context.tenant_id)
     if not ok:
         return ApiResponse(success=False, error={"message": "Alert not found or not owned"})
-    await cleanup_inactive_snapshots_for_user(session, user_id)
+    await cleanup_inactive_snapshots_for_user(session, user_id, tenant_id=context.tenant_id)
     return ApiResponse(success=True, message="Symbol removed from alerts")
 
 
@@ -103,15 +106,17 @@ async def remove_symbol_alert(
 async def get_symbol_decision_hub(
     symbol: str,
     session: AsyncSession = Depends(get_db_session),
-    current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse:
     from app.alert_hub.repository import _find_latest_snapshot
 
-    snap = await _find_latest_snapshot(session, symbol)
+    snap = await _find_latest_snapshot(
+        session, symbol, user_id=context.subject_id, tenant_id=context.tenant_id
+    )
     if not snap:
         return ApiResponse(success=True, data=SymbolDecisionHubResponse(
             symbol=symbol,
-            user_id=current_user["sub"],
+            user_id=context.subject_id,
             assessment={},
             generated_at=None,
             status="pending",
@@ -119,7 +124,7 @@ async def get_symbol_decision_hub(
 
     return ApiResponse(success=True, data=SymbolDecisionHubResponse(
         symbol=symbol,
-        user_id=current_user["sub"],
+        user_id=context.subject_id,
         assessment={
             "market_metrics": snap.get("market_metrics"),
             "ml_prediction": snap.get("ml_prediction"),

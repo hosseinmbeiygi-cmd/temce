@@ -6,7 +6,7 @@ User-Agent and the persistent budget governor all already live in
 add only what the ingestion scope needs:
 
 * the full browser header set the upstream site expects,
-* the ingestion quota profile (300 req / 5 min, 10,000 req / day), and
+* the ingestion quota profile (300 req / 5 min, 1,500 req / day), and
 * an AllSymbols-specific fetch that returns parser-ready raw rows.
 
 No technical indicator is computed here — ingestion fetches and validates
@@ -19,6 +19,7 @@ from typing import Any
 
 from brsapi.client import BrsApiClient
 from brsapi.config import BrsApiEndpoints
+from brsapi.parsers.errors import BrsApiParseError
 from brsapi.parsers.tsetmc import TsetmcParser
 from core.logging import get_logger
 from core.result import Result
@@ -121,7 +122,11 @@ class BrsApiIngestionClient(BrsApiClient):
             return Result.fail(response.error or "AllSymbols fetch failed")
 
         payload = response.value.data if response.value is not None else None
-        rows = TsetmcParser.parse_all_symbols(payload)
+        try:
+            rows = TsetmcParser.parse_all_symbols(payload)
+        except BrsApiParseError as exc:
+            logger.warning("AllSymbols payload rejected by parser: %s", exc)
+            return Result.fail(f"AllSymbols payload unusable: {exc}")
         if not rows:
             preview = type(payload).__name__
             logger.warning("AllSymbols returned no usable rows (payload=%s)", preview)

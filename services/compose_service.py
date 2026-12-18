@@ -18,7 +18,11 @@ logger = get_logger(__name__)
 class ComposeService:
     """Orchestrates the full strategy composition pipeline."""
 
-    def __init__(self) -> None:
+    def __init__(self, owner_id: str, tenant_id: str | None = None) -> None:
+        if not owner_id.strip():
+            raise ValueError("owner_id is required for strategy composition")
+        self.owner_id = owner_id
+        self.tenant_id = str(tenant_id).strip() if tenant_id and str(tenant_id).strip() else None
         self.composer = StrategyComposer(include_filters=True)
         self.pre_filter = PreTestFilter()
         self.quality_filter = QualityFilter()
@@ -139,6 +143,8 @@ class ComposeService:
                             save_data = {
                                 "id": new_id("gs"),
                                 "symbol": r.get("symbol", ""),
+                                "user_id": self.owner_id,
+                                "tenant_id": self.tenant_id,
                                 "entry_indicator": entry.get("indicator"),
                                 "entry_params": entry.get("params"),
                                 "entry_condition": entry.get("condition"),
@@ -263,12 +269,19 @@ class ComposeService:
         return "\n".join(lines)
 
 
-# Singleton
-_compose_service: ComposeService | None = None
+# One in-process service per authenticated owner.  Composition progress and
+# results are private state, so a process-wide singleton would leak one user's
+# run to another authenticated user.
+_compose_services: dict[tuple[str, str | None], ComposeService] = {}
 
 
-def get_compose_service() -> ComposeService:
-    global _compose_service
-    if _compose_service is None:
-        _compose_service = ComposeService()
-    return _compose_service
+def get_compose_service(owner_id: str, tenant_id: str | None = None) -> ComposeService:
+    key = owner_id.strip()
+    if not key:
+        raise ValueError("owner_id is required for strategy composition")
+    tenant_key = str(tenant_id).strip() if tenant_id and str(tenant_id).strip() else None
+    cache_key = (key, tenant_key)
+    service = _compose_services.get(cache_key)
+    if service is None:
+        service = _compose_services[cache_key] = ComposeService(key, tenant_id=tenant_key)
+    return service

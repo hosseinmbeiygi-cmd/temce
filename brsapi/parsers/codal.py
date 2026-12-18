@@ -1,8 +1,24 @@
 """
-Codal announcement parser.
+Codal announcement parser (BrsApi Codal v2).
 
-Maps the ``/Codal/Announcement.php`` JSON response to structured
-announcement records suitable for the existing ``CodalReportModel``.
+Maps the ``/Codal/v2/Announcement.php`` JSON response to structured
+announcement records suitable for ``brsapi_codal_announcements`` and the
+domain ``codal_reports`` table.
+
+Documented response shape::
+
+    {
+      "code_http": 200, "successful": true, "status": "success",
+      "message_error": null,
+      "account": {...}, "request": {...},
+      "count_announcement": N, "count_page": P, "page": 1,
+      "date_field": "date_send",
+      "data": [ {tracing_no, l18, l30, title, code, date_title,
+                 date_send, time_send, date_publish, time_publish,
+                 link, link_pdf, link_excel, link_attachment}, ... ]
+    }
+
+Dates are Jalali ``YYYY-MM-DD``; each page carries at most 20 rows.
 """
 
 from __future__ import annotations
@@ -20,6 +36,25 @@ from brsapi.parsers.errors import BrsApiParseError, ensure_payload, is_no_data
 
 _AUDITED_PATTERN = re.compile(r"\(\s*حسابرسی\s*شده\s*\)")
 _UNAUDITED_PATTERN = re.compile(r"\(\s*حسابرسی\s*نشده\s*\)")
+
+# Jalali dates arrive as ``1405-09-05`` from the v2 API, but older rows in the
+# DB were stored as ``۱۴۰۵/۰۹/۰۳`` (Persian digits, slashes). Text comparisons
+# (``>=``, ``ORDER BY``) treat those two formats as different universes, which
+# broke freshness/stop-date logic and put stale rows at the top of the UI.
+_PERSIAN_DIGITS = str.maketrans(
+    "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"
+)
+
+
+def normalize_jalali_date(value: Any) -> str:
+    """Return a canonical Jalali ``YYYY-MM-DD`` string (or ``""``)."""
+    if value is None:
+        return ""
+    text = str(value).strip().translate(_PERSIAN_DIGITS).replace("/", "-")
+    match = re.match(r"(\d{4})-(\d{1,2})-(\d{1,2})", text)
+    if not match:
+        return text
+    return f"{match.group(1)}-{int(match.group(2)):02d}-{int(match.group(3)):02d}"
 
 
 def detect_audit_status(title: str) -> str:
@@ -77,6 +112,8 @@ class CodalParser:
         }
 
         ensure_payload(data, "Codal")
+        if isinstance(data, dict) and "page" in data and "data" in data:
+            return cls._parse_v2(data)
         if is_no_data(data):
             return result
 
@@ -127,6 +164,54 @@ class CodalParser:
         return result
 
     @classmethod
+    def _parse_v2(cls, envelope: dict[str, Any]) -> dict[str, Any]:
+        total, pages, page = (envelope.get(k) for k in ("count_announcement", "count_page", "page"))
+        rows = envelope["data"]
+        status = envelope.get("status")
+        field = envelope.get("date_field")
+        if (
+            envelope.get("code_http") != 200 or envelope.get("successful") is not True
+            or status not in {"success", "no_data"}
+            or field not in {"date_send", "date_publish", "date_title"}
+            or any(type(n) is not int for n in (total, pages, page))
+            or total < 0 or page < 1 or pages != (total + 19) // 20
+            or (status == "no_data") != (total == 0)
+            or not isinstance(rows, list)
+            or len(rows) != min(20, max(0, total - 20 * (page - 1)))
+            or any(
+                not isinstance(row, dict)
+                or not isinstance(row.get("tracing_no"), str)
+                or not row["tracing_no"].strip()
+                for row in rows
+            )
+            or len({row["tracing_no"] for row in rows}) != len(rows)
+        ):
+            raise BrsApiParseError("Codal: inconsistent v2 status or page metadata")
+        return {
+            "count_announcement": total,
+            "count_page": pages,
+            "page": page,
+            "date_field": field,
+            "status": status,
+            "code_http": 200,
+            "request": {
+                key: envelope["request"][key][:500]
+                for key in ("time", "l18", "l30", "title", "date_start", "date_end", "date_field")
+                if isinstance(envelope.get("request"), dict)
+                and isinstance(envelope["request"].get(key), str)
+            },
+            "account": {
+                key: envelope["account"][key]
+                for key in ("type", "exp", "usage_today", "usage_today_limit",
+                            "usage_5min", "usage_5min_limit", "request_block")
+                if isinstance(envelope.get("account"), dict)
+                and key in envelope["account"]
+                and type(envelope["account"][key]) in (int, str, type(None))
+            },
+            "announcements": [cls._parse_item(row) for row in rows],
+        }
+
+    @classmethod
     def parse_announcements_only(cls, data: Any) -> list[dict[str, Any]]:
         """Convenience: return just the list of parsed announcements."""
         parsed = cls.parse(data)
@@ -138,7 +223,7 @@ class CodalParser:
         payload = "|".join([
             str(item.get("l18", "")),
             str(item.get("code", "")),
-            str(item.get("date_publish", "")),
+            normalize_jalali_date(item.get("date_publish")),
             str(item.get("time_publish", "")),
             str(item.get("title", "")),
             str(item.get("link", "")),
@@ -147,22 +232,33 @@ class CodalParser:
 
     @classmethod
     def _parse_item(cls, item: dict[str, Any]) -> dict[str, Any]:
+        def s(key: str) -> str:
+            """Coerce nullable API fields to strings (v2 sends null for absent)."""
+            value = item.get(key)
+            return "" if value is None else str(value)
+
         now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.") + f"{datetime.now(UTC).microsecond // 1000:03d}Z"
-        title = item.get("title", "")
+        title = s("title")
+        # Keep provider date fields independent.  Downstream report projection
+        # applies the documented ``date_publish or date_send`` effective-date
+        # fallback without mutating the raw announcement contract.
+        date_send = normalize_jalali_date(s("date_send"))
+        date_publish = normalize_jalali_date(s("date_publish"))
         return {
-            "symbol": item.get("l18", ""),
-            "company_name": item.get("l30", ""),
+            "tracing_no": s("tracing_no"),
+            "symbol": s("l18"),
+            "company_name": s("l30"),
             "title": title,
-            "code": item.get("code", ""),
-            "date_title": item.get("date_title", ""),
-            "date_send": item.get("date_send", ""),
-            "time_send": item.get("time_send", ""),
-            "date_publish": item.get("date_publish", ""),
-            "time_publish": item.get("time_publish", ""),
-            "link": item.get("link", ""),
-            "link_pdf": item.get("link_pdf", ""),
-            "link_excel": item.get("link_excel", ""),
-            "link_attachment": item.get("link_attachment", ""),
+            "code": s("code"),
+            "date_title": normalize_jalali_date(s("date_title")),
+            "date_send": date_send,
+            "time_send": s("time_send"),
+            "date_publish": date_publish,
+            "time_publish": s("time_publish"),
+            "link": s("link"),
+            "link_pdf": s("link_pdf"),
+            "link_excel": s("link_excel"),
+            "link_attachment": s("link_attachment"),
             "audit_status": detect_audit_status(title),
             "content_hash": cls._content_hash(item),
             "fetched_at": now,

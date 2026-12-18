@@ -17,7 +17,8 @@ from typing import Any
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from apps.api.dependencies import get_current_user, get_db_session
+from apps.api.dependencies import get_current_user, get_db_session, get_tenant_context
+from product_platform.tenancy.context import TenantContext
 from schemas.common.responses import ApiResponse
 from services.risk_metrics import PortfolioRiskService
 
@@ -26,8 +27,10 @@ router = APIRouter()
 router_tag = "Risk"
 
 
-async def _payload(session: AsyncSession, user_id: str) -> dict[str, Any]:
-    return await PortfolioRiskService(session=session).metrics(user_id)
+async def _payload(
+    session: AsyncSession, user_id: str, tenant_id: str | None = None
+) -> dict[str, Any]:
+    return await PortfolioRiskService(session=session, tenant_id=tenant_id).metrics(user_id)
 
 
 @router.get(
@@ -38,8 +41,11 @@ async def _payload(session: AsyncSession, user_id: str) -> dict[str, Any]:
 async def get_risk_overview(
     session: AsyncSession = Depends(get_db_session),
     current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
-    return ApiResponse[dict[str, Any]](success=True, data=await _payload(session, current_user["sub"]))
+    return ApiResponse[dict[str, Any]](
+        success=True, data=await _payload(session, current_user["sub"], context.tenant_id)
+    )
 
 
 @router.get(
@@ -50,8 +56,9 @@ async def get_risk_overview(
 async def get_risk_metrics(
     session: AsyncSession = Depends(get_db_session),
     current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[list[dict[str, Any]]]:
-    payload = await _payload(session, current_user["sub"])
+    payload = await _payload(session, current_user["sub"], context.tenant_id)
     return ApiResponse[list[dict[str, Any]]](success=True, data=payload["metrics"])
 
 
@@ -63,8 +70,9 @@ async def get_risk_metrics(
 async def get_drawdown(
     session: AsyncSession = Depends(get_db_session),
     current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[list[dict[str, Any]]]:
-    payload = await _payload(session, current_user["sub"])
+    payload = await _payload(session, current_user["sub"], context.tenant_id)
     return ApiResponse[list[dict[str, Any]]](success=True, data=payload["drawdown"])
 
 
@@ -76,8 +84,9 @@ async def get_drawdown(
 async def get_limits(
     session: AsyncSession = Depends(get_db_session),
     current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[list[dict[str, Any]]]:
-    payload = await _payload(session, current_user["sub"])
+    payload = await _payload(session, current_user["sub"], context.tenant_id)
     return ApiResponse[list[dict[str, Any]]](success=True, data=payload["limits"])
 
 
@@ -89,9 +98,10 @@ async def get_limits(
 async def get_alerts(
     session: AsyncSession = Depends(get_db_session),
     current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[list[dict[str, Any]]]:
     """Read-only by intent: `LiveRiskMonitorService` pushes Telegram messages, so the page
     must not call it just to render a table."""
 
-    payload = await _payload(session, current_user["sub"])
+    payload = await _payload(session, current_user["sub"], context.tenant_id)
     return ApiResponse[list[dict[str, Any]]](success=True, data=payload["alerts"])

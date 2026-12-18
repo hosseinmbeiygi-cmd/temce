@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import datetime as dt
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Any
 
+from core.time.market_dates import parse_market_date
 from domain.common.base_entity import BaseEntity
 
 
@@ -32,6 +33,8 @@ class Quote(BaseEntity):
     market_status: str = ""
     time: str = ""
     date: str = ""
+    gregorian_date: dt.date | None = None
+    shamsi_date: str = ""
     timeframe: str = "1d"
     data_source: str = "tsetmc"
     extra: dict[str, Any] = field(default_factory=dict)
@@ -62,11 +65,13 @@ class Quote(BaseEntity):
         market_status: str = "",
         time: str = "",
         date: str = "",
+        gregorian_date: dt.date | None = None,
+        shamsi_date: str = "",
         timeframe: str = "1d",
         data_source: str = "tsetmc",
         extra: dict[str, Any] | None = None,
-        created_at: datetime | None = None,
-        updated_at: datetime | None = None,
+        created_at: dt.datetime | None = None,
+        updated_at: dt.datetime | None = None,
     ) -> None:
         super().__init__(id, created_at, updated_at)
         self.instrument_id = instrument_id
@@ -92,6 +97,9 @@ class Quote(BaseEntity):
         self.market_status = market_status
         self.time = time
         self.date = date
+        provenance: Any = parse_market_date(date) if date and (gregorian_date is None or not shamsi_date) else None
+        self.gregorian_date = gregorian_date or (provenance.gregorian_date if provenance else None)
+        self.shamsi_date = shamsi_date or (provenance.shamsi_date if provenance else "")
         self.timeframe = timeframe
         self.data_source = data_source
         self.extra = extra or {}

@@ -525,7 +525,29 @@ async def live_symbols() -> ApiResponse[list[dict[str, Any]]]:
             SELECT underlying_symbol,
                    count(*) as contract_count,
                    SUM(trade_volume) as total_volume,
-                   MAX(underlying_price_last) as underlying_price
+                   MAX(underlying_price_last) as underlying_price,
+                   COUNT(*) FILTER (WHERE LOWER(option_type) = 'call') AS call_contracts,
+                   COUNT(*) FILTER (WHERE LOWER(option_type) = 'put') AS put_contracts,
+                   SUM(trade_volume) FILTER (WHERE LOWER(option_type) = 'call') AS call_volume,
+                   SUM(trade_volume) FILTER (WHERE LOWER(option_type) = 'put') AS put_volume,
+                   SUM(open_interest) AS open_interest,
+                   COUNT(*) FILTER (
+                       WHERE underlying_price_last > 0 AND strike_price > 0
+                         AND ((LOWER(option_type) = 'call' AND strike_price < underlying_price_last)
+                              OR (LOWER(option_type) = 'put' AND strike_price > underlying_price_last))
+                   ) AS itm_contracts,
+                   COUNT(*) FILTER (
+                       WHERE underlying_price_last > 0 AND strike_price > 0
+                         AND ABS(strike_price - underlying_price_last)
+                             / NULLIF(underlying_price_last, 0) <= 0.03
+                   ) AS atm_contracts,
+                   COUNT(*) FILTER (
+                       WHERE underlying_price_last > 0 AND strike_price > 0
+                         AND ABS(strike_price - underlying_price_last)
+                             / NULLIF(underlying_price_last, 0) > 0.03
+                         AND ((LOWER(option_type) = 'call' AND strike_price > underlying_price_last)
+                              OR (LOWER(option_type) = 'put' AND strike_price < underlying_price_last))
+                   ) AS otm_contracts
             FROM brsapi_option_snapshots
             WHERE trade_volume > 0 AND price_last > 0
             GROUP BY underlying_symbol
@@ -540,6 +562,14 @@ async def live_symbols() -> ApiResponse[list[dict[str, Any]]]:
             "contracts": row[1],
             "volume": row[2],
             "price": row[3],
+            "call_contracts": row[4],
+            "put_contracts": row[5],
+            "call_volume": row[6],
+            "put_volume": row[7],
+            "open_interest": row[8],
+            "itm_contracts": row[9],
+            "atm_contracts": row[10],
+            "otm_contracts": row[11],
             "price_toman": rial_to_toman_float(row[3], default=None),
             "currency": "TMN",
         })

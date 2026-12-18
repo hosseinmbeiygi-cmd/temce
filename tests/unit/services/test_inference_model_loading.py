@@ -19,6 +19,7 @@ from pathlib import Path
 import joblib
 import pytest
 
+from ml.artifacts import ArtifactManager
 from ml.types import FeatureMatrix
 from services.inference_service import InferenceService
 
@@ -139,6 +140,31 @@ async def test_registry_loader_prefers_the_production_version(tmp_path):
 @pytest.mark.asyncio
 async def test_registry_loader_returns_none_when_the_file_is_gone(tmp_path):
     svc = _service([_registry_row(tmp_path / "missing" / "v1-x")])
+
+    loaded = await svc._load_from_db_registry(
+        "xgboost_X", FeatureMatrix(data=[], feature_names=["open"])
+    )
+
+    assert loaded is None
+
+
+@pytest.mark.asyncio
+async def test_owner_registry_loader_rejects_another_owner_path(tmp_path):
+    from ml.types import ModelArtifactMeta
+
+    owner_a = ArtifactManager(base_dir=str(tmp_path), owner_id="user-a")
+    version_dir = Path(
+        owner_a.save_model(
+            _TinyModel(),
+            ModelArtifactMeta(model_id="xgboost_X", version="v1-private"),
+        )
+    )
+    owner_b = ArtifactManager(base_dir=str(tmp_path), owner_id="user-b")
+    svc = InferenceService(
+        model_repo=_FakeModelRepo([_registry_row(version_dir)]),
+        artifact_manager=owner_b,
+        owner_id="user-b",
+    )
 
     loaded = await svc._load_from_db_registry(
         "xgboost_X", FeatureMatrix(data=[], feature_names=["open"])

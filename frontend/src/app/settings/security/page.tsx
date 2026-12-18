@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
+import QRCode from "qrcode";
 import { KeyRound, ShieldCheck, ShieldOff, Copy, Check, Smartphone, Mail, Send } from "lucide-react";
 import AppLayout from "@/components/layout/AppLayout";
 import { Card } from "@/components/ui/Card";
@@ -68,6 +69,22 @@ export default function SecuritySettingsPage() {
   const { user } = useAuth();
   const queryClient = useQueryClient();
 
+  const linkGoogle = useMutation({
+    mutationFn: () => apiPost<{url: string}>("/auth/google/link"),
+    onSuccess: ({url}) => window.location.assign(url),
+    onError: () => toast.error("شروع اتصال به گوگل امکان‌پذیر نیست."),
+  });
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const outcome = url.searchParams.get("google");
+    if (outcome === "linked") toast.success("حساب گوگل متصل شد.");
+    if (outcome === "conflict") toast.error("حساب گوگل با ایمیل این حساب مطابقت ندارد یا قبلاً متصل شده است.");
+    if (outcome) {
+      url.searchParams.delete("google");
+      window.history.replaceState(null, "", url);
+    }
+  }, []);
+
   // MFA status
   const { data: status, isLoading: statusLoading } = useQuery({
     queryKey: ["mfa", "status"],
@@ -87,6 +104,28 @@ export default function SecuritySettingsPage() {
   const [password, setPassword] = useState("");
   const [telegramChatId, setTelegramChatId] = useState("");
   const [setupResult, setSetupResult] = useState<SetupResponse | null>(null);
+  // AUTH-08: recovery codes are shown exactly once (confirm or regenerate).
+  const [freshRecoveryCodes, setFreshRecoveryCodes] = useState<string[]>([]);
+  const [regenOpen, setRegenOpen] = useState(false);
+  const [regenPassword, setRegenPassword] = useState("");
+  // AUTH-01: the otpauth URI (which embeds the TOTP secret) is rendered into a
+  // QR locally via the bundled `qrcode` package. The previous implementation
+  // sent the URI as a query parameter to https://api.qrserver.com — the secret
+  // left the origin and landed in a third party's logs/cache.
+  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    const uri = setupResult?.method === "totp" ? setupResult.uri : undefined;
+    if (!uri) {
+      setQrDataUrl(null);
+      return;
+    }
+    let active = true;
+    QRCode.toDataURL(uri, { width: 180, margin: 1, errorCorrectionLevel: "M" })
+      .then((url) => { if (active) setQrDataUrl(url); })
+      .catch(() => { if (active) setQrDataUrl(null); });
+    return () => { active = false; };
+  }, [setupResult]);
   const [code, setCode] = useState("");
   const [copied, setCopied] = useState(false);
 
@@ -133,7 +172,10 @@ export default function SecuritySettingsPage() {
 
   const confirmMutation = useMutation({
     mutationFn: async () => {
-      const res = await apiPost<ApiEnvelope<{ enabled: boolean }>>("/auth/mfa/confirm", {
+      // AUTH-08: capture the one-time recovery codes the backend returns at
+      // enablement — the old handler typed only {enabled} and silently
+      // discarded them, leaving users with no self-service recovery path.
+      const res = await apiPost<ApiEnvelope<{ enabled: boolean; recovery_codes?: string[] }>>("/auth/mfa/confirm", {
         code,
       });
       if (!res.success) {
@@ -141,13 +183,33 @@ export default function SecuritySettingsPage() {
       }
       return res.data!;
     },
-    onSuccess: () => {
+    onSuccess: (data) => {
       toast.success("احراز هویت دومرحله‌ای فعال شد 🎉");
+      setFreshRecoveryCodes(data.recovery_codes ?? []);
       setSetupResult(null);
       setPassword("");
       setCode("");
       setEnabledMethod("totp");
       refreshStatus();
+    },
+    onError: (e: Error) => toast.error(e.message),
+  });
+
+  const regenerateMutation = useMutation({
+    mutationFn: async () => {
+      const res = await apiPost<ApiEnvelope<{ recovery_codes: string[] }>>("/auth/mfa/recovery/regenerate", {
+        password: regenPassword,
+      });
+      if (!res.success) {
+        throw new Error(res.error?.message ?? "تولید مجدد کدهای بازیابی ناموفق بود");
+      }
+      return res.data!;
+    },
+    onSuccess: (data) => {
+      setFreshRecoveryCodes(data.recovery_codes ?? []);
+      setRegenPassword("");
+      setRegenOpen(false);
+      toast.success("کدهای بازیابی جدید ساخته شد — کدهای قبلی باطل شدند");
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -225,6 +287,39 @@ export default function SecuritySettingsPage() {
   return (
     <AppLayout title="امنیت حساب" subtitle="احراز هویت دومرحله‌ای (MFA)">
       <div className="flex flex-col gap-6 max-w-3xl">
+        <button type="button" disabled={!user || linkGoogle.isPending} onClick={() => linkGoogle.mutate()}
+          className="self-start rounded-lg border border-line px-4 py-2 text-sm">
+          اتصال حساب گوگل
+        </button>
+        {/* ── AUTH-08: one-time recovery codes (confirm / regenerate) ── */}
+        {freshRecoveryCodes.length > 0 && (
+          <Card
+            title="کدهای بازیابی جدید"
+            subtitle="این کدها فقط همین‌بار نمایش داده می‌شوند — هر کد برای یک ورود است و جای رمزساز را می‌گیرد"
+          >
+            <ul dir="ltr" className="grid grid-cols-2 gap-2 text-center font-mono text-sm">
+              {freshRecoveryCodes.map((c) => <li key={c} className="rounded-lg border border-line px-2 py-1.5">{c}</li>)}
+            </ul>
+            <button
+              type="button"
+              className="mt-3 rounded-lg border border-line px-3 py-1.5 text-sm"
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(freshRecoveryCodes.join("\n"));
+                  toast.success("کدها کپی شدند — در جای امن ذخیره کنید");
+                } catch {
+                  toast.error("کپی ناموفق بود — کدها را دستی ذخیره کنید");
+                }
+              }}
+            >
+              کپی همه کدها
+            </button>
+            <button type="button" className="mt-3 ms-2 rounded-lg px-3 py-1.5 text-sm text-surface-400"
+              onClick={() => setFreshRecoveryCodes([])}>
+              ذخیره کردم — بستن
+            </button>
+          </Card>
+        )}
         {/* ── Status header ── */}
         <Card
           title="وضعیت احراز هویت دومرحله‌ای"
@@ -265,6 +360,39 @@ export default function SecuritySettingsPage() {
                   امنیت بالا
                 </span>
               )}
+            </div>
+          )}
+          {/* ── AUTH-08: self-service recovery-code regeneration ── */}
+          {mfaEnabled && !regenOpen && freshRecoveryCodes.length === 0 && (
+            <div className="mt-4">
+              <button type="button" className="rounded-lg border border-line px-3 py-1.5 text-sm"
+                onClick={() => setRegenOpen(true)}>
+                تولید مجدد کدهای بازیابی
+              </button>
+            </div>
+          )}
+          {mfaEnabled && regenOpen && (
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              <input
+                type="password"
+                autoComplete="current-password"
+                placeholder="رمز عبور فعلی"
+                value={regenPassword}
+                onChange={(e) => setRegenPassword(e.target.value)}
+                className="w-56 bg-soft border border-line rounded-lg px-3 py-2 text-sm"
+              />
+              <button
+                type="button"
+                disabled={regenerateMutation.isPending || !regenPassword}
+                onClick={() => regenerateMutation.mutate()}
+                className="rounded-lg bg-primary-600 px-3 py-2 text-sm text-white disabled:opacity-50"
+              >
+                {regenerateMutation.isPending ? "در حال تولید…" : "تولید کدهای جدید"}
+              </button>
+              <button type="button" className="text-sm text-surface-400"
+                onClick={() => { setRegenOpen(false); setRegenPassword(""); }}>
+                لغو
+              </button>
             </div>
           )}
         </Card>
@@ -363,17 +491,18 @@ export default function SecuritySettingsPage() {
                 {setupResult.method === "totp" ? (
                   <div className="flex flex-col sm:flex-row items-center gap-6">
                     <div className="p-3 bg-white rounded-2xl shrink-0">
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img
-                        src={`https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(
-                          setupResult.uri ?? "",
-                        )}`}
-                        alt="کد QR احراز هویت"
-                        width={180}
-                        height={180}
-                        referrerPolicy="no-referrer"
-                        className="rounded-xl"
-                      />
+                      {qrDataUrl ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                          src={qrDataUrl}
+                          alt="کد QR احراز هویت"
+                          width={180}
+                          height={180}
+                          className="rounded-xl"
+                        />
+                      ) : (
+                        <div className="w-[180px] h-[180px] flex items-center justify-center text-xs text-ink-3">در حال ساخت QR…</div>
+                      )}
                     </div>
                     <div className="flex flex-col gap-3 text-sm text-surface-300">
                       <p>

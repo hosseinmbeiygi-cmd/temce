@@ -19,12 +19,12 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
-
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.api.dependencies import (
     get_alpha_vantage_provider,
     get_brsapi_query_service,
+    get_current_user,
     get_domestic_fx_provider,
     get_domestic_gold_provider,
     get_finnhub_earnings_provider,
@@ -264,6 +264,7 @@ async def post_margin_calculator(body: FuturesMarginRequest) -> ApiResponse[Futu
 )
 async def list_futures_positions(
     status: str | None = Query(None, description="OPEN / CLOSED / LIQUIDATED"),
+    _: dict[str, Any] = Depends(get_current_user),
     service: GoldFuturesPositionService = Depends(get_gold_position_service),
 ) -> ApiResponse[list[dict[str, Any]]]:
     items = await service.list_positions(status=status)
@@ -284,6 +285,7 @@ async def open_futures_position(
     target_1: float | None = Body(None, embed=True),
     target_2: float | None = Body(None, embed=True),
     notes: str | None = Body(None, embed=True),
+    _: dict[str, Any] = Depends(get_current_user),
     service: GoldFuturesPositionService = Depends(get_gold_position_service),
 ) -> ApiResponse[dict[str, Any]]:
     try:
@@ -311,6 +313,7 @@ async def close_futures_position(
     position_id: str,
     exit_price: float = Body(..., embed=True),
     reason: str = Body("MANUAL", embed=True),
+    _: dict[str, Any] = Depends(get_current_user),
     service: GoldFuturesPositionService = Depends(get_gold_position_service),
 ) -> ApiResponse[dict[str, Any]]:
     try:
@@ -326,6 +329,7 @@ async def close_futures_position(
     response_model=ApiResponse[FuturesHealthResponse],
 )
 async def get_futures_health(
+    _: dict[str, Any] = Depends(get_current_user),
     service: GoldFuturesPositionService = Depends(get_gold_position_service),
 ) -> ApiResponse[FuturesHealthResponse]:
     rows = await service.list_open_positions()
@@ -388,8 +392,9 @@ async def get_kill_switch(
     # distinguish "data unavailable" from an actual NORMAL condition.
     from datetime import timedelta
 
-    from core.time import utc_now_naive
     from sqlalchemy import text as _text
+
+    from core.time import utc_now_naive
 
     _cutoff = utc_now_naive() - timedelta(hours=2)
     oz_history: list[tuple] | None = None

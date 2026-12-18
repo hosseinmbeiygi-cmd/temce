@@ -17,6 +17,8 @@ avoid the name clash:
 from __future__ import annotations
 
 from core.logging import get_logger
+from domain.common.enum_types import ModelStage
+from domain.ml.rules import validate_model_stage_transition
 from ml.types import ModelArtifactMeta
 
 logger = get_logger(__name__)
@@ -56,7 +58,25 @@ class ModelRegistry:
         entry = self.get(model_id, version)
         if not entry:
             return False
-        entry.stage = stage
+
+        try:
+            current_stage = ModelStage(entry.stage)
+            target_stage = ModelStage(stage)
+        except ValueError:
+            logger.warning("Refusing invalid stage transition for %s v%s: %s", model_id, version, stage)
+            return False
+
+        if not validate_model_stage_transition(current_stage, target_stage):
+            logger.warning(
+                "Refusing invalid model stage transition for %s v%s: %s -> %s",
+                model_id,
+                version,
+                current_stage.value,
+                target_stage.value,
+            )
+            return False
+
+        entry.stage = target_stage.value
         logger.info("Model %s v%s promoted to %s", model_id, version, stage)
         return True
 

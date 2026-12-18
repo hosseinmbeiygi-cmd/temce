@@ -29,7 +29,6 @@ import {
   correlation,
   returns,
   rsi,
-  sma,
   weeklyCloses,
   windowSignals,
 } from "@/lib/market";
@@ -41,6 +40,7 @@ import {
   roundTripFeePct,
 } from "@/lib/gold-silver-spec";
 import { useAssistantRules } from "@/hooks/useAssistantRules";
+import MarketSignalGate from "@/components/MarketSignalGate";
 
 type Timeframe = "1D" | "1W";
 
@@ -414,12 +414,9 @@ function LiveMarketLayer({ live }: { live: ReturnType<typeof useLiveMarketData> 
     const row = get(symbol);
     return row?.price ?? row?.price_irr ?? null;
   };
-  const usdtIrr = useMemo(() => {
-    const usdt = get("USDT");
-    const usd = priceOf("USD");
-    if (usdt?.price_usd && usd) return usdt.price_usd * usd;
-    return usdt?.price_irr || null;
-  }, [live.bySymbol]);
+  const usdt = get("USDT");
+  const usd = priceOf("USD");
+  const usdtIrr = usdt?.price_usd && usd ? usdt.price_usd * usd : usdt?.price_irr || null;
   const cards = [
     { label: "سکه امامی", unit: "تومان", value: priceOf("IR_COIN_EMAMI") !== null ? (priceOf("IR_COIN_EMAMI") as number) / 10 : null, change: get("IR_COIN_EMAMI")?.change_percent ?? null, live: Boolean(get("IR_COIN_EMAMI")) },
     { label: "طلای ۱۸ عیار", unit: "تومان / گرم", value: priceOf("IR_GOLD_18K") !== null ? (priceOf("IR_GOLD_18K") as number) / 10 : null, change: get("IR_GOLD_18K")?.change_percent ?? null, live: Boolean(get("IR_GOLD_18K")) },
@@ -1104,6 +1101,7 @@ export default function GoldMarketPage() {
   return (
     <AppLayout title="بازار طلا" subtitle="تحلیل یکپارچه طلا، سهام، کریپتو و سبد — همهٔ داده‌ها از BrsApi.ir">
       <div className="space-y-5">
+        <MarketSignalGate assetClass="gold" />
         <section className="rounded-3xl border border-primary-500/20 bg-gradient-to-br from-primary-950 via-card to-card p-5 text-white shadow-[var(--shadow-card-hover)] lg:p-6">
           <div className="flex flex-col justify-between gap-5 lg:flex-row lg:items-center">
             <div>

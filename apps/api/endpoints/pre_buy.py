@@ -19,7 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from apps.api.dependencies import get_current_user, get_db_session
+from apps.api.dependencies import TenantContext, get_current_user, get_db_session, get_tenant_context
 from core.question_bank.registry import MODULES, UnknownInstrument, resolve
 from core.question_bank.schema import BANK_VERSION, InstrumentType
 from schemas.common.responses import ApiResponse
@@ -76,8 +76,8 @@ class SubmitIn(BaseModel):
     statement: str | None = Field(None, max_length=2000, description="دلیل خرید در دو جمله")
 
 
-def _service(session: AsyncSession) -> PreBuySheetService:
-    return PreBuySheetService(session=session)
+def _service(session: AsyncSession, tenant_id: str | None = None) -> PreBuySheetService:
+    return PreBuySheetService(session=session, tenant_id=tenant_id)
 
 
 def _unavailable(exc: Exception) -> ApiResponse[dict[str, Any]]:
@@ -203,9 +203,9 @@ async def get_evidence(
 async def list_sheets(
     status: str | None = Query(None, description="DRAFT | SUBMITTED | ABANDONED"),
     session: AsyncSession = Depends(get_db_session),
-    current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[list[dict[str, Any]]]:
-    rows = await _service(session).list_for_user(current_user["sub"])
+    rows = await _service(session, context.tenant_id).list_for_user(context.subject_id)
     data = [_sheet_dict(r) for r in rows if status is None or r.status == status]
     return ApiResponse[list[dict[str, Any]]](success=True, data=data)
 
@@ -214,12 +214,12 @@ async def list_sheets(
 async def open_sheet(
     body: SheetCreate,
     session: AsyncSession = Depends(get_db_session),
-    current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
-    svc = _service(session)
+    svc = _service(session, context.tenant_id)
     try:
         sheet, created = await svc.get_or_create(
-            current_user["sub"], body.symbol, instrument_type=body.instrument
+            context.subject_id, body.symbol, instrument_type=body.instrument
         )
     except InstrumentUndetermined as exc:
         return ApiResponse[dict[str, Any]](
@@ -232,8 +232,8 @@ async def open_sheet(
     return ApiResponse[dict[str, Any]](success=True, data={**_sheet_dict(sheet), "created": created})
 
 
-async def _owned(sheet_id: int, session: AsyncSession, current_user: dict) -> Any:
-    sheet = await _service(session).owned(current_user["sub"], sheet_id)
+async def _owned(sheet_id: int, session: AsyncSession, context: TenantContext) -> Any:
+    sheet = await _service(session, context.tenant_id).owned(context.subject_id, sheet_id)
     if sheet is None:
         raise HTTPException(status_code=404, detail="Sheet not found")
     return sheet
@@ -243,9 +243,9 @@ async def _owned(sheet_id: int, session: AsyncSession, current_user: dict) -> An
 async def get_sheet(
     sheet_id: int,
     session: AsyncSession = Depends(get_db_session),
-    current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
-    return ApiResponse[dict[str, Any]](success=True, data=_sheet_dict(await _owned(sheet_id, session, current_user)))
+    return ApiResponse[dict[str, Any]](success=True, data=_sheet_dict(await _owned(sheet_id, session, context)))
 
 
 @router.put("/sheets/{sheet_id}/answers", response_model=ApiResponse[dict[str, Any]], summary="ثبت پاسخ‌ها")
@@ -253,10 +253,10 @@ async def save_answers(
     sheet_id: int,
     body: AnswersIn,
     session: AsyncSession = Depends(get_db_session),
-    current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
-    svc = _service(session)
-    sheet = await _owned(sheet_id, session, current_user)
+    svc = _service(session, context.tenant_id)
+    sheet = await _owned(sheet_id, session, context)
     if sheet.status != "DRAFT":
         return ApiResponse[dict[str, Any]](
             success=False, error={"message": "برگهٔ ثبت‌شده قابل ویرایش نیست؛ آن را دوباره باز کنید."}
@@ -285,7 +285,7 @@ async def set_instrument(
     sheet_id: int,
     body: InstrumentIn,
     session: AsyncSession = Depends(get_db_session),
-    current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
     """Use it when the automatic classification is wrong or a bank is not authored for it.
 
@@ -294,8 +294,8 @@ async def set_instrument(
     in the row and are reported, so switching type never silently discards work.
     """
 
-    svc = _service(session)
-    sheet = await _owned(sheet_id, session, current_user)
+    svc = _service(session, context.tenant_id)
+    sheet = await _owned(sheet_id, session, context)
     try:
         changed, dropped = await svc.set_instrument(sheet, body.instrument)
     except UnknownInstrument as exc:
@@ -313,12 +313,12 @@ async def evaluate_sheet(
     sheet_id: int,
     body: AnswersIn,
     session: AsyncSession = Depends(get_db_session),
-    current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
     """What-if: judge a candidate answer set without touching the stored draft."""
 
-    svc = _service(session)
-    sheet = await _owned(sheet_id, session, current_user)
+    svc = _service(session, context.tenant_id)
+    sheet = await _owned(sheet_id, session, context)
     try:
         rb = svc.bank_for(sheet)
     except UnknownInstrument as exc:
@@ -346,10 +346,10 @@ async def submit_sheet(
     sheet_id: int,
     body: SubmitIn,
     session: AsyncSession = Depends(get_db_session),
-    current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
-    svc = _service(session)
-    sheet = await _owned(sheet_id, session, current_user)
+    svc = _service(session, context.tenant_id)
+    sheet = await _owned(sheet_id, session, context)
     if sheet.verdict == "not_started":
         return ApiResponse[dict[str, Any]](
             success=False, error={"message": "برگه هنوز هیچ پاسخی ندارد؛ ثبت بایگانی معنادار نیست."}
@@ -374,10 +374,10 @@ async def submit_sheet(
 async def reopen_sheet(
     sheet_id: int,
     session: AsyncSession = Depends(get_db_session),
-    current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
-    svc = _service(session)
-    sheet = await _owned(sheet_id, session, current_user)
+    svc = _service(session, context.tenant_id)
+    sheet = await _owned(sheet_id, session, context)
     await svc.reopen(sheet)
     return ApiResponse[dict[str, Any]](success=True, data=_sheet_dict(sheet))
 
@@ -386,10 +386,10 @@ async def reopen_sheet(
 async def sheet_reviews(
     sheet_id: int,
     session: AsyncSession = Depends(get_db_session),
-    current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[list[dict[str, Any]]]:
-    await _owned(sheet_id, session, current_user)
-    rows = await _service(session).list_reviews(current_user["sub"], sheet_id)
+    await _owned(sheet_id, session, context)
+    rows = await _service(session, context.tenant_id).list_reviews(context.subject_id, sheet_id)
     return ApiResponse[list[dict[str, Any]]](
         success=True,
         data=[
@@ -409,15 +409,15 @@ async def sheet_reviews(
 async def export_sheet(
     sheet_id: int,
     session: AsyncSession = Depends(get_db_session),
-    current_user: dict = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
     """Everything needed to print the A4 decision sheet, resolved by question code."""
 
-    sheet = await _owned(sheet_id, session, current_user)
+    sheet = await _owned(sheet_id, session, context)
     answers = parse_answers(sheet.answers)
     stored = evidence_from_json(sheet.evidence)
     try:
-        rb = _service(session).bank_for(sheet)
+        rb = _service(session, context.tenant_id).bank_for(sheet)
     except UnknownInstrument as exc:
         return _unavailable(exc)
     bank_qmap = {q.code: q for q in rb.questions()}

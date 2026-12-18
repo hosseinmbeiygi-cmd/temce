@@ -18,8 +18,8 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
+from sqlalchemy import Integer, String, case, cast, select, text
 from sqlalchemy import func as sa_func
-from sqlalchemy import select, text
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,6 +28,7 @@ from brsapi.services.query_service import BrsApiQueryService
 from core.db_utils import safe_row_str
 from core.result import PaginatedResult
 from core.time import utc_now_naive
+from core.time.market_dates import parse_market_date
 from schemas.common.responses import ApiResponse
 
 router = APIRouter()
@@ -216,6 +217,40 @@ async def get_currency_prices(
 # ── Historical Daily ────────────────────────────────────────────────
 
 
+def _daily_trade_day_sql(raw_date: Any) -> Any:
+    """Comparable ISO trading day; never use the legacy fetch timestamp."""
+    clean = sa_func.replace(sa_func.trim(raw_date), "/", "-")
+    source = case(
+        (
+            clean.regexp_match(r"^[0-9]{8}$"),
+            sa_func.substr(clean, 1, 4, type_=String)
+            + "-"
+            + sa_func.substr(clean, 5, 2, type_=String)
+            + "-"
+            + sa_func.substr(clean, 7, 2, type_=String),
+        ),
+        else_=clean,
+    )
+    year = sa_func.substr(source, 1, 4)
+    month = sa_func.substr(source, 6, 2)
+    day = sa_func.substr(source, 9, 2)
+    shape = source.regexp_match(r"^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$")
+    is_gregorian = shape & year.between("1900", "2200")
+    is_jalali = shape & year.between("1300", "1600")
+    # Construct only a safe first of month. Round-trip rejects non-existent
+    # dates (e.g. Feb 30) rather than rolling into the following month.
+    gregorian = case(
+        (is_gregorian, sa_func.to_char(
+            sa_func.make_date(cast(year, Integer), cast(month, Integer), 1) + cast(day, Integer) - 1,
+            "YYYY-MM-DD",
+        )),
+    )
+    return case(
+        (gregorian == source, gregorian),
+        (is_jalali, sa_func.to_char(sa_func.jalali_to_gregorian(source), "YYYY-MM-DD")),
+    )
+
+
 @router.get(
     "/history/{symbol}",
     summary="Historical daily prices",
@@ -244,12 +279,20 @@ async def get_historical_daily(
 
     from brsapi.models.tsetmc import HistoricalDailyModel
 
+    start = parse_market_date(date_start) if date_start else None
+    end = parse_market_date(date_end) if date_end else None
+    if (date_start and start is None) or (date_end and end is None):
+        raise HTTPException(status_code=422, detail="Invalid historical date range")
+    if start is not None and end is not None and start.gregorian_date > end.gregorian_date:
+        raise HTTPException(status_code=422, detail="Start date must not exceed end date")
+
     try:
-        conditions = [HistoricalDailyModel.symbol == symbol]
-        if date_start:
-            conditions.append(HistoricalDailyModel.date >= date_start)
-        if date_end:
-            conditions.append(HistoricalDailyModel.date <= date_end)
+        trade_day = _daily_trade_day_sql(HistoricalDailyModel.date)
+        conditions = [HistoricalDailyModel.symbol == symbol, trade_day.is_not(None)]
+        if start is not None:
+            conditions.append(trade_day >= start.gregorian_date.isoformat())
+        if end is not None:
+            conditions.append(trade_day <= end.gregorian_date.isoformat())
 
         # Try HistoricalDailyModel first
         count_stmt = sa_select(sa_func.count()).select_from(HistoricalDailyModel).where(*conditions)
@@ -260,7 +303,7 @@ async def get_historical_daily(
             stmt = (
                 sa_select(HistoricalDailyModel)
                 .where(*conditions)
-                .order_by(HistoricalDailyModel.date.desc())
+                .order_by(trade_day.desc(), HistoricalDailyModel.id.desc(), HistoricalDailyModel.date.desc())
                 .offset(offset)
                 .limit(limit)
             )
@@ -343,6 +386,7 @@ async def get_historical_daily(
             items = [
                 {
                     "id": row.id,
+                    "tracing_no": row.tracing_no,
                     "symbol": row.symbol,
                     "date": row.date,
                     "price_open": row.price_open,
@@ -471,8 +515,16 @@ async def get_codal_announcements(
     from sqlalchemy import select as sa_select
 
     from brsapi.models.codal import CodalAnnouncementModel
+    from brsapi.services.sync_service import validate_codal_query
 
     try:
+        query = validate_codal_query(
+            date_start=date_start,
+            date_end=date_end,
+            page=page,
+        )
+        date_start = str(query["date_start"]) if "date_start" in query else None
+        date_end = str(query["date_end"]) if "date_end" in query else None
         conditions = []
         if symbol:
             conditions.append(CodalAnnouncementModel.symbol == symbol)
@@ -530,6 +582,7 @@ async def get_codal_announcements(
                     "code": row.code,
                     "date_publish": row.date_publish,
                     "time_publish": row.time_publish,
+                    "audit_status": row.audit_status,
                     "date_title": row.date_title,
                     "date_send": row.date_send,
                     "time_send": row.time_send,
@@ -566,127 +619,122 @@ async def get_codal_announcements(
         )
 
 
-@router.get(
-    "/codal-announcements/lazy/{symbol}",
-    summary="Fetch Codal announcements on-demand for a symbol",
-    description="Fetches Codal announcements from BrsApi API for a specific symbol, stores them in DB, and returns them. Uses lazy per-symbol approach.",
-)
+@router.get("/codal-announcements/lazy/{symbol}", summary="Fetch Codal for an exact symbol")
 async def get_codal_announcements_lazy(
     symbol: str,
-    page: int = Query(1, ge=1, le=100, description="Page number"),
+    page: int = Query(1, ge=1),
+    session: AsyncSession = Depends(get_db_session),
+    l30: str | None = Query(None, max_length=200),
+    title: str | None = Query(None, max_length=500),
+    date_start: str | None = Query(None, max_length=10),
+    date_end: str | None = Query(None, max_length=10),
+    date_field: str = Query("date_send"),
+) -> ApiResponse[dict[str, Any]]:
+    return await search_codal_provider(session, symbol, l30, title, date_start, date_end, date_field, page)
+
+
+@router.get("/codal-announcements/provider-search", summary="Search and store one BrsApi Codal v2 page")
+async def get_codal_provider_search(
+    l18: str | None = Query(None, max_length=200),
+    l30: str | None = Query(None, max_length=200),
+    title: str | None = Query(None, max_length=500),
+    date_start: str | None = Query(None, max_length=10),
+    date_end: str | None = Query(None, max_length=10),
+    date_field: str = Query("date_send"),
+    page: int = Query(1, ge=1),
     session: AsyncSession = Depends(get_db_session),
 ) -> ApiResponse[dict[str, Any]]:
-    """
-    On-demand fetch of Codal announcements for a specific symbol.
+    return await search_codal_provider(session, l18, l30, title, date_start, date_end, date_field, page)
 
-    Calls the BrsApi ``/Codal/Announcement.php`` endpoint with ``l18=symbol``,
-    stores the parsed announcements in the ``brsapi_codal_announcements`` table
-    (with ``ins_id`` and ``instrument_id`` populated), and returns them.
 
-    This is the **lazy per-symbol** approach — no batch sync needed.
-    """
-    from sqlalchemy import select as _s
-
+async def search_codal_provider(
+    session: AsyncSession,
+    l18: str | None,
+    l30: str | None,
+    title: str | None,
+    date_start: str | None,
+    date_end: str | None,
+    date_field: str,
+    page: int,
+) -> ApiResponse[dict[str, Any]]:
     from brsapi.client import get_client
     from brsapi.config import BrsApiEndpoints
     from brsapi.models.codal import CodalAnnouncementModel
     from brsapi.parsers import CodalParser
+    from brsapi.parsers.errors import BrsApiParseError
     from brsapi.repositories import BulkUpsertRepository
+    from brsapi.services.sync_service import BrsApiSyncService, validate_codal_query
 
     try:
-        client = await get_client()
-
-        # 1. Fetch from BrsApi with l18 param
-        result = await client.fetch(
-            BrsApiEndpoints.CODAL_ANNOUNCEMENT,
-            params={"l18": symbol, "page": str(page)},
+        query = validate_codal_query(
+            date_start=date_start, date_end=date_end, date_field=date_field, page=page,
         )
+    except ValueError as exc:
+        return ApiResponse[dict[str, Any]](success=False, error={"code": "invalid_param", "message": str(exc)})
+
+    params = {key: str(value) for key, value in query.items()}
+    params.update({
+        key: value.strip() for key, value in (("l18", l18), ("l30", l30), ("title", title))
+        if value and value.strip()
+    })
+    try:
+        client = await get_client()
+        result = await client.fetch(BrsApiEndpoints.CODAL_ANNOUNCEMENT, params=params)
         if not result.success or result.value is None:
-            return ApiResponse[dict[str, Any]](success=False, error={"message": result.error or "API fetch failed"})
-
-        # 2. Parse announcements
-        records = CodalParser.parse_announcements_only(result.value.data)
-
-        if not records:
             return ApiResponse[dict[str, Any]](
-                success=True,
-                data={
-                    "symbol": symbol,
-                    "announcements": [],
-                    "count": 0,
-                    "message": "No announcements found for this symbol",
-                },
+                success=False,
+                error={"code": result.error_code or "source_error", "message": result.error or "Codal API fetch failed"},
             )
+        parsed = CodalParser.parse(result.value.data)
+        records = parsed["announcements"]
+        if parsed.get("page", page) != page or parsed.get("date_field", date_field) != date_field:
+            raise BrsApiParseError("Codal response differs from the requested page or date field")
+        if params.get("l18") and any(row["symbol"] != params["l18"] for row in records):
+            raise BrsApiParseError("Codal response includes a different symbol than requested")
+    except BrsApiParseError:
+        return ApiResponse[dict[str, Any]](
+            success=False, error={"code": "parse_error", "message": "Invalid Codal response; nothing stored"},
+        )
+    except Exception:
+        logger.exception("Codal provider search failed")
+        return ApiResponse[dict[str, Any]](
+            success=False, error={"code": "source_error", "message": "Codal API fetch failed"},
+        )
 
-        # 3. Lookup ins_id + instrument_id using SnapshotModel
-        from brsapi.models import SymbolSnapshotModel
-
-        stmt = _s(
-            SymbolSnapshotModel.symbol,
-            SymbolSnapshotModel.ins_id,
-            SymbolSnapshotModel.instrument_id,
-        ).where(SymbolSnapshotModel.symbol == symbol)
-        snap_result = await session.execute(stmt)
-        snap_row = snap_result.one_or_none()
-
-        ins_id = str(snap_row.ins_id) if snap_row and snap_row.ins_id else None
-        instrument_id = str(snap_row.instrument_id) if snap_row and snap_row.instrument_id else None
-
-        # Fallback: try instruments table
-        if not instrument_id:
-            with contextlib.suppress(Exception):
-                from sqlalchemy import column as _c
-                from sqlalchemy import text as _t
-
-                # ``column()``/``text()`` statements are untyped by nature, so the
-                # statement and its cursor are ``Any`` on purpose here.
-                fb_stmt: Any = _s(_c("id")).select_from(_t("instruments")).where(_c("symbol") == symbol)
-                fb_result: CursorResult[Any] = await session.execute(fb_stmt)  # type: ignore[assignment]
-                fb_row = fb_result.scalar_one_or_none()
-                if fb_row:
-                    instrument_id = str(fb_row)
-
-        # 4. Attach ins_id & instrument_id to each record
-        for r in records:
-            if ins_id:
-                r["ins_id"] = ins_id
-            if instrument_id:
-                r["instrument_id"] = instrument_id
-
-        # 5. Store in DB (retry without instrument fields if FK constraint fails)
-        repo = BulkUpsertRepository(session, CodalAnnouncementModel)
-        stored = 0
+    stored = 0
+    if records:
         try:
-            stored = await repo.bulk_insert(records)
+            await BrsApiSyncService()._attach_codal_instrument_refs(session, records)
+            stored = await BulkUpsertRepository(session, CodalAnnouncementModel).bulk_insert(records)
             await session.commit()
         except Exception:
             await session.rollback()
-            # Retry without ins_id/instrument_id in case FK constraint fails
-            for r in records:
-                r.pop("ins_id", None)
-                r.pop("instrument_id", None)
-            try:
-                stored = await repo.bulk_insert(records)
-                await session.commit()
-            except Exception:
-                await session.rollback()
-                stored = 0
-
-        return ApiResponse[dict[str, Any]](
-            success=True,
-            data={
-                "symbol": symbol,
-                "announcements": records,
-                "count": len(records),
-                "stored": stored,
-                "ins_id": ins_id,
-                "instrument_id": instrument_id,
-            },
-        )
-
-    except Exception as exc:
-        logger.exception("Failed to fetch lazy codal announcements for %s", symbol)
-        return ApiResponse[dict[str, Any]](success=False, error={"message": _safe_error_message(exc)})
+            logger.exception("Codal provider records could not be stored")
+            return ApiResponse[dict[str, Any]](
+                success=False,
+                error={"code": "storage_error", "message": "Codal announcements were fetched but could not be stored"},
+            )
+    pages = parsed["count_page"]
+    return ApiResponse[dict[str, Any]](
+        success=True,
+        data={
+            "symbol": params.get("l18"),
+            "announcements": [{k: v for k, v in row.items() if k != "raw_json"} for row in records],
+            "count": len(records),
+            "stored": stored,
+            "status": parsed.get("status", "success" if records else "no_data"),
+            "page": page,
+            "count_page": pages,
+            "count_announcement": parsed["count_announcement"],
+            "out_of_range": bool(pages and page > pages),
+            "date_field": date_field,
+            "account": parsed.get("account", {}),
+            "request": parsed.get("request", {}),
+            "code_http": parsed.get("code_http", 200),
+            "ins_id": records[0].get("ins_id") if records and params.get("l18") else None,
+            "instrument_id": records[0].get("instrument_id") if records and params.get("l18") else None,
+        },
+    )
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -779,6 +827,14 @@ SECTION_DATE_COLUMNS: dict[str, str] = {
     "currency-history": "fetched_at",
     "codal": "date_publish",
 }
+
+# MAX(date) on a TimescaleDB hypertable without a leading index on that date
+# scans every chunk. `brsapi_intraday_trades` has ~192 chunks (~38s for MAX)
+# and `brsapi_crypto_prices` is ~1 GB (~7s). Together they made /data and
+# /brsapi time out. Sync status is still shown for those sections; only the
+# decorative "last data date" badge is omitted. Proper long-term fix: indexes
+# on (trade_date DESC) / (fetched_at DESC).
+_SKIP_LAST_DATA_DATE: frozenset[str] = frozenset({"transaction", "crypto"})
 
 
 # ── Section registry ───────────────────────────────────────────────
@@ -1043,6 +1099,19 @@ SECTIONS: dict[str, dict[str, Any]] = {
     },
 }
 
+# The combined Gold_Currency sync logs per-section endpoint names
+# ("Gold_Currency/gold"), not the config path, so a status lookup by path would
+# report these sections stale forever even though the rows are 5 minutes old.
+_SECTION_SYNC_LOG_PATHS: dict[str, str] = {
+    "gold-coin": "Gold_Currency/gold",
+    "currency": "Gold_Currency/currency",
+}
+
+
+def _sync_log_path(section_id: str, cfg: dict[str, Any]) -> str:
+    """Endpoint name to look up in brsapi_sync_log for a section."""
+    return _SECTION_SYNC_LOG_PATHS.get(section_id, cfg["endpoint"].path)
+
 
 @router.get("/manage/sections",
     summary="List all BrsApi sections with status",
@@ -1072,7 +1141,6 @@ async def list_sections(
     async def build_section(section_id: str, cfg: dict[str, Any]) -> dict[str, Any]:
         try:
             model = cfg["model"]
-            endpoint_path = cfg["endpoint"].path
             table_name = model.__tablename__
 
             # Use pg_stat estimate for fast row count, fall back to COUNT(*)
@@ -1089,7 +1157,7 @@ async def list_sections(
             date_col = SECTION_DATE_COLUMNS.get(section_id)
 
             async def get_last_data_date():
-                if not date_col or not count:
+                if not date_col or not count or section_id in _SKIP_LAST_DATA_DATE:
                     return None
                 try:
                     col = getattr(model, date_col, None)
@@ -1104,7 +1172,7 @@ async def list_sections(
 
             async def get_last_sync():
                 try:
-                    return await sync_repo.last_sync(endpoint_path, max_age_seconds=999999999)
+                    return await sync_repo.last_sync(_sync_log_path(section_id, cfg), max_age_seconds=999999999)
                 except Exception:
                     return None
 
@@ -1202,6 +1270,7 @@ async def sync_section(
                     "items_count": report.items_count,
                     "duration_ms": report.duration_ms,
                     "skipped": report.skipped,
+                    "nav_applicable": report.outcome != "not_applicable",
                     "error": report.error,
                 },
             )
@@ -1233,6 +1302,68 @@ async def sync_section(
             )
         except Exception as exc:
             logger.exception("Sync failed for section %s", section_id)
+            return ApiResponse[dict[str, Any]](
+                success=False,
+                data={"section_id": section_id, "error": _safe_error_message(exc)},
+            )
+
+    # Codal uses the v2 paginated sync: one newest-first page per run with the
+    # dedupe-stop, then the fresh announcements are mirrored into the domain
+    # codal_reports table the /codal UI reads. The generic one-shot path used
+    # to refetch page 1 forever and never reached the UI.
+    if section_id == "codal":
+        # The UI's <input type="date"> sends Gregorian dates; the v2 API only
+        # accepts Jalali YYYY-MM-DD. Convert only Gregorian years (>= 1700);
+        # a Jalali year is 13xx/14xx and is already canonical.
+        def _jalali(value: str | None) -> str | None:
+            if not value:
+                return None
+            import datetime as _dt
+            import re as _re
+
+            m = _re.match(r"(\d{4})-(\d{2})-(\d{2})", value)
+            if not m or int(m.group(1)) < 1700:
+                return value
+            import jdatetime
+
+            return jdatetime.date.fromgregorian(
+                date=_dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            ).strftime("%Y-%m-%d")
+
+        start_jalali, end_jalali = _jalali(date_start), _jalali(date_end)
+        try:
+            report = await sync_svc.sync_codal(
+                session=session,
+                date_start=start_jalali,
+                date_end=end_jalali,
+                # A requested range must be walked fully, not stopped at the
+                # first page whose rows already exist.
+                backfill=bool(start_jalali or end_jalali),
+                # Hard cap: the archive is ~32k pages and a UI click must never
+                # turn into a multi-day walk. Ranges get a bigger (bounded) cap.
+                max_pages=200 if (start_jalali or end_jalali) else 10,
+            )
+            bridged = 0
+            if report.success:
+                from services.codal_reports_bridge import sync_announcements_to_reports
+
+                bridged = await sync_announcements_to_reports(session)
+            return ApiResponse[dict[str, Any]](
+                success=report.success,
+                data={
+                    "endpoint": report.endpoint,
+                    "section_id": section_id,
+                    "success": report.success,
+                    "outcome": report.outcome,
+                    "items_count": report.items_count,
+                    "bridged": bridged,
+                    "duration_ms": report.duration_ms,
+                    "skipped": report.skipped,
+                    "error": report.error,
+                },
+            )
+        except Exception as exc:
+            logger.exception("Codal sync failed")
             return ApiResponse[dict[str, Any]](
                 success=False,
                 data={"section_id": section_id, "error": _safe_error_message(exc)},
@@ -1314,6 +1445,16 @@ async def download_section(
     if not cfg:
         raise HTTPException(status_code=404, detail=f"Section '{section_id}' not found")
 
+    if section_id == "nav":
+        from brsapi.nav_policy import fund_nav_symbol
+
+        if (symbol and not await fund_nav_symbol(session, symbol)) or (live and not symbol):
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "nav_not_applicable", "message": "NAV requires a confirmed fund symbol"},
+            )
+        symbol = symbol.strip() if symbol else None
+
     if live:
         client = await get_client()
 
@@ -1325,7 +1466,12 @@ async def download_section(
         if symbol:
             params["l18"] = symbol
 
-        result = await client.fetch(cfg["endpoint"], params=params or None, category_override=cfg.get("category"))
+        result = await client.fetch(
+            cfg["endpoint"],
+            params=params or None,
+            category_override=cfg.get("category"),
+            **({"nav_session": session} if section_id == "nav" else {}),
+        )
         if not result.success or result.value is None:
             raise HTTPException(status_code=502, detail=f"API fetch failed: {result.error}")
 
@@ -1373,9 +1519,24 @@ async def download_section(
     # for a practical export of the most recent data, so cap the result and
     # make the cap explicit in the response filename.
     stmt = select(model)
+    if section_id == "nav":
+        from brsapi.nav_policy import stored_fund_nav_symbols, valid_nav_observation_sql
+
+        allowed = {symbol} if symbol else await stored_fund_nav_symbols(session)
+        stmt = stmt.where(
+            NavRecordModel.symbol.in_(allowed),
+            valid_nav_observation_sql(NavRecordModel.nav_issue, NavRecordModel.nav_redemption),
+        )
     if symbol and hasattr(model, "symbol"):
         stmt = stmt.where(model.symbol == symbol)
-    if hasattr(model, "created_at"):
+    # Prefer the indexed semantic date column. The TimescaleDB hypertables
+    # (brsapi_intraday_trades: ~192 chunks / millions of rows) have no index on
+    # created_at, so `ORDER BY created_at DESC LIMIT n` forced a full scan and
+    # sort — the download button timed out after 40s. `gregorian_date` is
+    # indexed on the intraday table and gives the newest rows in <1s.
+    if hasattr(model, "gregorian_date"):
+        stmt = stmt.order_by(model.gregorian_date.desc())
+    elif hasattr(model, "created_at"):
         stmt = stmt.order_by(model.created_at.desc())
     elif hasattr(model, "fetched_at"):
         stmt = stmt.order_by(model.fetched_at.desc())
@@ -2720,7 +2881,8 @@ _SYNC_STATUS_SECTIONS: dict[str, tuple[str, int]] = {
     "ime_futures": ("ime-futures", 30),
     "ime_options": ("ime-options", 30),
     "options": ("option", 30),
-    "codal": ("codal", 60),
+    # 30-minute sync cadence → 3x tolerance before the UI calls it stale.
+    "codal": ("codal", 90),
 }
 
 
@@ -2773,7 +2935,7 @@ async def sync_status(
                     count = 0
             entry["record_count"] = int(count or 0)
 
-            last = await sync_repo.last_sync(cfg["endpoint"].path, max_age_seconds=999999999)
+            last = await sync_repo.last_sync(_sync_log_path(section_id, cfg), max_age_seconds=999999999)
             if last and last.completed_at:
                 entry["last_fetched"] = last.completed_at.isoformat()
                 entry["age_minutes"] = round(max(0.0, (utc_now_naive() - last.completed_at).total_seconds() / 60), 1)
@@ -2857,29 +3019,37 @@ async def nav_sync_status(
     This is the endpoint the frontend sync dashboard should read to answer
     "is today's NAV in yet?" and "did the last run mostly succeed?".
     """
-    import jdatetime
-
     from brsapi.models.base import SyncLogModel
+    from brsapi.nav_policy import stored_fund_nav_symbols, valid_nav_observation_sql
     from brsapi.services.sync_service import BrsApiSyncService
+    from core.time import today_jalali_tehran
 
     nav_path = BrsApiEndpoints.NAV.path
 
     # ── 1) Data view (brsapi_nav_records) ───────────────────────────
     latest_date: str | None = None
     distinct_symbols = 0
-    today_jalali = jdatetime.date.today().strftime("%Y-%m-%d")
+    today_jalali = today_jalali_tehran()
     today_symbols: list[str] = []
+    nav_symbols: set[str] = set()
     total_records = 0
     try:
-        r = await session.execute(select(sa_func.max(NavRecordModel.date)))
-        latest_date = r.scalar()
-        r = await session.execute(select(sa_func.count(sa_func.distinct(NavRecordModel.symbol))))
-        distinct_symbols = int(r.scalar() or 0)
-        r = await session.execute(select(sa_func.count()).select_from(NavRecordModel))
-        total_records = int(r.scalar() or 0)
+        nav_symbols = await stored_fund_nav_symbols(session)
+        valid = (
+            NavRecordModel.symbol.in_(nav_symbols),
+            valid_nav_observation_sql(NavRecordModel.nav_issue, NavRecordModel.nav_redemption),
+        )
+        r = await session.execute(
+            select(
+                sa_func.max(NavRecordModel.date),
+                sa_func.count(sa_func.distinct(NavRecordModel.symbol)),
+                sa_func.count(),
+            ).select_from(NavRecordModel).where(*valid)
+        )
+        latest_date, distinct_symbols, total_records = r.one()
         r = await session.execute(
             select(NavRecordModel.symbol)
-            .where(NavRecordModel.date == today_jalali)
+            .where(NavRecordModel.date == today_jalali, *valid)
             .distinct()
             .order_by(NavRecordModel.symbol)
         )
@@ -2988,7 +3158,7 @@ async def section_last_update(
         raise HTTPException(status_code=404, detail=f"Section '{section_id}' not found")
 
     sync_repo = SyncLogRepository(session)
-    last = await sync_repo.last_sync(cfg["endpoint"].path, max_age_seconds=999999999)
+    last = await sync_repo.last_sync(_sync_log_path(section_id, cfg), max_age_seconds=999999999)
 
     if not last:
         return ApiResponse[dict[str, Any] | None](success=True, data=None)

@@ -6,8 +6,8 @@ BrsApi Full Update Script — v2
 Comprehensive updater that:
 1. Auto-creates missing database tables before syncing
 2. Fetches ALL BrsApi endpoints respecting rate limits
-3. **Daily limit: 10,000 requests** (hard stop, regardless of 500/5min limiter)
-4. Per-request rate limit: 500 requests / 5 minutes
+3. **Daily limit: 5,000 requests** (shared hard stop)
+4. Per-request rate limit: 1,000 requests / 5 minutes
 5. Retries HTTP 502 errors (configurable)
 6. Collects ALL errors and reports them grouped by type
 7. Skips already-synced data where possible
@@ -20,7 +20,7 @@ Usage:
     --dry-run:  Show what would be done without executing
     --symbols N:Limit to first N symbols (for testing)
     --retries N: Max retries for 502 errors (default 3)
-    --daily-limit N: Max requests per day (default 10000)
+    --daily-limit N: Max requests per day (default: configured shared daily cap)
     --skip-502:  Skip per-symbol symbols on first 502 instead of retrying (saves daily quota)
 """
 
@@ -36,7 +36,7 @@ import time
 from collections import Counter, deque
 from dataclasses import dataclass
 from datetime import timedelta
-from logging import INFO, FileHandler, Formatter, StreamHandler, getLogger
+from logging import INFO, WARNING, FileHandler, Formatter, StreamHandler, getLogger
 from typing import Any
 
 # Ensure project root is on sys.path
@@ -45,7 +45,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # ── Project imports ──────────────────────────
 import core.database as db_module
 from brsapi.client import BrsApiClient, get_client
-from brsapi.config import BrsApiEndpoints
+from brsapi.config import BrsApiEndpoints, BrsApiSettings
 
 # ── Model imports ─────────────────────────────
 from brsapi.models import (
@@ -77,20 +77,35 @@ from brsapi.parsers import (
     ImeParser,
     TsetmcParser,
 )
+from brsapi.rate_limiter import DEFAULT_GLOBAL_5MIN_LIMIT, DEFAULT_GLOBAL_DAILY_LIMIT
 from brsapi.repositories import BulkUpsertRepository
 from core.database import get_session
 
 logger = getLogger("brsapi_full_update")
 
+# Bound provider operations so one unavailable upstream cannot hold the full
+# update cycle indefinitely. The HTTP client bounds individual attempts; this
+# outer bound also covers provider/parser/storage paths.
+PROVIDER_OPERATION_TIMEOUT_SECONDS = 120.0
+
+
+async def run_bounded_operation(operation, *, timeout_seconds: float):
+    """Run one provider operation with an explicit cancellation boundary."""
+    return await asyncio.wait_for(operation(), timeout=timeout_seconds)
+
 # ──────────────────────────────────────────────
-#  Dual Rate Limiter: 500/5min + 10k/day
+#  Dual Rate Limiter: 1,000/5min + 5,000/day
 # ──────────────────────────────────────────────
 
 
 class DailyRateLimiter:
-    """Hard daily limit: max 10,000 requests per rolling 24h window."""
+    """Hard daily limit for the private/free-tier provider contract."""
 
-    def __init__(self, daily_max: int = 10000):
+    def __init__(self, daily_max: int = DEFAULT_GLOBAL_DAILY_LIMIT):
+        if daily_max < 1 or daily_max > DEFAULT_GLOBAL_DAILY_LIMIT:
+            raise ValueError(
+                f"daily_max must be between 1 and {DEFAULT_GLOBAL_DAILY_LIMIT}"
+            )
         self.daily_max = daily_max
         self._timestamps: deque[float] = deque()
         self._window = timedelta(hours=24)
@@ -136,9 +151,17 @@ class DailyRateLimiter:
 
 
 class WindowRateLimiter:
-    """Sliding window limiter: max N requests per M seconds (e.g., 500/5min)."""
+    """Sliding-window limiter bounded by the private/free-tier contract."""
 
-    def __init__(self, max_requests: int = 500, window_seconds: int = 300):
+    def __init__(
+        self,
+        max_requests: int = DEFAULT_GLOBAL_5MIN_LIMIT,
+        window_seconds: int = 300,
+    ):
+        if max_requests < 1 or max_requests > DEFAULT_GLOBAL_5MIN_LIMIT:
+            raise ValueError(
+                f"max_requests must be between 1 and {DEFAULT_GLOBAL_5MIN_LIMIT}"
+            )
         self.max_requests = max_requests
         self.window_seconds = window_seconds
         self._timestamps: deque[float] = deque()
@@ -170,7 +193,12 @@ class WindowRateLimiter:
 class DualRateLimiter:
     """Combines daily + window rate limiting."""
 
-    def __init__(self, daily_max: int = 10000, window_max: int = 500, window_sec: int = 300):
+    def __init__(
+        self,
+        daily_max: int = DEFAULT_GLOBAL_DAILY_LIMIT,
+        window_max: int = DEFAULT_GLOBAL_5MIN_LIMIT,
+        window_sec: int = 300,
+    ):
         self.daily = DailyRateLimiter(daily_max=daily_max)
         self.window = WindowRateLimiter(max_requests=window_max, window_seconds=window_sec)
 
@@ -398,13 +426,18 @@ class UpdateResult:
     duration_ms: float = 0.0
     error: str | None = None
     skipped: bool = False
+
+
+def update_exit_code(results: list[UpdateResult]) -> int:
+    """Return a non-zero CLI status when any requested operation failed."""
+    return 1 if any(not result.success for result in results) else 0
     symbol: str = ""
 
 
 class BrsApiFullUpdater:
     """
     Orchestrates a full update across all BrsApi endpoints,
-    respecting dual rate limits (500/5min + 10k/day).
+        respecting dual rate limits (1,000/5min + 5,000/day).
     """
 
     def __init__(
@@ -503,6 +536,8 @@ class BrsApiFullUpdater:
         records: list[dict[str, Any]],
         model_class: type,
         truncate_first: bool = False,
+        commit_each_batch: bool = False,
+        batch_size: int = 500,
     ) -> int:
         if self._dry_run:
             logger.info("[DRY-RUN] Would store %d records in %s", len(records), label)
@@ -521,11 +556,32 @@ class BrsApiFullUpdater:
                     await ensure_tables_exist(session)
                     await repo.truncate()
 
+            if batch_size < 1:
+                raise ValueError("batch_size must be positive")
             total = 0
-            for i in range(0, len(records), 500):
-                batch = records[i:i + 500]
+            total_batches = (len(records) + batch_size - 1) // batch_size
+            for batch_number, i in enumerate(range(0, len(records), batch_size), start=1):
+                batch = records[i:i + batch_size]
                 total += await repo.bulk_insert(batch)
-            await session.flush()
+                if commit_each_batch:
+                    # AllSymbols can contain thousands of rows and may run
+                    # alongside historical imports.  Short commits prevent
+                    # one long transaction from hiding progress or retaining
+                    # unnecessary locks.  This is still append/upsert-only;
+                    # no table or existing row is deleted.
+                    await session.commit()
+                    logger.info(
+                        "%s batch %d/%d committed (%d/%d records)",
+                        label,
+                        batch_number,
+                        total_batches,
+                        min(i + len(batch), len(records)),
+                        len(records),
+                    )
+                else:
+                    await session.flush()
+            if not commit_each_batch:
+                await session.flush()
             return total
         except Exception as e:
             self._errors.add(label, str(e), error_type="DBError")
@@ -536,7 +592,10 @@ class BrsApiFullUpdater:
     async def _sync_bulk(
         self, session: Any, endpoint: Any, parser_fn: Any,
         model_class: type, label: str,
-        params: dict[str, str] | None = None, truncate_first: bool = True,
+        params: dict[str, str] | None = None,
+        truncate_first: bool = False,
+        commit_each_batch: bool = False,
+        batch_size: int = 500,
     ) -> UpdateResult | None:
         start = time.monotonic()
         data = await self._fetch(endpoint, label, params=params)
@@ -559,7 +618,9 @@ class BrsApiFullUpdater:
 
         try:
             total = await self._store(session, label, records, model_class,
-                                       truncate_first=truncate_first)
+                                       truncate_first=truncate_first,
+                                       commit_each_batch=commit_each_batch,
+                                       batch_size=batch_size)
         except Exception as e:
             return UpdateResult(
                 endpoint=label, success=False, error=f"StoreError: {e}",
@@ -669,7 +730,7 @@ class BrsApiFullUpdater:
         logger.info("🚀 BrsApi Full Update v2")
         logger.info("   Tables: %s", tables)
         logger.info("   Dry-run: %s", self._dry_run)
-        logger.info("   Window limit: 500 req / 5 min")
+        logger.info("   Window limit: %d req / 5 min", DEFAULT_GLOBAL_5MIN_LIMIT)
         logger.info("   Daily limit: %d req / day", self._rate_limiter.daily.daily_max)
         logger.info("   502 retries: %d", self._max_502_retries)
         logger.info("=" * 60)
@@ -686,7 +747,9 @@ class BrsApiFullUpdater:
             await self._sync_bulk(session, BrsApiEndpoints.ALL_SYMBOLS,
                                   TsetmcParser.parse_all_symbols,
                                   SymbolSnapshotModel, "AllSymbols",
-                                  truncate_first=False  # upsert, don't destroy existing data
+                                  truncate_first=False,  # upsert, don't destroy existing data
+                                  commit_each_batch=True,
+                                  batch_size=250,
                                   )
 
             if self._rate_limiter.daily.remaining_today <= 0:
@@ -779,7 +842,12 @@ class BrsApiFullUpdater:
                             if not allowed:
                                 break
                             try:
-                                report_24h = await svc.sync_gold_currency_pro_history_24h(session, symbol=psym)
+                                report_24h = await run_bounded_operation(
+                                    lambda symbol=psym: svc.sync_gold_currency_pro_history_24h(
+                                        session, symbol=symbol
+                                    ),
+                                    timeout_seconds=PROVIDER_OPERATION_TIMEOUT_SECONDS,
+                                )
                                 logger.info("   Pro history_24h/%s: %s (%d items)",
                                             psym, "OK" if report_24h.success else "FAIL", report_24h.items_count)
                             except Exception as exc:
@@ -796,7 +864,12 @@ class BrsApiFullUpdater:
                             if not allowed:
                                 break
                             try:
-                                report_daily = await svc.sync_gold_currency_pro_daily_history(session, symbol=psym)
+                                report_daily = await run_bounded_operation(
+                                    lambda symbol=psym: svc.sync_gold_currency_pro_daily_history(
+                                        session, symbol=symbol
+                                    ),
+                                    timeout_seconds=PROVIDER_OPERATION_TIMEOUT_SECONDS,
+                                )
                                 logger.info("   Pro daily_history/%s: %s (%d items)",
                                             psym, "OK" if report_daily.success else "FAIL", report_daily.items_count)
                             except Exception as exc:
@@ -818,6 +891,14 @@ class BrsApiFullUpdater:
                 await session.rollback()
                 self._errors.add("commit", str(e), error_type="CommitError")
                 logger.error("❌ Bulk commit failed: %s", e)
+
+        # A dry-run is a provider/request plan, not a database inventory scan.
+        # Per-symbol queries can touch large Timescale-backed tables and may
+        # wait behind a long-running ingestion transaction. Keeping dry-run
+        # side-effect-free also makes ``--dry-run`` safe on an unavailable DB.
+        if self._dry_run:
+            logger.info("[DRY-RUN] Skipping per-symbol database queries and writes")
+            return self._finalize()
 
         # ── Step 2: Per-symbol endpoints ──────
         if self._rate_limiter.daily.remaining_today <= 0:
@@ -972,7 +1053,7 @@ class BrsApiFullUpdater:
 
 
 async def main():
-    parser = argparse.ArgumentParser(description="BrsApi Full Update v2 — 10k/day limit, error reporting, auto-create tables")
+    parser = argparse.ArgumentParser(description="BrsApi Full Update v2 — 5,000/day safety limit, error reporting, auto-create tables")
     parser.add_argument("--api-key", help="BrsApi API key (or BRSAPI_API_KEY env)")
     parser.add_argument("--tables", default="all",
                         help="Comma-separated: symbols,index,nav,options,ime,commodity,crypto,"
@@ -980,7 +1061,12 @@ async def main():
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--symbols", type=int, default=None, help="Limit to N symbols")
     parser.add_argument("--retries", type=int, default=3, help="Max retries for 502 errors (default: 3)")
-    parser.add_argument("--daily-limit", type=int, default=10000, help="Max requests per day (default: 10000)")
+    parser.add_argument(
+        "--daily-limit",
+        type=int,
+        default=None,
+        help="Max requests per day (default: BRSAPI_GLOBAL_DAILY_LIMIT, capped at 5000)",
+    )
     parser.add_argument("--skip-502", action="store_true",
                         help="Skip per-symbol endpoints on first 502 (no retry, saves daily quota)")
     parser.add_argument("--log-file", type=str,
@@ -1007,6 +1093,10 @@ async def main():
     # Setup root logger
     root = getLogger()
     root.setLevel(INFO)
+    # httpx logs full request URLs at INFO; those URLs contain the API key.
+    # Keep transport diagnostics available at WARNING without leaking secrets.
+    getLogger("httpx").setLevel(WARNING)
+    getLogger("httpcore").setLevel(WARNING)
 
     formatter = Formatter("%(asctime)s | %(levelname)-8s | %(message)s", datefmt="%H:%M:%S")
 
@@ -1029,13 +1119,22 @@ async def main():
             print(f"[WARN] Cannot create log file {args.log_file}: {e}", flush=True)
 
     logger.info("🚀 Starting BrsApi Full Update v2")
-    logger.info("   Daily limit: %d requests", args.daily_limit)
-    logger.info("   Window limit: 500 req / 5 min")
+    configured_daily_limit = (
+        args.daily_limit
+        if args.daily_limit is not None
+        else BrsApiSettings().global_daily_limit
+    )
+    logger.info("   Daily limit: %d requests", configured_daily_limit)
+    logger.info("   Window limit: %d req / 5 min", DEFAULT_GLOBAL_5MIN_LIMIT)
     logger.info("   502 retries: %d", args.retries)
     logger.info("   Skip-502: %s", args.skip_502)
 
     client = await get_client()
-    limiter = DualRateLimiter(daily_max=args.daily_limit, window_max=500, window_sec=300)
+    limiter = DualRateLimiter(
+        daily_max=configured_daily_limit,
+        window_max=DEFAULT_GLOBAL_5MIN_LIMIT,
+        window_sec=300,
+    )
     updater = BrsApiFullUpdater(
         client=client,
         rate_limiter=limiter,
@@ -1044,11 +1143,13 @@ async def main():
         skip_502=args.skip_502,
     )
 
+    results: list[UpdateResult] = []
     async for session in get_session():
-        await updater.run(session, tables=table_groups, max_symbols=args.symbols)
+        results = await updater.run(session, tables=table_groups, max_symbols=args.symbols)
 
     await client.stop()
     logger.info("👋 Done. Goodbye!")
+    raise SystemExit(update_exit_code(results))
 
 
 if __name__ == "__main__":

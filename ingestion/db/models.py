@@ -50,7 +50,7 @@ trade_ticks = sa.Table(
 )
 
 market_snapshots = sa.Table(
-    "market_snapshots",
+    "ingestion_market_snapshots",
     metadata,
     sa.Column("id", sa.BigInteger, primary_key=True, autoincrement=True),
     sa.Column("instrument_id", sa.String(50), sa.ForeignKey("instruments.id"), nullable=False),
@@ -66,7 +66,7 @@ market_snapshots = sa.Table(
     sa.Column("eps", sa.Numeric(20, 4), nullable=True),
     sa.Column("base_volume", sa.BigInteger, nullable=False, server_default="0"),
     sa.Column("fetched_at", sa.DateTime(timezone=True), server_default=func.now()),
-    sa.Index("ix_market_snapshots_instrument", "instrument_id"),
+    sa.Index("ix_ingestion_market_snapshots_instrument", "instrument_id"),
 )
 
 orderbook_events = sa.Table(

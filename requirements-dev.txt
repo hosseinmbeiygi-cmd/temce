@@ -14,3 +14,9 @@ torch>=2.1
 shap>=0.44
 imbalanced-learn>=0.12
 import-linter>=2.0
+# fakeredis lets cache_service tests exercise the real Redis path
+# (ZADD/ZREMRANGEBYSCORE/ZCARD via Lua, SET NX PX, EVAL) without
+# spinning up a real Redis server. ``lupa`` is fakeredis' Lua backend;
+# without it scripts raise ``unknown command 'eval'``.
+fakeredis>=2.20
+lupa>=2.0

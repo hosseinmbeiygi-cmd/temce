@@ -124,6 +124,8 @@ class BacktestRunner:
         strategy: Any = None,
         initial_capital: float = 1_000_000_000,
         data: list[dict[str, Any]] | None = None,
+        *,
+        load_torch: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Run a backtest through any engine and return a normalised summary.
@@ -131,7 +133,9 @@ class BacktestRunner:
         ``engine`` is either a canonical name (``"simulator"`` …) or an engine
         instance. ``strategy``/``data`` are used by the bar-based engines
         (simulator, replay, portfolio, backtest_engine); event-driven engines
-        (hybrid) receive their own parameters via ``kwargs``.
+        (hybrid) receive their own parameters via ``kwargs``. Stock engines
+        do not load Torch. A strategy that initializes Torch lazily can
+        request ``load_torch=True`` for seeding before dispatch.
 
         Returns the same dict schema for every engine (see ``_summarize``).
         Raises ``ValueError`` for unknown engines and ``RuntimeError`` when an
@@ -139,7 +143,8 @@ class BacktestRunner:
         """
         from core.seed import set_global_seed
 
-        set_global_seed(int(kwargs.pop("seed", 42)))
+        name = self.resolve(engine)
+        set_global_seed(int(kwargs.pop("seed", 42)), load_torch=load_torch)
 
         # BT-09: validate config before dispatching so callers surface missing
         # fields early rather than getting a cryptic engine error.
@@ -149,7 +154,6 @@ class BacktestRunner:
         if _errors:
             logger.warning("BT-09: BacktestRunner received invalid config: %s", _errors)
 
-        name = self.resolve(engine)
         if name in DEPRECATED_ENGINES:
             warnings.warn(
                 f"Backtest engine {name!r} is deprecated (audit D1) — use "

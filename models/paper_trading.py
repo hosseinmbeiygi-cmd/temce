@@ -34,9 +34,16 @@ class PaperSignalSnapshotModel(TimestampMixin, Base):
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
     batch_id: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
     generated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
+    # NULL identifies a system-generated public journal row.  User-created
+    # snapshots carry the authenticated owner and are never exposed to other
+    # users by the HTTP journal route.
+    user_id: Mapped[str | None] = mapped_column(String(50), index=True)
+    # Nullable for legacy/system-generated rows. Tenant-scoped API writes set it.
+    tenant_id: Mapped[str | None] = mapped_column(String(50), index=True)
 
     # ── Core signal identity ──
     symbol: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     name: Mapped[str | None] = mapped_column(String(120))
     market: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
     direction: Mapped[str] = mapped_column(String(10), nullable=False, index=True)
@@ -75,9 +82,12 @@ class PaperTradeModel(TimestampMixin, Base):
     # before per-user isolation; NULL rows remain visible to everyone (shared
     # demo book) while new writes are always scoped to their owner.
     user_id: Mapped[str | None] = mapped_column(String(50), index=True)
+    # Nullable for legacy rows; tenant-scoped API writes set it.
+    tenant_id: Mapped[str | None] = mapped_column(String(50), index=True)
     signal_snapshot_id: Mapped[str | None] = mapped_column(String(50), index=True)
 
     symbol: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     name: Mapped[str | None] = mapped_column(String(120))
     market: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
     timeframe: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
@@ -109,11 +119,16 @@ class PaperTradeModel(TimestampMixin, Base):
 
 
 class PaperEquityModel(TimestampMixin, Base):
-    """Daily equity curve of the paper-trading account."""
+    """Daily equity curve of one authenticated paper-trading account."""
 
     __tablename__ = "paper_equity_history"
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    # Nullable only for legacy rows. New API writes always set the owner and
+    # read paths must filter by it; legacy rows are not exposed by user routes.
+    user_id: Mapped[str | None] = mapped_column(String(50), index=True)
+    # Nullable for legacy rows; tenant-scoped API writes set it.
+    tenant_id: Mapped[str | None] = mapped_column(String(50), index=True)
     date: Mapped[str] = mapped_column(String(10), nullable=False, index=True)
     equity: Mapped[float] = mapped_column(Float, nullable=False)
     cash: Mapped[float] = mapped_column(Float, default=0)

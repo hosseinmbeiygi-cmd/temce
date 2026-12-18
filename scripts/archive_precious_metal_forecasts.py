@@ -9,7 +9,7 @@ Usage:
     python scripts/archive_precious_metal_forecasts.py --api-base http://127.0.0.1:8000/api/v1
 
 If the local API is unavailable, the script automatically downloads from
-BrsApi.ir when ``BRSAPI_API_KEY`` is present in the environment or ``.env``.
+BrsApi.ir only when explicitly enabled and a configured key is available.
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ import argparse
 import asyncio
 import contextlib
 import json
-import os
 import sys
 import urllib.error
 import urllib.parse
@@ -42,10 +41,19 @@ if load_dotenv is not None:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from brsapi.legacy_guard import (
+    LegacyProviderDisabled,
+    LegacyRequestBudgetExhausted,
+    guarded_urlopen,
+    require_live_enabled,
+)
+
 
 def _fetch_json(url: str, timeout: float = 8.0) -> Any:
     request = urllib.request.Request(url, headers={"Accept": "application/json"})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
+    opener = guarded_urlopen if host == "brsapi.ir" or host.endswith(".brsapi.ir") else urllib.request.urlopen
+    with opener(request, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -110,10 +118,13 @@ def _collect_prices(api_base: str) -> tuple[dict[str, dict[str, Any]], list[str]
             errors.append(f"database: {exc}")
 
     # Automatic direct-download fallback: do not require the local FastAPI
-    # process to be running when a BrsApi key is configured.
+    # process when BrsApi is explicitly enabled and a key is configured.
     if not prices:
-        api_key = os.environ.get("BRSAPI_API_KEY", "").strip()
-        if api_key:
+        try:
+            api_key = require_live_enabled().api_key.strip()
+        except LegacyProviderDisabled as exc:
+            errors.append(f"brsapi-direct: {exc}")
+        else:
             direct_endpoints = (
                 ("https://api.brsapi.ir/Market/Gold_Currency_Pro.php?key=" + urllib.parse.quote(api_key) + "&section=gold_coin", "brsapi-direct-gold"),
                 ("https://api.brsapi.ir/Market/Commodity.php?key=" + urllib.parse.quote(api_key), "brsapi-direct-commodities"),
@@ -125,10 +136,15 @@ def _collect_prices(api_base: str) -> tuple[dict[str, dict[str, Any]], list[str]
                         symbol = _symbol(item)
                         if value is not None and symbol:
                             prices[symbol] = {"price": value, "source": source, "raw": item}
-                except (OSError, ValueError, urllib.error.URLError) as exc:
+                except (LegacyProviderDisabled, LegacyRequestBudgetExhausted) as exc:
                     errors.append(f"{source}: {exc}")
-        else:
-            errors.append("brsapi-direct: BRSAPI_API_KEY is not configured")
+                    break
+                except urllib.error.HTTPError as exc:
+                    errors.append(f"{source}: HTTP {exc.code}")
+                    if exc.code in (401, 402, 403, 429) or 300 <= exc.code < 400:
+                        break
+                except (OSError, ValueError) as exc:
+                    errors.append(f"{source}: {type(exc).__name__}")
     return prices, errors
 
 

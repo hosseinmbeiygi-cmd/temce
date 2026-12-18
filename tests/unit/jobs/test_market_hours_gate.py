@@ -78,6 +78,10 @@ def patch_now():
 
         patcher = patch("pytz.timezone", side_effect=_timezone)
         patcher.start()
+        # These legacy clock-window tests verify weekday/time boundaries, not
+        # the separately tested holiday-calendar gate.  Keep the fixture
+        # deterministic when the repository calendar is updated.
+        patch("jobs.market_hours.load_market_holidays", return_value=frozenset()).start()
         return patcher
 
     yield _patch
@@ -144,14 +148,16 @@ class TestIsTehranCodalWindow:
         assert is_tehran_codal_window() is False
 
     def test_codal_closed_late_evening(self, patch_now):
-        dt = _tehran_dt(2026, 8, 2, 19, 0, weekday=2)  # Wed 19:00
+        dt = _tehran_dt(2026, 8, 2, 21, 0, weekday=2)  # Wed 21:00
         patch_now(dt)
         assert is_tehran_codal_window() is False
 
-    def test_codal_closed_weekend(self, patch_now):
-        dt = _tehran_dt(2026, 8, 2, 11, 0, weekday=4)  # Fri
-        patch_now(dt)
-        assert is_tehran_codal_window() is False
+    def test_codal_open_weekend(self, patch_now):
+        # Codal filings continue on the Tehran weekend (Thursday/Friday), so
+        # the feed window must stay open during the day.
+        for weekday in (3, 4):  # Thu, Fri
+            patch_now(_tehran_dt(2026, 8, 2, 11, 0, weekday=weekday))
+            assert is_tehran_codal_window() is True
 
 
 # ──────────────────────────────────────────────
@@ -174,6 +180,7 @@ class TestRunJobMarketHoursGate:
         service = AsyncMock()
         report = MagicMock(success=True, items_count=10, duration_ms=100.0, error=None)
         service.sync = AsyncMock(return_value=report)
+        service.sync_all_symbols_by_types = AsyncMock(return_value=[report])
         registry._client = MagicMock()
         with (
             patch("brsapi.jobs.registry.get_session") as mock_gs,
@@ -185,10 +192,10 @@ class TestRunJobMarketHoursGate:
 
     async def test_market_hours_job_skipped_outside_hours(self, registry):
         """``brsapi_all_symbols`` must NOT call the API outside trading hours."""
-        with patch("brsapi.jobs.registry.is_tehran_market_open", return_value=False):
+        with patch("brsapi.jobs.registry.tehran_market_open_for_sync", return_value=False):
             result, service = await self._run(registry, "brsapi_all_symbols")
         assert result is None
-        service.sync.assert_not_called()
+        service.sync_all_symbols_by_types.assert_not_called()
 
     async def test_codal_job_skipped_outside_office_window(self, registry):
         """``brsapi_codal`` must NOT call the API when the office window is closed."""
@@ -206,21 +213,21 @@ class TestRunJobMarketHoursGate:
 
     async def test_market_hours_job_runs_inside_hours(self, registry):
         """``brsapi_all_symbols`` must call the API inside trading hours."""
-        with patch("brsapi.jobs.registry.is_tehran_market_open", return_value=True):
+        with patch("brsapi.jobs.registry.tehran_market_open_for_sync", return_value=True):
             result, service = await self._run(registry, "brsapi_all_symbols")
         assert result is not None
-        service.sync.assert_awaited_once()
+        service.sync_all_symbols_by_types.assert_awaited_once()
 
     async def test_forced_run_bypasses_gate(self, registry):
         """``force=True`` (manual run) must bypass the gate."""
-        with patch("brsapi.jobs.registry.is_tehran_market_open", return_value=False):
+        with patch("brsapi.jobs.registry.tehran_market_open_for_sync", return_value=False):
             result, service = await self._run(registry, "brsapi_all_symbols", force=True)
         assert result is not None
-        service.sync.assert_awaited_once()
+        service.sync_all_symbols_by_types.assert_awaited_once()
 
     async def test_global_market_job_never_gated(self, registry):
         """Gold/currency/crypto jobs must run 24/7 (no gate flag)."""
-        with patch("brsapi.jobs.registry.is_tehran_market_open", return_value=False):
+        with patch("brsapi.jobs.registry.tehran_market_open_for_sync", return_value=False):
             result, service = await self._run(registry, "brsapi_gold_currency")
         assert result is not None
         service.sync_gold_currency.assert_awaited_once()
@@ -230,9 +237,11 @@ class TestRunJobMarketHoursGate:
         registry._client = MagicMock()
         session = AsyncMock()
         service = AsyncMock()
-        service.sync = AsyncMock(return_value=MagicMock(success=True, items_count=5, duration_ms=50.0))
+        service.sync_all_symbols_by_types = AsyncMock(
+            return_value=[MagicMock(success=True, items_count=5, duration_ms=50.0)]
+        )
         with (
-            patch("brsapi.jobs.registry.is_tehran_market_open", return_value=False),
+            patch("brsapi.jobs.registry.tehran_market_open_for_sync", return_value=False),
             patch("brsapi.jobs.registry.get_session") as mock_gs,
             patch("brsapi.jobs.registry.BrsApiSyncService") as mock_svc_cls,
         ):
@@ -240,13 +249,13 @@ class TestRunJobMarketHoursGate:
             mock_svc_cls.return_value = service
             result = await registry.run_job_now("brsapi_all_symbols")
         assert result["success"] is True
-        service.sync.assert_awaited_once()
+        service.sync_all_symbols_by_types.assert_awaited_once()
 
     async def test_run_job_now_respects_gate_when_force_false(self, registry):
         """``run_job_now(force=False)`` must skip and report a clear message."""
         registry._client = MagicMock()
         with (
-            patch("brsapi.jobs.registry.is_tehran_market_open", return_value=False),
+            patch("brsapi.jobs.registry.tehran_market_open_for_sync", return_value=False),
             patch("brsapi.jobs.registry.get_session") as mock_gs,
             patch("brsapi.jobs.registry.BrsApiSyncService") as mock_svc_cls,
         ):
@@ -273,7 +282,7 @@ class TestLegacySyncJobsGate:
         from jobs.definitions.sync_jobs import SyncQuotesJob
 
         job = SyncQuotesJob()
-        with patch("jobs.definitions.sync_jobs.is_tehran_market_open", return_value=False):
+        with patch("jobs.definitions.sync_jobs.tehran_market_open_for_sync", return_value=False):
             result = await job.execute(context)
         assert result.success is True
         assert result.data.get("skipped") is True
@@ -285,7 +294,7 @@ class TestLegacySyncJobsGate:
         # sync_jobs imports get_client/BrsApiSyncService/get_session locally
         # inside execute(), so patch them at their real module locations.
         with (
-            patch("jobs.definitions.sync_jobs.is_tehran_market_open", return_value=True),
+            patch("jobs.definitions.sync_jobs.tehran_market_open_for_sync", return_value=True),
             patch("brsapi.client.get_client", return_value=AsyncMock(return_value=MagicMock())),
             patch("core.database.get_session") as mock_gs,
             patch("brsapi.services.sync_service.BrsApiSyncService") as mock_svc_cls,
@@ -312,7 +321,7 @@ class TestLegacySyncJobsGate:
         from jobs.definitions.sync_jobs import SyncInstrumentsJob
 
         job = SyncInstrumentsJob()
-        with patch("jobs.definitions.sync_jobs.is_tehran_market_open", return_value=False):
+        with patch("jobs.definitions.sync_jobs.tehran_market_open_for_sync", return_value=False):
             result = await job.execute(context)
         assert result.success is True
         assert result.data.get("skipped") is True

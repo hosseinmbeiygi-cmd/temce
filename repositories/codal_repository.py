@@ -6,12 +6,11 @@ ORM model.  Falls back to in-memory storage when no SQLAlchemy session is given.
 
 from __future__ import annotations
 
-import contextlib
-
-from sqlalchemy import desc, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.result import PaginatedResult, Result
+from core.time.market_dates import parse_market_date
 from domain.codal.disclosure import Disclosure
 from models.codal import CodalReportModel
 from repositories.base_repository import InMemoryRepository
@@ -97,8 +96,48 @@ class CodalRepository:
         return Result.ok(None)
 
 
+def _newest_report_order():
+    # OFFSET pages need a total order even when multiple reports share a date.
+    return (
+        CodalReportModel.publish_date.desc().nulls_last(),
+        CodalReportModel.created_at.desc().nulls_last(),
+        CodalReportModel.id.desc(),
+    )
+
+
 class _CodalDbRepo(DbRepository[Disclosure, CodalReportModel]):
     model_class = CodalReportModel
+
+    async def list(self, page: int = 1, page_size: int = 100) -> Result[PaginatedResult[Disclosure]]:
+        """Newest-first listing.
+
+        ``DbRepository.list`` has no ORDER BY, so PostgreSQL returned rows in
+        arbitrary heap order and years-old announcements appeared on page 1.
+        """
+        from sqlalchemy import func as sa_func
+
+        total_result = await self.session.execute(
+            select(sa_func.count()).select_from(CodalReportModel)
+        )
+        total = total_result.scalar() or 0
+
+        stmt = (
+            select(CodalReportModel)
+            .order_by(*_newest_report_order())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        result = await self.session.execute(stmt)
+        rows = result.scalars().all()
+        return Result.ok(
+            PaginatedResult(
+                items=[self._to_domain(r) for r in rows],
+                total=total,
+                page=page,
+                page_size=page_size,
+                total_pages=max(1, (total + page_size - 1) // page_size),
+            )
+        )
 
     async def get_by_instrument(
         self, instrument_id: str, page: int = 1, page_size: int = 50
@@ -114,7 +153,7 @@ class _CodalDbRepo(DbRepository[Disclosure, CodalReportModel]):
         stmt = (
             select(CodalReportModel)
             .where(CodalReportModel.instrument_id == instrument_id)
-            .order_by(desc(CodalReportModel.publish_date))
+            .order_by(*_newest_report_order())
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
@@ -144,7 +183,7 @@ class _CodalDbRepo(DbRepository[Disclosure, CodalReportModel]):
         stmt = (
             select(CodalReportModel)
             .where(CodalReportModel.symbol == symbol)
-            .order_by(desc(CodalReportModel.publish_date))
+            .order_by(*_newest_report_order())
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
@@ -161,13 +200,7 @@ class _CodalDbRepo(DbRepository[Disclosure, CodalReportModel]):
         )
 
     def _to_domain(self, orm: CodalReportModel) -> Disclosure:
-        from datetime import date
-
-        pub_date = None
-        if orm.publish_date:
-            # Try ISO format first
-            with contextlib.suppress(ValueError, TypeError):
-                pub_date = date.fromisoformat(orm.publish_date)
+        market_date = parse_market_date(orm.publish_date)
 
         return Disclosure(
             id=orm.id,
@@ -175,7 +208,7 @@ class _CodalDbRepo(DbRepository[Disclosure, CodalReportModel]):
             title=f"{orm.report_type or ''} {orm.fiscal_year or ''}".strip(),
             symbol=orm.symbol or "",
             company_name=orm.company_name or "",
-            publish_date=pub_date,
+            publish_date=market_date.gregorian_date if market_date else None,
             fiscal_year=orm.fiscal_year or "",
             period=orm.period or "",
             disclosure_type=orm.report_type or "",

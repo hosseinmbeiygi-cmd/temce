@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
 import pytest
 
 from core.config import settings as app_settings
@@ -92,7 +94,11 @@ def cache(monkeypatch):
 
 
 def _svc(user) -> UserService:
-    return UserService(_FakeSession(user))
+    service = UserService(_FakeSession(user))
+    # These unit tests use an in-memory user. The HTTP tests exercise session
+    # persistence with the users and user_sessions tables.
+    service._register_session = AsyncMock()
+    return service
 
 
 # ── Recovery codes ───────────────────────────────────────────────────────
@@ -247,11 +253,15 @@ async def test_enrollment_start_finish_issues_tokens_and_codes(cache, monkeypatc
     login = await svc.login("testuser", "testpass")
     start = await svc.start_enrollment(login.value["mfa_token"], "testpass")
     assert start.success
-    assert start.value["uri"].startswith("otpauth://totp/")
+    # The provisioning secret/URI is never returned to the client.  The
+    # one-time ticket is redeemed by the provisioning-image endpoint.
+    assert start.value["qr_ticket"]
+    assert "uri" not in start.value
+    assert "secret" not in start.value
     assert start.value["mfa_token"] != login.value["mfa_token"]
 
     finish = await svc.finish_enrollment(
-        start.value["mfa_token"], generate_totp(start.value["secret"])
+        start.value["mfa_token"], generate_totp(user.totp_secret)
     )
     assert finish.success
     assert finish.value["access_token"]
@@ -284,6 +294,15 @@ async def test_enrollment_requires_the_password(cache, monkeypatch):
 
 
 # ── TOTP replay protection ───────────────────────────────────────────────
+
+
+async def test_login_challenge_cannot_replace_an_enabled_factor(cache):
+    user = _FakeUser(totp_enabled=True, totp_secret=generate_totp_secret())
+    service = _svc(user)
+    challenge = await service.login(user.username, "testpass")
+    attempt = await service.start_enrollment(challenge.value["mfa_token"], "testpass")
+    assert not attempt.success
+    assert user.totp_enabled
 
 
 async def test_totp_code_cannot_be_replayed(cache):

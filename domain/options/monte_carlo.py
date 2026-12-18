@@ -13,9 +13,9 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+from scipy.stats import norm
 
 from core.trading_constants import TRADING_DAYS_PER_YEAR_GLOBAL
-from scipy.stats import norm
 
 # ── European (GBSM with continuous carry q) ──────────────────────────────────
 
@@ -164,11 +164,14 @@ def monte_carlo_american_lsm(
         continuation = basis @ coeffs
         exercise_now = intrinsic_now[itm] >= continuation
         idx = np.where(itm)[0][exercise_now]
+        # Every cashflow that has not been exercised at this step moves one
+        # period toward t=0.  Discount the whole vector once, then replace
+        # the paths exercised now with their intrinsic value.  This is
+        # algebraically equivalent to the old ``setdiff1d`` branch but avoids
+        # rebuilding an O(n_paths) index array at every time step.
+        cashflow *= discount_step
         cashflow[idx] = intrinsic_now[idx]
         exercise_time[idx] = t
-        # Update non-exercised paths: discount by one step
-        non_ex = np.setdiff1d(np.arange(paths.shape[1]), idx, assume_unique=False)
-        cashflow[non_ex] = discount_step * cashflow[non_ex]
 
     # Final discount to t=0 for cashflows exercised at time > 0
     price_paths = cashflow * (discount_step**exercise_time)

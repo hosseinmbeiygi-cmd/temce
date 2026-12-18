@@ -6,15 +6,11 @@ import json
 import logging
 import os
 
-import requests
+from brsapi.legacy_guard import guarded_get, require_live_enabled
 
 # کلید فقط از محیط (BRSAPI_KEY) خوانده می‌شود — مقادیر هاردکد شده در سورس
 # از طریق git history لو می‌روند.
 API_KEY = (os.environ.get("BRSAPI_API_KEY") or os.environ.get("BRSAPI_KEY") or "").strip()
-if not API_KEY:
-    raise SystemExit(
-        "BRSAPI_KEY تنظیم نشده است. کلید را در .env (یا متغیر محیطی) قرار دهید."
-    )
 BASE_URL = "https://api.brsapi.ir"
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 DATES_CACHE_DIR = "symbol_trade_days"
@@ -35,8 +31,9 @@ def get_active_trade_dates(symbol: str) -> list:
 
     logging.info(f"دریافت روزهای معاملاتی واقعی نماد {symbol}...")
     try:
+        require_live_enabled()
         # فراخوانی سابقه قیمت سهم (کندل‌های روزانه)
-        resp = requests.get(
+        resp = guarded_get(
             f"{BASE_URL}/Tsetmc/History.php",
             params={"key": API_KEY, "l18": symbol},
             headers=HEADERS,

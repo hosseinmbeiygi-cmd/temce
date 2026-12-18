@@ -174,6 +174,37 @@ class TestSignalToSnapshot:
 
 class TestSnapshotSignals:
     @pytest.mark.asyncio
+    async def test_list_snapshots_scopes_query_to_authenticated_owner(self) -> None:
+        session = _make_session()
+        count_result = MagicMock()
+        count_result.scalar.return_value = 1
+        rows_result = MagicMock()
+        rows_result.scalars.return_value.all.return_value = [_make_snapshot(id="psnap-owner")]
+        session.execute = AsyncMock(side_effect=[count_result, rows_result])
+
+        result = await PaperTradingService(session=session).list_snapshots(user_id="user-a")
+
+        assert result.success is True
+        assert result.value.total == 1
+        count_statement = str(session.execute.await_args_list[0].args[0])
+        item_statement = str(session.execute.await_args_list[1].args[0])
+        assert "paper_signal_snapshots.user_id" in count_statement
+        assert "paper_signal_snapshots.user_id" in item_statement
+
+    @pytest.mark.asyncio
+    async def test_open_trade_rejects_snapshot_owned_by_another_user(self) -> None:
+        session = _make_session()
+        session.get = AsyncMock(return_value=_make_snapshot(user_id="user-b"))
+
+        result = await PaperTradingService(session=session).open_trade(
+            snapshot_id="psnap-owner", user_id="user-a"
+        )
+
+        assert result.success is False
+        assert "not found" in (result.error or "")
+        session.add.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_persists_new_signals(self) -> None:
         session = _make_session()
         svc = PaperTradingService(session=session)
@@ -318,6 +349,17 @@ class TestCloseTrade:
         assert result.success is False
         assert "already closed" in (result.error or "")
 
+    @pytest.mark.asyncio
+    async def test_legacy_unowned_trade_is_not_visible_to_a_user(self) -> None:
+        session = _make_session()
+        session.get = AsyncMock(return_value=_make_trade(user_id=None))
+        svc = PaperTradingService(session=session)
+
+        result = await svc.close_trade(trade_id="ptrade_1", user_id="user-b")
+
+        assert result.success is False
+        assert "not found" in (result.error or "")
+
 
 # ── auto_close_due_trades ─────────────────────────────────────────────────
 
@@ -420,6 +462,36 @@ class TestGetDashboard:
         assert dash["win_rate"] == 50.0
         assert dash["profit_factor"] == 2.0  # 10000 / 5000
         assert dash["equity"] == pytest.approx(DEFAULT_INITIAL_CAPITAL + 5000 + (5200 - 5000) * 100)
+
+    @pytest.mark.asyncio
+    async def test_equity_history_requires_an_owner_scope(self) -> None:
+        session = _make_session()
+        session.execute = AsyncMock(
+            return_value=MagicMock(scalars=MagicMock(return_value=MagicMock(all=MagicMock(return_value=[]))))
+        )
+        svc = PaperTradingService(session=session)
+
+        await svc.get_equity_history(limit=30, user_id="user-a")
+
+        statement = session.execute.await_args.args[0]
+        assert "paper_equity_history.user_id" in str(statement)
+
+    @pytest.mark.asyncio
+    async def test_user_dashboard_excludes_unowned_legacy_rows(self) -> None:
+        session = _make_session()
+        session.execute = AsyncMock(
+            side_effect=[
+                MagicMock(scalar=MagicMock(return_value=0)),
+                MagicMock(scalars=MagicMock(return_value=MagicMock(all=MagicMock(return_value=[])))),
+                MagicMock(scalars=MagicMock(return_value=MagicMock(all=MagicMock(return_value=[])))),
+            ]
+        )
+        svc = PaperTradingService(session=session)
+
+        await svc.get_dashboard(user_id="user-a")
+
+        statements = [call.args[0] for call in session.execute.await_args_list]
+        assert all("IS NULL" not in str(statement) for statement in statements)
 
 
 # ── helpers ───────────────────────────────────────────────────────────────

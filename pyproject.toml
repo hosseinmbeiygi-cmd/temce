@@ -22,6 +22,7 @@ dependencies = [
     "apscheduler>=3.10",
     "python-dotenv>=1.0",
     "cryptography>=41.0",
+    "segno==1.6.6",
     "opentelemetry-api>=1.22",
     "opentelemetry-sdk>=1.22",
     "orjson>=3.9",
@@ -60,7 +61,18 @@ dev = [
 target-version = "py311"
 line-length = 120
 indent-width = 4
-exclude = ["code_dump", "*.sh", "*.bat", ".workbuddy-ai"]
+# Archived audit evidence and DE-03 snapshots are preserved for comparison,
+# but are not executable product sources. Keep them out of the product lint
+# gate so the result reflects the current tree rather than copied baselines.
+exclude = [
+    "code_dump",
+    "*.sh",
+    "*.bat",
+    ".workbuddy-ai",
+    "AUDIT_REPORTS",
+    "audit",
+    "de03_per_market_*",
+]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "N", "W", "UP", "B", "SIM", "ARG", "C4"]
@@ -152,7 +164,11 @@ testpaths = ["tests"]
 # ``needs_db`` marks tests that read live PostgreSQL data (the admin dashboard
 # scans ~5.5M rows). They stay in the tree and run with ``-m needs_db``, but the
 # default local run skips them so it stays inside a few minutes.
-addopts = ["--capture=no", "-m", "not needs_db"]
+# The workspace's inherited `.pytest_cache` directory is not writable on some
+# Windows installations.  The cache is an optimization only; disabling the
+# provider keeps test output deterministic and removes the environment warning
+# without touching permissions or deleting user-owned files.
+addopts = ["--capture=no", "-p", "no:cacheprovider", "-m", "not needs_db"]
 # pytest-timeout: the ``signal`` method needs SIGALRM and therefore does not
 # exist on Windows, where the fallback ``thread`` method kills the whole
 # process when a test hangs — one native stall (OpenMP/LightGBM, asyncpg)

@@ -35,6 +35,7 @@ class GoldSnapshotModel(GoldDeskBase):
     __tablename__ = "gold_snapshots"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     display_name: Mapped[str] = mapped_column(String(64), nullable=False)
     asset_type: Mapped[str] = mapped_column(String(16), nullable=False)  # gold, coin, fx, fund
@@ -67,6 +68,7 @@ class GoldFundNAVModel(GoldDeskBase):
     __tablename__ = "gold_fund_nav"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     fund_name: Mapped[str] = mapped_column(String(64), nullable=False)
     date: Mapped[date] = mapped_column(Date, nullable=False)

@@ -21,6 +21,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 COMPOSE = ROOT / "docker-compose.yml"
+PRODUCTION_COMPOSE = ROOT / "docker-compose.production.yml"
+PRIVATE_ENV_TEMPLATE = ROOT / "docs" / "runbooks" / "PRIVATE_SINGLE_USER.env.example"
 
 
 @pytest.fixture(scope="module")
@@ -57,6 +59,84 @@ def test_ingestion_entrypoint_keeps_its_own_service(services: dict) -> None:
     assert ingestion["build"]["dockerfile"] == "Dockerfile"
     assert "INGESTION_DB_DSN" in " ".join(ingestion["environment"])
     assert "INGESTION_REDIS_URL" in " ".join(ingestion["environment"])
+
+
+def test_local_stack_has_a_dedicated_scheduler(services: dict) -> None:
+    """The API is not the scheduler, so the local stack must still run jobs."""
+    scheduler = services["scheduler"]
+
+    assert scheduler["build"]["dockerfile"] == "Dockerfile.scheduler"
+    assert scheduler["depends_on"]["timescaledb"]["condition"] == "service_healthy"
+    assert scheduler["depends_on"]["redis"]["condition"] == "service_started"
+    environment = " ".join(scheduler["environment"])
+    assert "DATABASE_URL=" in environment
+    assert "REDIS_URL=" in environment
+    assert "JOB_QUEUE_TOKEN=" in environment
+
+
+def test_live_provider_settings_reach_the_local_runtime_services(services: dict) -> None:
+    """Private mode must not start with a silent provider configuration gap."""
+    for name in ("api", "worker", "scheduler"):
+        environment = " ".join(services[name]["environment"])
+        assert "BRSAPI_ENABLED=" in environment, name
+        assert "BRSAPI_API_KEY=" in environment, name
+        assert "BRSAPI_GLOBAL_DAILY_LIMIT=" in environment, name
+        assert "BRSAPI_GLOBAL_5MIN_LIMIT=" in environment, name
+        assert "BRSAPI_VERIFY_SSL=" in environment, name
+
+    api_environment = " ".join(services["api"]["environment"])
+    assert "AUTH_DISABLED=" in api_environment
+    assert "REGISTRATION_OPEN=" in api_environment
+
+
+def test_runtime_services_receive_explicit_auth_signing_configuration(services: dict) -> None:
+    """Container images do not contain ``.env``; auth secrets must be injected."""
+    for name in ("api", "worker", "scheduler"):
+        environment = " ".join(services[name]["environment"])
+        assert "SECRET_KEY=${SECRET_KEY:?SECRET_KEY must be set in .env}" in environment, name
+
+    api_environment = " ".join(services["api"]["environment"])
+    assert "AUTH_COOKIE_SECURE=${AUTH_COOKIE_SECURE:-false}" in api_environment
+    assert "CSRF_ENFORCE_TOKEN=${CSRF_ENFORCE_TOKEN:-true}" in api_environment
+    assert "CORS_ORIGINS=${CORS_ORIGINS:-[\"http://localhost:3000\"]}" in api_environment
+
+
+def test_frontend_does_not_bake_an_internal_docker_api_url_into_browser_config(
+    services: dict,
+) -> None:
+    environment = " ".join(services["frontend"].get("environment", []))
+
+    assert "NEXT_PUBLIC_API_URL=http://api:8000" not in environment
+    assert "CURRENCY_API_URL=http://currency:8002" in environment
+
+
+def test_private_single_user_env_template_is_closed_and_credential_free() -> None:
+    """The copyable private template must not enable an unsafe bootstrap state."""
+    text = PRIVATE_ENV_TEMPLATE.read_text(encoding="utf-8")
+
+    assert "PRIVATE_MODE=true" in text
+    assert "AUTH_DISABLED=false" in text
+    assert "REGISTRATION_OPEN=false" in text
+    assert "BRSAPI_ENABLED=false" in text
+    assert "SECRET_KEY=<" in text
+    assert "DEV_POSTGRES_PASSWORD=<" in text
+    assert "BRSAPI_API_KEY=<" in text
+
+
+def test_local_compose_defaults_to_authenticated_private_mode(services: dict) -> None:
+    """A forgotten local .env must not silently disable the private gate."""
+    for name in ("api", "worker", "scheduler"):
+        environment = " ".join(services[name]["environment"])
+        assert "PRIVATE_MODE=${PRIVATE_MODE:-true}" in environment, name
+        assert "AUTH_DISABLED=${AUTH_DISABLED:-false}" in environment, name
+        assert "REGISTRATION_OPEN=${REGISTRATION_OPEN:-false}" in environment, name
+
+
+def test_production_compose_explicitly_disables_private_bypass() -> None:
+    text = PRODUCTION_COMPOSE.read_text(encoding="utf-8")
+
+    assert 'PRIVATE_MODE: "false"' in text
+    assert 'AUTH_DISABLED: "false"' in text
 
 
 def test_dead_ingestion_env_is_not_left_on_the_api_service(services: dict) -> None:

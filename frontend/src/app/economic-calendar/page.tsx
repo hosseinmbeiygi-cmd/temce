@@ -2,7 +2,6 @@
 
 import { useState, useMemo } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import Link from "next/link";
 import AppLayout from "@/components/layout/AppLayout";
 import Skeleton from "@/components/Skeleton";
 import { apiGet, apiPost, apiDelete } from "@/lib/api";
@@ -103,8 +102,6 @@ export default function EconomicCalendarPage() {
     categories: [],
   });
   const today = new Date().toISOString().slice(0, 10);
-  const queryClient = useQueryClient();
-
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ["economic-calendar", selectedCategory, minImportance],
     queryFn: async () => {
@@ -121,7 +118,7 @@ export default function EconomicCalendarPage() {
 
   const events = data?.events || [];
   const categories = data?.categories || [];
-  const grouped = data?.grouped || {};
+  const grouped = useMemo(() => data?.grouped || {}, [data?.grouped]);
   const dates = useMemo(() => {
     const d = Object.keys(grouped).sort();
     const todayIdx = d.findIndex((dt) => dt === today);

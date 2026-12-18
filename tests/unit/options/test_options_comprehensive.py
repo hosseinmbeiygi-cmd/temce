@@ -510,6 +510,7 @@ class TestHigherOrderGreeks:
         analytical value is S*N'(d1)*sqrt(T)*d1*d2/sigma ≈ 9.84.
         """
         import math
+
         from scipy import stats
 
         S, K, T, r, sigma = 100.0, 100.0, 1.0, 0.05, 0.20

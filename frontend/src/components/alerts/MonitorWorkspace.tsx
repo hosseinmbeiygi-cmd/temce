@@ -12,10 +12,12 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import FocusCoveragePanel from "@/components/alerts/FocusCoveragePanel";
 import SymbolSelector from "@/components/SymbolSelector";
 import { apiDelete, apiGet, apiPost, apiPut } from "@/lib/api";
 import { describeApiError } from "@/lib/api-errors";
 import { useNotificationSound } from "@/hooks/useNotificationSound";
+import { validateLedgerInput } from "@/components/alerts/ledger-validation";
 
 type Dict = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -74,13 +76,21 @@ export default function MonitorWorkspace() {
   const [portfolio, setPortfolio] = useState<Dict | null>(null);
   const [health, setHealth] = useState<Dict | null>(null);
   const [notices, setNotices] = useState<Notice[]>([]);
+  const [unacknowledgedCount, setUnacknowledgedCount] = useState<number | null>(null);
   const [settings, setSettings] = useState<Dict | null>(null);
   const [symbol, setSymbol] = useState("");
   const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [refreshError, setRefreshError] = useState("");
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [openId, setOpenId] = useState<string | null>(null);
   const [detail, setDetail] = useState<Dict | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState("");
+  const [pendingRemoval, setPendingRemoval] = useState<{ monitor: MonitorRow; warning: string } | null>(null);
+  const detailRequest = useRef(0);
+  const refreshRequest = useRef(0);
   const [tab, setTab] = useState("summary");
   const [showLedger, setShowLedger] = useState(false);
   const seen = useRef<Set<string> | null>(null);
@@ -89,44 +99,96 @@ export default function MonitorWorkspace() {
   useEffect(() => { playChimeRef.current = playChime; }, [playChime]);
 
   const refresh = useCallback(async () => {
+    // Mutations can refresh while a scheduled poll still carries an older snapshot.
+    const request = ++refreshRequest.current;
+    let degraded = false;
     try {
-      const [m, p, h, n, s] = await Promise.all([
+      const results = await Promise.allSettled([
         apiGet("/alerts/monitors"), apiGet("/alerts/engine/portfolio"), apiGet("/alerts/engine/health"),
         apiGet("/alerts/engine/notifications?limit=30"), apiGet("/alerts/engine/settings"),
       ]);
-      setMonitors(data<{ items: MonitorRow[] }>(m).items);
-      setPortfolio(data<Dict>(p));
-      setHealth(data<Dict>(h));
-      setSettings(data<Dict>(s));
-      const items = data<{ items: Notice[] }>(n).items;
-      setNotices(items);
-      const audible: string[] = data<Dict>(s).settings.notifications.sound_severities ?? [];
-      const soundOn: boolean = data<Dict>(s).settings.notifications.sound_enabled;
-      if (seen.current === null) {
-        seen.current = new Set(items.map((x) => x.id)); // first load: nothing is "new"
-      } else {
-        const fresh = items.filter((x) => !seen.current!.has(x.id));
-        fresh.forEach((x) => seen.current!.add(x.id));
-        const order = ["critical", "risk_warning", "opportunity", "material_change"];
-        const top = order.find((sev) => fresh.some((x) => x.severity === sev));
-        if (top && soundOn && audible.includes(top)) playChimeRef.current(TONES[top]);
+      if (request !== refreshRequest.current) return false;
+      const fulfilled = <T,>(result: PromiseSettledResult<unknown>): T | null =>
+        result.status === "fulfilled" ? data<T>(result.value) : null;
+      const [m, p, h, n, s] = results;
+      const failed = results.filter((result) => result.status === "rejected");
+      if (failed.length === results.length) throw failed[0].reason;
+
+      const monitorData = fulfilled<{ items: MonitorRow[] }>(m);
+      const portfolioData = fulfilled<Dict>(p);
+      const healthData = fulfilled<Dict>(h);
+      const noticeData = fulfilled<{ items: Notice[]; unacknowledged_count?: number | null }>(n);
+      const settingsData = fulfilled<Dict>(s);
+      degraded = failed.length > 0;
+      if (monitorData) setMonitors(monitorData.items);
+      if (portfolioData) setPortfolio(portfolioData);
+      if (healthData) setHealth(healthData);
+      if (settingsData) setSettings(settingsData);
+      if (noticeData) {
+        const items = noticeData.items;
+        setNotices(items);
+        setUnacknowledgedCount(typeof noticeData.unacknowledged_count === "number" && noticeData.unacknowledged_count >= 0
+          ? noticeData.unacknowledged_count
+          : null);
+        if (settingsData?.settings?.notifications) {
+          const audible: string[] = settingsData.settings.notifications.sound_severities ?? [];
+          const soundOn: boolean = settingsData.settings.notifications.sound_enabled;
+          if (seen.current === null) {
+            seen.current = new Set(items.map((x) => x.id)); // first load: nothing is "new"
+          } else {
+            const fresh = items.filter((x) => !seen.current!.has(x.id));
+            fresh.forEach((x) => seen.current!.add(x.id));
+            const order = ["critical", "risk_warning", "opportunity", "material_change"];
+            const top = order.find((sev) => fresh.some((x) => x.severity === sev));
+            if (top && soundOn && audible.includes(top)) playChimeRef.current(TONES[top]);
+          }
+        }
       }
+      setRefreshError(failed.length > 0 ? "بخشی از وضعیت پایش در دسترس نیست؛ داده‌های باقی‌مانده نمایش داده می‌شود." : "");
     } catch (err) {
-      setError(describeApiError(err, "دریافت وضعیت پایش ناموفق بود."));
+      if (request !== refreshRequest.current) return false;
+      degraded = true;
+      setRefreshError(describeApiError(err, "دریافت وضعیت پایش ناموفق بود."));
+    } finally {
+      if (request === refreshRequest.current) setLoading(false);
     }
+    return degraded;
   }, []);
 
   useEffect(() => {
-    refresh();
-    const timer = setInterval(refresh, 30_000);
-    return () => clearInterval(timer);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = (delay: number) => {
+      if (cancelled) return;
+      timer = setTimeout(async () => {
+        if (cancelled) return;
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+          schedule(30_000);
+          return;
+        }
+        const degraded = await refresh();
+        schedule(degraded ? Math.min(delay * 2, 300_000) : 30_000);
+      }, delay);
+    };
+
+    void refresh().then((degraded) => schedule(degraded ? 60_000 : 30_000));
+    return () => {
+      cancelled = true;
+      ++refreshRequest.current;
+      if (timer !== undefined) clearTimeout(timer);
+    };
   }, [refresh]);
 
   const loadDetail = useCallback(async (id: string) => {
+    const request = ++detailRequest.current;
+    setDetailLoading(true); setDetailError("");
     try {
-      setDetail(data<Dict>(await apiGet(`/alerts/monitors/${id}`)));
+      const result = data<Dict>(await apiGet(`/alerts/monitors/${id}`));
+      if (request === detailRequest.current) setDetail(result);
     } catch (err) {
-      setError(describeApiError(err, "دریافت گزارش ناموفق بود."));
+      if (request === detailRequest.current) setDetailError(describeApiError(err, "دریافت گزارش ناموفق بود."));
+    } finally {
+      if (request === detailRequest.current) setDetailLoading(false);
     }
   }, []);
 
@@ -140,23 +202,46 @@ export default function MonitorWorkspace() {
     if (!symbol) { setError("یک نماد انتخاب کنید"); return; }
     const res = data<Dict>(await apiPost("/alerts/monitors", { symbol }, undefined, 120_000));
     setMessage(res.created ? `پایش «${res.monitor.symbol}» آغاز شد.` : `«${res.monitor.symbol}» از قبل در پایش است.`);
+    ++detailRequest.current;
     setSymbol(""); setOpenId(res.monitor.id); setDetail(res.monitor); setTab("summary");
+    setDetailLoading(false); setDetailError("");
     await refresh();
   });
+
+  const finishRemoval = async (m: MonitorRow, res: Dict) => {
+    if (res.removed) setMessage(`پایش «${m.symbol}» متوقف شد${res.position_still_recorded ? " — موقعیت ثبت‌شده همچنان باز است" : ""}.`);
+    if (openId === m.id) { ++detailRequest.current; setOpenId(null); setDetail(null); }
+    await refresh();
+  };
 
   const removeMonitor = (m: MonitorRow) => run(async () => {
-    let res = data<Dict>(await apiDelete(`/alerts/monitors/${m.id}`));
+    const res = data<Dict>(await apiDelete(`/alerts/monitors/${m.id}`));
     if (res.requires_acknowledgement) {
-      if (!window.confirm(res.warning)) return;
-      res = data<Dict>(await apiDelete(`/alerts/monitors/${m.id}?acknowledge_position=true`));
+      setPendingRemoval({ monitor: m, warning: res.warning || "برای توقف پایش، موقعیت باز باید صریحاً تأیید شود." });
+      return;
     }
-    if (res.removed) setMessage(`پایش «${m.symbol}» متوقف شد${res.position_still_recorded ? " — موقعیت ثبت‌شده همچنان باز است" : ""}.`);
-    if (openId === m.id) { setOpenId(null); setDetail(null); }
-    await refresh();
+    await finishRemoval(m, res);
   });
 
+  const confirmPendingRemoval = () => {
+    if (!pendingRemoval) return;
+    const { monitor } = pendingRemoval;
+    setPendingRemoval(null);
+    void run(async () => {
+      const res = data<Dict>(await apiDelete(`/alerts/monitors/${monitor.id}?acknowledge_position=true`));
+      await finishRemoval(monitor, res);
+    });
+  };
+
   const reanalyze = (id: string) => run(async () => {
-    setDetail(data<Dict>(await apiPost(`/alerts/monitors/${id}/analyze`)).monitor);
+    const request = ++detailRequest.current;
+    setOpenId(id); setDetail(null); setTab("summary"); setDetailLoading(true); setDetailError("");
+    try {
+      const result = data<Dict>(await apiPost(`/alerts/monitors/${id}/analyze`));
+      if (request === detailRequest.current) setDetail(result.monitor);
+    } finally {
+      if (request === detailRequest.current) setDetailLoading(false);
+    }
     await refresh();
   });
 
@@ -171,19 +256,25 @@ export default function MonitorWorkspace() {
     await refresh();
   });
 
+  const testBale = () => run(async () => {
+    await apiPost("/alerts/engine/notifications/test-bale");
+    setMessage("پیام آزمایشی توسط بله پذیرفته شد (پذیرش ارائه‌دهنده به معنی دیده‌شدن نیست).");
+    await refresh();
+  });
+
   const patchSettings = (patch: Dict, confirmLoosening = false) => run(async () => {
     await apiPut("/alerts/engine/settings", { patch, confirm_loosening: confirmLoosening });
     await refresh();
   });
 
   const toggle = (m: MonitorRow) => {
-    if (openId === m.id) { setOpenId(null); setDetail(null); return; }
+    if (openId === m.id) { ++detailRequest.current; setOpenId(null); setDetail(null); return; }
     setOpenId(m.id); setDetail(null); setTab("summary"); loadDetail(m.id);
   };
 
   const prefs = settings?.settings?.notifications;
   const riskSettings = settings?.settings?.risk;
-  const unack = notices.filter((n) => !n.acknowledged_at).length;
+  const unack = unacknowledgedCount ?? notices.filter((n) => !n.acknowledged_at).length;
 
   return (
     <div className="space-y-5">
@@ -192,8 +283,10 @@ export default function MonitorWorkspace() {
         «کاغذی» و بر پایهٔ قواعد اعتبارسنجی‌نشده‌اند؛ «بدون معامله» یک نتیجهٔ معتبر است.
       </p>
 
+      <FocusCoveragePanel />
+
       {message && <div className="bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 px-4 py-2 rounded-lg text-sm">{message}</div>}
-      {error && <div className="bg-rose-500/10 border border-rose-500/30 text-rose-400 px-4 py-2 rounded-lg text-sm">{error}</div>}
+      {(error || refreshError) && <div role="alert" className="bg-rose-500/10 border border-rose-500/30 text-rose-400 px-4 py-2 rounded-lg text-sm">{error || refreshError}</div>}
 
       {/* ── portfolio strip ── */}
       {portfolio && (
@@ -247,18 +340,28 @@ export default function MonitorWorkspace() {
       {/* ── health + sound + telegram ── */}
       <div className="glass-card p-4 text-xs flex flex-wrap items-center gap-x-5 gap-y-2">
         <span>دادهٔ بازار: <b className={COVERAGE_TONE[health?.market_data?.status] ?? ""}>{COVERAGE_LABEL[health?.market_data?.status] ?? "—"}</b> <span className="text-gray-500">({when(health?.market_data?.as_of)})</span></span>
-        <span>بازار: {health?.market_open ? "باز" : "بسته"}</span>
+        <span>بازار: {health ? (health.market_open ? "باز" : "بسته") : "—"}</span>
         <button onClick={toggleMute} className="px-2 py-1 rounded-lg bg-surface-800 border border-surface-700">{muted ? "🔕 صدا خاموش" : "🔊 صدا روشن"}</button>
         <button onClick={() => playChime(TONES.risk_warning)} className="px-2 py-1 rounded-lg bg-surface-800 border border-surface-700">آزمایش صدا</button>
         {prefs && (
           <label className="flex items-center gap-1">
-            <input type="checkbox" checked={prefs.telegram_enabled} onChange={(e) => patchSettings({ notifications: { telegram_enabled: e.target.checked } })} /> تلگرام
+            <input type="checkbox" checked={prefs.telegram_enabled ?? false} onChange={(e) => patchSettings({ notifications: { telegram_enabled: e.target.checked } })} /> تلگرام
           </label>
         )}
         <button onClick={testTelegram} disabled={busy} className="px-2 py-1 rounded-lg bg-surface-800 border border-surface-700">آزمایش اتصال تلگرام</button>
         <span className="text-gray-500">
           ربات: {health?.telegram?.bot_configured ? "پیکربندی شده" : "پیکربندی نشده"} | گفتگو: {health?.telegram?.chat_linked ? "متصل" : "متصل نیست"}
         </span>
+        {prefs && (
+          <label className="flex items-center gap-1">
+            <input type="checkbox" checked={prefs.bale_enabled ?? false} onChange={(e) => patchSettings({ notifications: { bale_enabled: e.target.checked } })} /> بله
+          </label>
+        )}
+        <button onClick={testBale} disabled={busy} className="px-2 py-1 rounded-lg bg-surface-800 border border-surface-700">آزمایش اتصال بله</button>
+        <span className="text-gray-500">
+          ربات بله: {health?.bale?.bot_configured ? "پیکربندی شده" : "پیکربندی نشده"} | گفتگو: {health?.bale?.chat_linked ? "متصل" : "متصل نیست"}
+        </span>
+        <BaleLinkControl busy={busy} onDone={refresh} onError={setError} />
         <span className="text-gray-600 basis-full">پخش صدا به اجازهٔ مرورگر (یک کلیک در صفحه) نیاز دارد و در زبانهٔ پس‌زمینه یا بسته تضمین نمی‌شود.</span>
       </div>
 
@@ -271,8 +374,10 @@ export default function MonitorWorkspace() {
       </div>
 
       {/* ── monitors ── */}
-      {monitors.length === 0 ? (
-        <div className="glass-card p-8 text-center text-gray-500 text-sm">هنوز ابزاری در پایش نیست. افزودن ابزار به معنی خرید یا تخصیص سرمایه نیست.</div>
+      {loading ? (
+        <div role="status" className="glass-card p-8 text-center text-gray-500 text-sm">در حال دریافت وضعیت پایش…</div>
+      ) : monitors.length === 0 ? (
+        <div className="glass-card p-8 text-center text-gray-500 text-sm">{refreshError ? "فهرست پایش دریافت نشد؛ پس از برقراری اتصال دوباره بررسی می‌شود." : "هنوز ابزاری در پایش نیست. افزودن ابزار به معنی خرید یا تخصیص سرمایه نیست."}</div>
       ) : monitors.map((m) => (
         <div key={m.id} className="glass-card p-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -286,10 +391,18 @@ export default function MonitorWorkspace() {
             <div className="flex items-center gap-2">
               <span className={`text-xs px-2 py-1 rounded-full border ${STATE_TONE[m.state] ?? "bg-surface-700 text-gray-300 border-surface-600"}`}>{m.state_label}</span>
               <button onClick={() => reanalyze(m.id)} disabled={busy} className="text-xs px-2 py-1 rounded-lg bg-primary-600/10 text-primary-300">تحلیل مجدد</button>
-              <button onClick={() => removeMonitor(m)} disabled={busy} className="text-xs text-rose-400">حذف</button>
+              {pendingRemoval?.monitor.id === m.id ? (
+                <>
+                  <span role="status" className="text-[11px] text-amber-300 max-w-[220px]">{pendingRemoval.warning}</span>
+                  <button type="button" onClick={confirmPendingRemoval} disabled={busy} className="text-xs text-rose-300">تأیید توقف پایش</button>
+                  <button type="button" onClick={() => setPendingRemoval(null)} disabled={busy} className="text-xs text-gray-400">لغو</button>
+                </>
+              ) : (
+                <button type="button" onClick={() => removeMonitor(m)} disabled={busy} className="text-xs text-rose-400">حذف</button>
+              )}
             </div>
           </div>
-          {openId === m.id && (detail ? <Detail d={detail} tab={tab} setTab={setTab} /> : <p className="text-xs text-gray-500 mt-3">در حال دریافت گزارش…</p>)}
+          {openId === m.id && (detail ? <Detail d={detail} tab={tab} setTab={setTab} /> : detailLoading ? <p role="status" className="text-xs text-gray-500 mt-3">در حال دریافت گزارش…</p> : detailError ? <p role="alert" className="text-xs text-rose-400 mt-3">{detailError}</p> : null)}
         </div>
       ))}
 
@@ -300,7 +413,7 @@ export default function MonitorWorkspace() {
           {unack > 0 && <button onClick={() => acknowledge()} className="text-xs text-primary-300">تأیید همه</button>}
         </div>
         {notices.length === 0 ? <p className="text-xs text-gray-500">اعلانی ثبت نشده است.</p> : (
-          <div className="space-y-1.5">
+          <div className="space-y-1.5" aria-live="polite" aria-atomic="false" aria-label="اعلان‌های پایش">
             {notices.map((n) => (
               <div key={n.id} className={`text-xs border-r-2 pr-2 py-1 ${SEVERITY_TONE[n.severity] ?? ""} ${n.acknowledged_at ? "opacity-60" : ""}`}>
                 <div className="flex justify-between gap-2">
@@ -308,7 +421,7 @@ export default function MonitorWorkspace() {
                   {!n.acknowledged_at && <button onClick={() => acknowledge(n.id)} className="text-primary-300 whitespace-nowrap">دیدم</button>}
                 </div>
                 {n.body && <p className="text-gray-400 whitespace-pre-line">{n.body}</p>}
-                <p className="text-gray-600">{when(n.created_at)} | درون‌برنامه: ثبت شد | تلگرام: {n.telegram.state}{n.telegram.error ? ` (${n.telegram.error})` : ""}</p>
+                <p className="text-gray-600">{when(n.created_at)} | درون‌برنامه: ثبت شد | تلگرام: {n.telegram.state} | بله: {(n as Dict).bale?.state ?? "—"}{(n as Dict).bale?.error ? ` (${(n as Dict).bale.error})` : ""}{n.telegram.error ? ` | تلگرام: ${n.telegram.error}` : ""}</p>
               </div>
             ))}
           </div>
@@ -326,6 +439,40 @@ function Stat({ label, value, warn }: { label: string; value: string; warn?: str
       {warn && <p className="text-[10px] text-rose-300">{warn}</p>}
     </div>
   );
+}
+
+/** Link the signed-in user's Bale chat: type the chat id Bale's bot reports
+ *  (numeric id or @channel), save, then use آزمایش اتصال بله. */
+function BaleLinkControl({ busy, onDone, onError }: { busy: boolean; onDone: () => Promise<unknown>; onError: (m: string) => void }) {
+  const [chatId, setChatId] = useState("");
+  const save = () => run(async () => {
+    await apiPost("/alerts/engine/bale-link", { chat_id: chatId.trim() });
+    setChatId("");
+    await onDone();
+  });
+  return (
+        <label className="flex items-center gap-1">
+      <input
+            aria-label="شناسهٔ چت بله"
+        value={chatId}
+        onChange={(e) => setChatId(e.target.value)}
+        placeholder="شناسهٔ چت بله"
+        dir="ltr"
+        className="bg-surface-800 border border-surface-700 rounded-lg px-2 py-1 text-xs text-white w-32"
+      />
+      <button onClick={save} disabled={busy} className="px-2 py-1 rounded-lg bg-surface-800 border border-surface-700 text-gray-300">
+        لینک بله
+      </button>
+        </label>
+  );
+
+  async function run(action: () => Promise<void>) {
+    try {
+      await action();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "عملیات ناموفق بود.");
+    }
+  }
 }
 
 function List({ title, items, tone = "text-gray-300" }: { title: string; items: unknown[]; tone?: string }) {
@@ -353,12 +500,22 @@ function Detail({ d, tab, setTab }: { d: Dict; tab: string; setTab: (t: string) 
   const opt: Dict = report.options ?? {};
   return (
     <div className="mt-4 pt-3 border-t border-surface-700/50">
-      <div className="flex flex-wrap gap-1 mb-3">
+      <div className="flex flex-wrap gap-1 mb-3" role="tablist" aria-label="جزئیات گزارش">
         {TABS.map(([key, label]) => (
-          <button key={key} onClick={() => setTab(key)} className={`text-xs px-2 py-1 rounded-lg ${tab === key ? "bg-primary-600 text-white" : "bg-surface-800 text-gray-400"}`}>{label}</button>
+          <button
+            key={key}
+            type="button"
+            id={`monitor-detail-tab-${key}`}
+            role="tab"
+            aria-selected={tab === key}
+            aria-controls="monitor-detail-panel"
+            onClick={() => setTab(key)}
+            className={`text-xs px-2 py-1 rounded-lg ${tab === key ? "bg-primary-600 text-white" : "bg-surface-800 text-gray-400"}`}
+          >{label}</button>
         ))}
       </div>
 
+      <div id="monitor-detail-panel" role="tabpanel" aria-labelledby={`monitor-detail-tab-${tab}`} tabIndex={0}>
       {tab === "summary" && (
         <div className="space-y-3">
           <p className="text-sm"><b>{rec.state_label}</b> <span className="text-xs text-gray-500">— {rec.subject === "confirmed_position" ? "موقعیت تأییدشده" : "موقعیت جدید (فرضی)"} | حالت {rec.mode} | قواعد {rec.rules_version} | رژیم بازار (آزمایشی): {rec.regime}</span></p>
@@ -468,6 +625,7 @@ function Detail({ d, tab, setTab }: { d: Dict; tab: string; setTab: (t: string) 
           ))}</tbody>
         </table>
       )}
+      </div>
     </div>
   );
 }
@@ -481,6 +639,11 @@ function LedgerForm({ onDone, onError }: { onDone: () => Promise<void>; onError:
   const [amount, setAmount] = useState("");
   const isTrade = type === "buy" || type === "sell";
   async function submit() {
+    const validationError = validateLedgerInput(type, { symbol, quantity, price, fees, amount });
+    if (validationError) {
+      onError(validationError);
+      return;
+    }
     try {
       await apiPost("/alerts/engine/ledger", isTrade
         ? { entry_type: type, symbol, quantity: Number(quantity), price_rial: Number(price), fees_toman: Number(fees) || 0 }

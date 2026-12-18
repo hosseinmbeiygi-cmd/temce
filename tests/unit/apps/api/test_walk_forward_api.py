@@ -18,8 +18,10 @@ import pytest_asyncio
 from fastapi import FastAPI
 from httpx import AsyncClient
 
-from apps.api.dependencies import get_backtest_service
+from apps.api.dependencies import get_backtest_service, get_entitlement_snapshot, get_tenant_context
 from backtesting.strategies.registry import register_all_strategies
+from product_platform.entitlements.catalog import EntitlementSnapshot
+from product_platform.tenancy.context import TenantContext
 
 _ENDPOINT = "/api/v1/backtests/walk-forward"
 _N_BARS = 1200
@@ -84,11 +86,18 @@ def _series(n: int = _N_BARS) -> list[dict[str, Any]]:
 @pytest_asyncio.fixture
 async def fake_service(app: FastAPI) -> AsyncGenerator[_FakeBacktestService, None]:
     service = _FakeBacktestService(_series())
+    tenant_id = "tenant-walk-forward-test"
     app.dependency_overrides[get_backtest_service] = lambda: service
+    app.dependency_overrides[get_tenant_context] = lambda: TenantContext(tenant_id, "test-user")
+    app.dependency_overrides[get_entitlement_snapshot] = lambda: EntitlementSnapshot.for_plan(
+        "pro", tenant_id=tenant_id
+    )
     try:
         yield service
     finally:
         app.dependency_overrides.pop(get_backtest_service, None)
+        app.dependency_overrides.pop(get_tenant_context, None)
+        app.dependency_overrides.pop(get_entitlement_snapshot, None)
 
 
 async def test_walk_forward_endpoint_returns_full_contract(

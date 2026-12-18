@@ -40,20 +40,21 @@ pip install httpx python-dotenv psycopg2-binary
 
 ### اجرای اسکریپت
 ```bash
-# تست اتصال
-python test_brsapi_manual.py --test
+# از ریشه مخزن اجرا شود؛ کلید و دیتابیس واقعی لازم است
+python tests/test_brsapi_manual.py --test
 
 # نمایش لیست API ها
-python test_brsapi_manual.py --list
+python tests/test_brsapi_manual.py --list
 
 # دریافت یک بخش خاص
-python test_brsapi_manual.py --section commodity
-python test_brsapi_manual.py --section crypto
-python test_brsapi_manual.py --section gold_coin
-python test_brsapi_manual.py --section currency
+python tests/test_brsapi_manual.py --section commodity
+python tests/test_brsapi_manual.py --section crypto
+python tests/test_brsapi_manual.py --section gold_coin
+python tests/test_brsapi_manual.py --section gold_currency_pro
+python tests/test_brsapi_manual.py --section currency
 
 # دریافت تمام داده‌ها
-python test_brsapi_manual.py --all
+python tests/test_brsapi_manual.py --all
 ```
 
 ---
@@ -83,8 +84,7 @@ test_brsapi.bat
 | ارزهای دیجیتال | `/Market/Cryptocurrency.php` |
 | طلا و سکه | `/Market/Coin.php` |
 | نرخ ارز | `/Market/Currency.php` |
-| تغییرات ۲۴ ساعته طلا | `/Market/Gold24h.php` |
-| تغییرات ۲۴ ساعته ارز | `/Market/Currency24h.php` |
+| تاریخچه طلا/ارز | `/Market/Gold_Currency_Pro.php?history=1` یا `history=2` |
 | تمام نمادها | `/Tsetmc/AllSymbols.php` |
 | شاخص‌ها | `/Tsetmc/Index.php` |
 
@@ -92,19 +92,25 @@ test_brsapi.bat
 
 ## ۵. ذخیره در پایگاه داده
 
-اسکریپت `test_brsapi_manual.py` به صورت خودکار داده‌ها را در جداول زیر ذخیره می‌کند:
+اسکریپت `tests/test_brsapi_manual.py` با parser و مدل ORM فعلی داده را در
+دیتابیس درج می‌کند. اجرای `--all` فقط پس از تنظیم کلید، URL دیتابیس و اجازهٔ
+صریح برای دریافت زنده انجام شود؛ این دستور تست آفلاین نیست.
 
-- `brsapi_commodities` - کامودیتی‌ها
-- `brsapi_crypto` - ارزهای دیجیتال
-- `brsapi_gold_coin` - طلا و سکه
-- `brsapi_currency` - نرخ ارز
+- `brsapi_commodity_prices` - کامودیتی‌ها
+- `brsapi_crypto_prices` - ارزهای دیجیتال
+- `brsapi_gold_coin_prices` - طلا و سکه (نام واقعی مدل را با `--list` بررسی کنید)
+- `brsapi_currency_prices` - نرخ ارز (نام واقعی مدل را با `--list` بررسی کنید)
+
+دو endpoint قدیمی `Gold24h.php` و `Currency24h.php` در رجیستری فعلی استفاده
+نمی‌شوند و طبق قرارداد فعلی 404 هستند؛ برای تاریخچه از `Gold_Currency_Pro`
+استفاده کنید.
 
 برای مشاهده داده‌های ذخیره شده:
 ```sql
-SELECT * FROM brsapi_commodities ORDER BY created_at DESC LIMIT 10;
-SELECT * FROM brsapi_crypto ORDER BY created_at DESC LIMIT 10;
-SELECT * FROM brsapi_gold_coin ORDER BY created_at DESC LIMIT 10;
-SELECT * FROM brsapi_currency ORDER BY created_at DESC LIMIT 10;
+SELECT * FROM brsapi_commodity_prices ORDER BY created_at DESC LIMIT 10;
+SELECT * FROM brsapi_crypto_prices ORDER BY created_at DESC LIMIT 10;
+SELECT * FROM brsapi_gold_coin_prices ORDER BY created_at DESC LIMIT 10;
+SELECT * FROM brsapi_currency_prices ORDER BY created_at DESC LIMIT 10;
 ```
 
 ---

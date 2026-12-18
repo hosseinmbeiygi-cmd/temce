@@ -20,6 +20,7 @@ class TransactionModel(Base):
     __tablename__ = "transactions"
 
     symbol: Mapped[str] = mapped_column(String(16), primary_key=True, index=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     trade_date: Mapped[date] = mapped_column(primary_key=True)
     seq_no: Mapped[int] = mapped_column(Integer, primary_key=True)
     time: Mapped[str] = mapped_column(String(8))  # HH:MM:SS

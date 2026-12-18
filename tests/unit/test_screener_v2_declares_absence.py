@@ -249,6 +249,29 @@ class TestRankingAndStats:
         assert keep is False
 
 
+def test_halted_symbol_is_not_returned_as_tradeable_opportunity() -> None:
+    screener = SmartScreenerV2()
+    symbol = "HALTED"
+    results, _ = screener.batch_analyze(
+        instruments=[{"symbol": symbol, "name": "توقف", "market": "بورس", "industry": "فلزات"}],
+        market_watch=[{
+            "symbol": symbol,
+            "close": 150.0,
+            "last_price": 151.0,
+            "high": 152.0,
+            "low": 148.0,
+            "change": 1.2,
+            "volume": 500_000,
+            "value": 75_000_000,
+            "state": "ممنوع-متوقف",
+        }],
+        history_map={symbol: _history(60)},
+        min_score=-1.0,
+    )
+
+    assert results == []
+
+
 class TestApiSerialisation:
     def test_item_emits_null_for_every_unmeasured_analytic(self) -> None:
         item = screener_ep._item(_analyze(9))

@@ -3,10 +3,11 @@ AllSymbols scanner — ingestion/scanners/all_symbols.py
 =======================================================
 Spec: AllSymbols.php (whole market in one request, every 30s during market).
 
-- Uses ingestion/brs_api_client.py (300/5min, 10k/day, browser headers, backoff)
+- Uses ingestion/brs_api_client.py (300/5min, 1,500/day, browser headers, backoff)
 - Minimal validation: each row must have symbol + price_last/trade_volume
 - Hands off to layered_pipeline for Hot/Warm storage
-- Respects market hours (Asia/Tehran 08:30-15:30) — outside hours runs every 5 min as keep-alive
+- Legacy worker path: its session defaults remain 08:30-15:30 and require separate runtime verification;
+  the compose ingestion service uses ``ingestion.main`` and the verified 08:45-12:30 scheduler.
 - Designed to be called by a scheduler (e.g. APScheduler or a simple asyncio loop)
 
 Reuse: ingestion.brs_api_client, ingestion.storage.layered_pipeline, ingestion.validation
@@ -35,16 +36,16 @@ from ingestion.storage.layered_pipeline import pipeline_store
 logger = get_logger(__name__)
 
 TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
-MARKET_OPEN = (8, 30)
-MARKET_CLOSE = (15, 30)
+MARKET_OPEN = (8, 45)
+MARKET_CLOSE = (12, 30)
 SCAN_INTERVAL_MARKET = 30  # seconds
 SCAN_INTERVAL_OFF = 300  # 5 min outside market
 
 
 def _is_market_open(now: datetime | None = None) -> bool:
     now_tehran = (now or datetime.now(TEHRAN_TZ)).astimezone(TEHRAN_TZ)
-    # Weekend: Thu/Fri are weekend in Iran? TSE is Sat-Wed. Keep simple: Fri is closed
-    if now_tehran.weekday() == 4:  # Friday
+    # Tehran exchange week is Saturday..Wednesday; Thursday and Friday are closed.
+    if now_tehran.weekday() in {3, 4}:
         return False
     hm = (now_tehran.hour, now_tehran.minute)
     return MARKET_OPEN <= hm < MARKET_CLOSE

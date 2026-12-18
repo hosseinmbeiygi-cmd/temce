@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -140,7 +141,9 @@ async def test_readiness_checks_database_and_redis() -> None:
     from apps.api.endpoints.health import readiness
 
     session = MagicMock()
-    session.execute = AsyncMock()
+    session.execute = AsyncMock(
+        return_value=SimpleNamespace(scalar_one_or_none=lambda: "0152")
+    )
     factory = MagicMock()
     context = AsyncMock()
     context.__aenter__ = AsyncMock(return_value=session)
@@ -151,6 +154,9 @@ async def test_readiness_checks_database_and_redis() -> None:
     cache.ping = AsyncMock(return_value=True)
     with patch("core.database.async_session_factory", factory), patch(
         "core.cache.get_cache", return_value=cache
+    ), patch(
+        "apps.api.endpoints.health._expected_migration_heads",
+        return_value=("0152",),
     ):
         response = await readiness()
 
@@ -242,7 +248,11 @@ async def test_table_endpoint_keeps_interpolated_identifier_validated() -> None:
     # Schema lookups stay bound parameters; only the validated name is quoted in.
     assert ":name" in statements[0]
     assert ":name" in statements[1]
-    assert statements[2] == 'SELECT COUNT(*) FROM "instruments"'
+    count_sql = " ".join(statements[2].lower().split())
+    # SQLAlchemy owns the rendering (including aliases and schema quoting);
+    # the contract is that the query counts only the validated public table.
+    assert "count(" in count_sql
+    assert "from public.instruments" in count_sql
     assert "hashed_password" not in statements[3]
 
 

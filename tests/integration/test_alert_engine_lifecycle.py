@@ -208,7 +208,9 @@ async def test_notifications_dedup_quiet_hours_stale_suppression_and_telegram_st
     monkeypatch.setattr(notifier, "_chat_id_for", linked)
     failing = FakeSender(ok=False)
     stats = await notifier.deliver_pending(session, now=now, user_id=USER, sender_factory=lambda t, c: failing, max_attempts=2)
-    assert stats == {"accepted": 0, "failed": 2, "suppressed_stale": 1, "not_configured": 0}
+    assert stats == {"accepted": 0, "failed": 2, "suppressed_stale": 1, "not_configured": 0,
+                     # bale is disabled in these prefs: its counters must stay untouched (audit F9)
+                     "bale_accepted": 0, "bale_failed": 0, "bale_not_configured": 0}
     await notifier.deliver_pending(session, now=now, user_id=USER, sender_factory=lambda t, c: failing, max_attempts=2)
     await notifier.deliver_pending(session, now=now, user_id=USER, sender_factory=lambda t, c: failing, max_attempts=2)
     assert len(failing.sent) == 4  # 2 messages × 2 attempts, then retries stop

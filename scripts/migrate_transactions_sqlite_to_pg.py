@@ -6,8 +6,8 @@ Run this after Alembic migration 0125 creates the transactions table.
 Usage:
     python scripts/migrate_transactions_sqlite_to_pg.py
 """
-import sqlite3
 import logging
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 

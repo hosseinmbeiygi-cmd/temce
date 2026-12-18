@@ -71,6 +71,18 @@ def test_cors_origins_accepts_quoted_single_string(monkeypatch) -> None:
     assert settings.cors_origins == ["https://only.example"]
 
 
+def test_local_cors_defaults_cover_hostname_and_loopback(monkeypatch) -> None:
+    """Both supported local browser addresses must pass the origin guard."""
+    monkeypatch.delenv("CORS_ORIGINS", raising=False)
+
+    settings = Settings(_env_file=None)
+
+    assert settings.cors_origins == [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
+
+
 def test_gold_risk_config_defaults(monkeypatch) -> None:
     """The new history guards are configurable and safe by default."""
     monkeypatch.delenv("GOLD_BUBBLE_MIN_OBSERVATIONS", raising=False)
@@ -82,3 +94,11 @@ def test_gold_risk_config_defaults(monkeypatch) -> None:
     assert settings.gold_dxy_min_samples == 30
     assert settings.gold_dxy_percentile_low == 20.0
     assert settings.gold_dxy_percentile_high == 80.0
+
+
+def test_private_mode_is_explicit_and_disabled_by_default(monkeypatch) -> None:
+    monkeypatch.delenv("PRIVATE_MODE", raising=False)
+    assert Settings(_env_file=None).private_mode is False
+
+    monkeypatch.setenv("PRIVATE_MODE", "true")
+    assert Settings(_env_file=None).private_mode is True

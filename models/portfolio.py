@@ -16,6 +16,9 @@ class PortfolioModel(TimestampMixin, Base):
     current_value: Mapped[float | None] = mapped_column(Float, server_default="0")
     currency: Mapped[str | None] = mapped_column(String(10), server_default="IRR")
     owner: Mapped[str | None] = mapped_column(String(100), server_default="system")
+    # Nullable for legacy portfolios; new request paths populate it from the
+    # authenticated membership context rather than from client input.
+    tenant_id: Mapped[str | None] = mapped_column(String(50), index=True)
     updated_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
@@ -24,6 +27,9 @@ class PortfolioPositionModel(TimestampMixin, Base):
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
     portfolio_id: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    # Kept as a denormalized guard for direct data/worker paths. The owning
+    # portfolio remains the authoritative relationship for legacy rows.
+    tenant_id: Mapped[str | None] = mapped_column(String(50), index=True)
     instrument_id: Mapped[str | None] = mapped_column(String(50), index=True)
     symbol: Mapped[str | None] = mapped_column(String(50), index=True)
     quantity: Mapped[int | None] = mapped_column(Integer)

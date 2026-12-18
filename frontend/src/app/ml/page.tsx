@@ -11,8 +11,9 @@ import { apiGet, apiPost } from "@/lib/api";
 import MLBacktestTab from "@/components/charts/MLBacktestTab";
 
 interface PredictionResult {
-  prediction?: number;
-  confidence?: number;
+  prediction?: number | null;
+  predicted_change_pct?: number | null;
+  confidence?: number | null;
   direction?: string;
   model_type?: string;
   feature_importance?: Record<string, number>;
@@ -54,7 +55,7 @@ interface DataPreview {
 }
 
 interface PredictionItem {
-  symbol: string; prediction: number; confidence: number;
+  symbol: string; prediction: number | null; predicted_change_pct?: number | null; confidence: number | null;
   direction: "up" | "down" | "neutral";
   model_type: string; created_at?: string;
 }
@@ -147,7 +148,8 @@ function MiniBar({ value, maxVal, color }: { value: number; maxVal: number; colo
   );
 }
 
-const fmtPct = (v: number) => (v >= 0 ? "+" : "") + (v * 100).toFixed(2) + "%";
+const fmtChangePct = (v?: number | null) =>
+  typeof v === "number" && Number.isFinite(v) ? (v >= 0 ? "+" : "") + v.toFixed(2) + "%" : "—";
 
 // ══════════════════════════════════════════════════════════════════════════════
 // TAB 0: DASHBOARD — Overview + stats + performance heatmap
@@ -1150,9 +1152,9 @@ function PredictionsTab() {
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
             <div className="glass-card p-3 text-center">
               <p className={`text-2xl font-black font-mono ${
-                (predictionResult.prediction ?? 0) >= 0 ? "text-accent-emerald" : "text-accent-rose"
+                predictionResult.predicted_change_pct == null ? "text-surface-500" : predictionResult.predicted_change_pct >= 0 ? "text-accent-emerald" : "text-accent-rose"
               }`}>
-                {fmtPct(predictionResult.prediction ?? 0)}
+                {fmtChangePct(predictionResult.predicted_change_pct)}
               </p>
               <p className="text-[9px] text-surface-500">📈 تغییر پیش‌بینی شده</p>
             </div>
@@ -1234,8 +1236,8 @@ function PredictionsTab() {
                     }`}>
                       {p.direction === "up" ? "📈" : p.direction === "down" ? "📉" : "➡️"}
                     </td>
-                    <td className={`py-2 px-2 text-center font-mono ${(p.prediction ?? 0) >= 0 ? "text-accent-emerald" : "text-accent-rose"}`}>
-                      {fmtPct(p.prediction)}
+                    <td className={`py-2 px-2 text-center font-mono ${p.predicted_change_pct == null ? "text-surface-500" : p.predicted_change_pct >= 0 ? "text-accent-emerald" : "text-accent-rose"}`}>
+                      {fmtChangePct(p.predicted_change_pct)}
                     </td>
                     <td className="py-2 px-2 text-center">
                       <div className="flex items-center gap-1 justify-center">
@@ -1245,7 +1247,7 @@ function PredictionsTab() {
                             (p.confidence ?? 0) >= 0.4 ? "bg-accent-amber" : "bg-accent-rose"
                           }`} style={{ width: `${(p.confidence ?? 0) * 100}%` }} />
                         </div>
-                        <span className="text-[8px] text-surface-500">{(p.confidence * 100).toFixed(0)}%</span>
+                        <span className="text-[8px] text-surface-500">{p.confidence == null ? "—" : (p.confidence * 100).toFixed(0) + "%"}</span>
                       </div>
                     </td>
                     <td className="py-2 px-2 text-center text-surface-500">{p.created_at?.slice(11, 19) || "—"}</td>

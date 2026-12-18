@@ -7,6 +7,7 @@ All tables use the ``brsapi_`` prefix.
 
 from __future__ import annotations
 
+import hashlib
 from datetime import date, datetime
 
 from sqlalchemy import (
@@ -35,6 +36,19 @@ class BooleanDefaultFalse(Boolean):
         super().__init__(create_constraint=False)
 
 
+def build_intraday_source_key(
+    *,
+    symbol: str,
+    trade_date: str,
+    row: int | None,
+    fallback_ordinal: int | None = None,
+) -> str:
+    """Build a deterministic identity for one TSETMC transaction row."""
+    identity = str(row) if row is not None else f"ordinal:{fallback_ordinal}"
+    value = f"brsapi:tsetmc:intraday:v1|{symbol}|{trade_date}|{identity}"
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
 class SymbolSnapshotModel(InstrumentRefMixin, BrsApiBase):
     """
     Realtime snapshot of a single symbol from ``AllSymbols.php``.
@@ -52,6 +66,10 @@ class SymbolSnapshotModel(InstrumentRefMixin, BrsApiBase):
     isin: Mapped[str | None] = mapped_column(String(50), index=True)
     sector: Mapped[str | None] = mapped_column(String(100))
     sector_id: Mapped[int | None] = mapped_column(Integer)
+    all_symbols_type: Mapped[str] = mapped_column(
+        String(1), nullable=False, default="1", server_default="1",
+        comment="BrsApi AllSymbols type: 1..5 market/instrument group",
+    )
 
     # Fundamental
     shares_count: Mapped[int | None] = mapped_column(BigInteger)
@@ -397,12 +415,25 @@ class IntradayTradeModel(InstrumentRefMixin, BrsApiBase):
     price: Mapped[float | None] = mapped_column(Float)
     canceled: Mapped[bool | None] = mapped_column(BooleanDefaultFalse, default=False, server_default="false")
     trade_date: Mapped[str | None] = mapped_column(String(20), index=True)
+    source_key: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, index=True,
+        comment="Stable TSETMC replay identity; legacy rows may be NULL",
+    )
     gregorian_date: Mapped[date | None] = mapped_column(Date, index=True, comment="Gregorian date derived from trade_date (Jalali)")
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     __table_args__ = (
         Index("idx_trade_symbol_date", "symbol", "trade_date"),
         Index("idx_trade_symbol_gregorian", "symbol", "gregorian_date"),
+        # Timescale requires every unique index on this hypertable to include
+        # its partitioning column. ``source_key`` already embeds the trade
+        # date, so this preserves replay identity without violating that
+        # storage constraint.
+        UniqueConstraint(
+            "source_key",
+            "gregorian_date",
+            name="uq_intraday_source_key",
+        ),
     )
 
 

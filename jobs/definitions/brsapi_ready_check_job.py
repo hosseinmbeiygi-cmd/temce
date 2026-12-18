@@ -8,8 +8,8 @@ not-ready -> ready transition it notifies (Telegram if configured, else a
 loud log line) so the operator knows to set ``BRSAPI_ENABLED=true`` and run
 the backlog sync.
 
-Budget: 1 request per run → 24/day worst case, negligible against the
-4,000/day cap, and the probe never follows redirects or retries.
+Budget: 1 request per run → 24/day worst case, within the configured
+1,500/day free-tier cap, and the probe never follows redirects or retries.
 
 Concurrency: in queue mode (multi-replica) this job is executed by a worker
 through ``JobDispatcher.dispatch``, whose distributed Redis lock ensures only

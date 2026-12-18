@@ -23,7 +23,9 @@ class AlertMonitorModel(Base):
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
     user_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(50), index=True)
     symbol: Mapped[str] = mapped_column(String(60), nullable=False)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     ins_id: Mapped[str | None] = mapped_column(String(40), index=True)
     isin: Mapped[str | None] = mapped_column(String(20))
     name: Mapped[str | None] = mapped_column(String(200))
@@ -42,8 +44,8 @@ class AlertMonitorModel(Base):
 
     __table_args__ = (
         # one active monitor per (user, symbol): duplicates are impossible, not just unlikely
-        sa.Index("uq_alert_monitors_active", "user_id", "symbol", unique=True,
-                 postgresql_where=sa.text("status = 'active'")),
+        sa.Index("uq_alert_monitors_active", "tenant_id", "user_id", "symbol", unique=True,
+                 postgresql_where=sa.text("status = 'active'"), postgresql_nulls_not_distinct=True),
     )
 
 
@@ -55,7 +57,9 @@ class AlertAnalysisModel(Base):
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
     monitor_id: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
     user_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(50), index=True)
     symbol: Mapped[str] = mapped_column(String(60), nullable=False)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), index=True)
     valid_until: Mapped[datetime | None] = mapped_column(_TS)
     state: Mapped[str] = mapped_column(String(30), nullable=False)
@@ -82,9 +86,11 @@ class AlertNotificationModel(Base):
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
     user_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(50), index=True)
     monitor_id: Mapped[str | None] = mapped_column(String(50), index=True)
     analysis_id: Mapped[str | None] = mapped_column(String(50))
     symbol: Mapped[str | None] = mapped_column(String(60))
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     severity: Mapped[str] = mapped_column(String(20), nullable=False)
     event_type: Mapped[str] = mapped_column(String(40), nullable=False)
     title: Mapped[str] = mapped_column(String(300), nullable=False)
@@ -104,7 +110,7 @@ class AlertNotificationModel(Base):
     telegram_at: Mapped[datetime | None] = mapped_column(_TS)
     acknowledged_at: Mapped[datetime | None] = mapped_column(_TS)
 
-    __table_args__ = (sa.UniqueConstraint("user_id", "dedupe_key", name="uq_alert_notifications_dedupe"),)
+    __table_args__ = (sa.UniqueConstraint("tenant_id", "user_id", "dedupe_key", name="uq_alert_notifications_dedupe", postgresql_nulls_not_distinct=True),)
 
 
 class AlertEngineSettingsModel(Base):
@@ -114,13 +120,14 @@ class AlertEngineSettingsModel(Base):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     user_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(50), index=True)
     version: Mapped[int] = mapped_column(Integer, nullable=False)
     settings: Mapped[str] = mapped_column(Text, nullable=False)
     approved_by: Mapped[str | None] = mapped_column(String(100))
     note: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now())
 
-    __table_args__ = (sa.UniqueConstraint("user_id", "version", name="uq_alert_engine_settings_version"),)
+    __table_args__ = (sa.UniqueConstraint("tenant_id", "user_id", "version", name="uq_alert_engine_settings_version", postgresql_nulls_not_distinct=True),)
 
 
 class AlertLedgerEntryModel(Base):
@@ -130,9 +137,11 @@ class AlertLedgerEntryModel(Base):
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
     user_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(50), index=True)
     entry_type: Mapped[str] = mapped_column(String(20), nullable=False)
     book: Mapped[str] = mapped_column(String(10), nullable=False, server_default="actual")
     symbol: Mapped[str | None] = mapped_column(String(60), index=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     quantity: Mapped[float | None] = mapped_column(Float)
     price_rial: Mapped[float | None] = mapped_column(Float)
     fees_toman: Mapped[float | None] = mapped_column(Float, server_default="0")
@@ -144,10 +153,11 @@ class AlertLedgerEntryModel(Base):
 
 
 class AlertEquityStateModel(Base):
-    """Cash-flow-adjusted equity high-water mark per (user, book)."""
+    """Cash-flow-adjusted equity high-water mark per (tenant, user, book)."""
 
     __tablename__ = "alert_equity_state"
 
+    tenant_id: Mapped[str | None] = mapped_column(String(50), primary_key=True, nullable=True, index=True)
     user_id: Mapped[str] = mapped_column(String(100), primary_key=True)
     book: Mapped[str] = mapped_column(String(10), primary_key=True)
     hwm_toman: Mapped[float] = mapped_column(Float, nullable=False)

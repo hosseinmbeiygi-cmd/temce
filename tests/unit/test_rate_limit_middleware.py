@@ -203,9 +203,10 @@ class TestHttpMethodCoverage:
     def test_patch_is_rate_limited(self, client: TestClient):
         """PATCH requests should be rate-limited like GET/POST.
 
-        /api/v1/alerts has limit=30 per config.
+        /api/v1/alerts uses the configured endpoint limit.
         """
-        for _ in range(30):
+        limit = app_settings.endpoint_rate_limits["/api/v1/alerts"]
+        for _ in range(limit):
             res = client.patch("/api/v1/alerts/1")
             assert res.status_code == 200
 
@@ -214,7 +215,8 @@ class TestHttpMethodCoverage:
 
     def test_patch_429_has_correct_body(self, client: TestClient):
         """PATCH 429 response should have correct JSON structure."""
-        for _ in range(30):
+        limit = app_settings.endpoint_rate_limits["/api/v1/alerts"]
+        for _ in range(limit):
             client.patch("/api/v1/alerts/1")
 
         res = client.patch("/api/v1/alerts/1")
@@ -228,7 +230,9 @@ class TestHttpMethodCoverage:
         res = client.patch("/api/v1/alerts/1")
         assert res.status_code == 200
         assert "X-RateLimit-Limit" in res.headers
-        assert res.headers.get("X-RateLimit-Limit") == "30"
+        assert res.headers.get("X-RateLimit-Limit") == str(
+            app_settings.endpoint_rate_limits["/api/v1/alerts"]
+        )
         assert "X-RateLimit-Remaining" in res.headers
 
     def test_post_is_rate_limited(self, client: TestClient):

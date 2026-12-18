@@ -358,7 +358,7 @@ export default function DecisionEnginePage() {
               معماری ۱۲ لایه
             </h2>
             <div className="space-y-2">
-              {layers.map((layer, i) => (
+              {layers.map((layer, _i) => (
                 <div key={layer.order} className="rounded-xl border border-surface-700/30 overflow-hidden transition-all">
                   <button
                     onClick={() => setExpandedLayer(expandedLayer === layer.order ? null : layer.order)}

@@ -99,7 +99,17 @@ async def auth_error_handler(request: Request, exc: AuthenticationError) -> JSON
 
 async def generic_error_handler(request: Request, exc: Exception) -> JSONResponse:
     trace_id = _trace_id(request)
-    logger.error("Unhandled exception on %s %s [trace=%s]: %s", request.method, request.url.path, trace_id, exc)
+    # Audit I3: ``str(exc)`` can carry driver/provider text (connection
+    # strings, credentials). Log the sanitized detail — the same contract the
+    # HTTP body already follows — and keep the exception type for diagnosis.
+    logger.error(
+        "Unhandled exception on %s %s [trace=%s]: %s (%s)",
+        request.method,
+        request.url.path,
+        trace_id,
+        safe_error_detail(str(exc), default_message="Internal server error"),
+        type(exc).__name__,
+    )
     logger.debug("Traceback:\n%s", traceback.format_exc())
     payload: dict[str, Any] = {"success": False, "error": "Internal server error", "code": "INTERNAL_ERROR"}
     if _is_dev():

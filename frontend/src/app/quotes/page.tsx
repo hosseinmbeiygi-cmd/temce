@@ -5,7 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import AppLayout from "@/components/layout/AppLayout";
 import Skeleton from "@/components/Skeleton";
 import MiniSparkline from "@/components/MiniSparkline";
-import { apiGet, extractArray } from "@/lib/api";
+import { apiGet } from "@/lib/api";
 
 interface PriceItem {
   symbol: string;

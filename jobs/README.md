@@ -68,11 +68,34 @@ APScheduler triggers → job_dispatcher.dispatch(name)
 | `SyncSnapshotsToQuotesJob` | هر ۲ دقیقه | کپی snapshotها به quotes |
 | `SyncCodalJob` | هر ۶ ساعت | اطلاعیه‌های کدال |
 | `CodalAttachmentDownloadJob` | هر ۱۵ دقیقه | دانلود پیوست‌های کدال |
-| `SyncNavAllJob` | هر روز ۸:۳۰ | NAV صندوق‌ها |
+| `SyncNavAllJob` | هر روز ۱۸:۰۵ | NAV همهٔ صندوق‌ها پس از آخرین جلسهٔ معاملاتی |
+| `SyncNavAlertedFundsJob` | هر ۲ دقیقه | NAV فقط صندوق‌های دارای هشدار، در جلسهٔ باز همان صندوق |
+| `SyncAlertedSymbolsJob` | هر ۲ دقیقه | جزئیات کامل Symbol.php برای نمادهای دارای هشدار، در ساعات بازار |
 | `NewsIngestionJob` | هر ۱۰ دقیقه | دریافت اخبار RSS |
 | `EvaluateAlertsJob` | هر ۲ دقیقه | بررسی هشدارهای کاربر |
 | `BackfillHistoricalDataJob` | هر روز ۲ صبح | پر کردن داده‌های تاریخی |
 | BrsApi jobها (۲۰+) | ۱-۱۵ دقیقه | همگام‌سازی endpointهای BrsApi |
+
+### سیاست دریافت داده‌ی BrsApi
+
+رجیستری BrsApi قراردادهای TSETMC، کدال، IME و بازارهای جهانی را به parser و
+جدول متناظر متصل می‌کند. `brsapi_all_symbols` هر دقیقه هر پنج گروه نوع ۱ تا ۵
+را دریافت می‌کند. jobهای per-symbol مانند تاریخچه، سهامداران، ریزمعاملات و
+جزئیات نماد پس از refresh نمادها به صورت روزانه و chunked اجرا می‌شوند؛ سقف
+نماد و فاصله‌ی درخواست آن‌ها از تنظیمات `BRSAPI_*_DAILY_MAX_SYMBOLS` و
+`BRSAPI_*_REQ_DELAY` می‌آید.
+
+زمان هر job را می‌توان بدون تغییر کد با `BRSAPI_JOB_INTERVALS` تنظیم کرد. مقدار
+هر job باید JSON معتبر و بین ۶۰ ثانیه تا ۸۶۴۰۰ ثانیه باشد؛ این override فقط
+زمان‌بندی را عوض می‌کند و محدودیت سهمیه، ساعات بازار و fail-closed را دور نمی‌زند.
+
+`SyncAlertedSymbolsJob` برای نمادهای دارای هشدار هر دو دقیقه Symbol، Transaction
+و کندل realtime را به‌روزرسانی می‌کند. NAV صندوق‌های هشدارشده از job جداگانه و
+با session همان صندوق (صبح یا عصر) دریافت می‌شود. endpointهایی که ورودی نماد
+ندارند از مسیر global خودشان به‌روزرسانی می‌شوند.
+
+ماتریس کامل endpoint، جدول هدف، فیلدها، زمان‌بندی و محدودیت‌های هر provider در
+`audit/temce-full/brsapi_data_management_matrix_20261205.md` ثبت شده است.
 
 ---
 

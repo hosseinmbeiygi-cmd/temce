@@ -42,6 +42,7 @@ def _serialize_snapshot(snap) -> dict[str, Any]:
             "daily_change": snap.free.daily_change_pct,
             "spread": ((snap.free.sell_price - snap.free.buy_price) / snap.free.sell_price) * 100.0,
             "source": snap.free.source,
+            "is_live": snap.free.is_live,
         },
         "usdt": {
             "buy": snap.usdt.buy_price,
@@ -49,6 +50,7 @@ def _serialize_snapshot(snap) -> dict[str, Any]:
             "daily_change": snap.usdt.daily_change_pct,
             "spread": ((snap.usdt.sell_price - snap.usdt.buy_price) / snap.usdt.sell_price) * 100.0,
             "source": snap.usdt.source,
+            "is_live": snap.usdt.is_live,
         },
         "nima": {
             "buy": snap.nima.buy_price,
@@ -56,9 +58,13 @@ def _serialize_snapshot(snap) -> dict[str, Any]:
             "daily_change": snap.nima.daily_change_pct,
             "spread": ((snap.nima.sell_price - snap.nima.buy_price) / snap.nima.sell_price) * 100.0,
             "source": snap.nima.source,
+            "is_live": snap.nima.is_live,
         },
         "official_cbi": snap.official_cbi,
         "timestamp": snap.timestamp.isoformat(),
+        # Which numbers in this snapshot are a fixture baseline rather than a live
+        # observation. Consumers must not treat a degraded rate as market truth.
+        "degraded_venues": list(getattr(snap, "degraded_venues", ())),
     }
 
 

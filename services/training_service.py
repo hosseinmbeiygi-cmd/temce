@@ -7,10 +7,12 @@ sklearn/xgboost models → saves artifacts → returns real metrics.
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from datetime import UTC, datetime
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 # Ensure model classes are registered before use
@@ -19,7 +21,18 @@ import ml.models.shallow.tree_models  # noqa: F401 — registers random_forest, 
 from core.logging import get_logger
 from core.result import Result
 from ml.artifacts import ArtifactManager
+from ml.daily_ohlcv import (
+    HOLDOUT_CONTRACT,
+    HORIZON,
+    MIN_HOLDOUT_SAMPLES,
+    MIN_TRAIN_SAMPLES,
+    checked_daily_frame,
+    feature_frame,
+    latest_completed_day,
+    quotes_to_daily_frame,
+)
 from ml.evaluation.metrics import MetricsCalculator
+from ml.evaluation.return_baselines import compare_return_baselines
 from ml.features.price_features import PriceFeatures
 from ml.features.technical_features import TechnicalFeatures
 from ml.models.registry import model_registry
@@ -32,9 +45,20 @@ logger = get_logger(__name__)
 class TrainingService:
     """Train ML models on real market data from the database."""
 
-    def __init__(self, quote_repo: QuoteRepository | None = None, artifact_manager: ArtifactManager | None = None) -> None:
+    def __init__(
+        self,
+        quote_repo: QuoteRepository | None = None,
+        artifact_manager: ArtifactManager | None = None,
+        owner_id: str | None = None,
+        tenant_id: str | None = None,
+    ) -> None:
         self.quote_repo = quote_repo
-        self.artifact_manager = artifact_manager or ArtifactManager()
+        self.owner_id = owner_id
+        self.tenant_id = tenant_id
+        self.artifact_manager = artifact_manager or ArtifactManager(
+            owner_id=owner_id,
+            tenant_id=tenant_id,
+        )
         self.price_features = PriceFeatures(window_sizes=[5, 10, 20])
         self.technical_features = TechnicalFeatures()
         self.metrics_calc = MetricsCalculator()
@@ -44,102 +68,34 @@ class TrainingService:
         # visibility or run history surviving a process restart.
         self._runs: dict[str, dict[str, Any]] = {}
 
-    def _synthetic_ohlcv(self, start_date: str, end_date: str) -> Result[pd.DataFrame]:
-        """Generate synthetic OHLCV data for testing/development when no DB is available."""
-        from datetime import date as date_type
-
-        import numpy as np
-
-        try:
-            sd = date_type.fromisoformat(start_date) if start_date else date_type(2024, 1, 1)
-            ed = date_type.fromisoformat(end_date) if end_date else date_type.today()
-        except ValueError:
-            sd, ed = date_type(2024, 1, 1), date_type.today()
-
-        dates = pd.date_range(start=str(sd), end=str(ed), freq="B")
-        if len(dates) < 30:
-            dates = pd.date_range(end=str(date_type.today()), periods=120, freq="B")
-
-        rng = np.random.default_rng(42)
-        prices = 38500.0 * np.cumprod(1.0 + rng.normal(0, 0.01, len(dates)))
-        df = pd.DataFrame({
-            "date": dates,
-            "open": prices * 0.998,
-            "high": prices * 1.01,
-            "low": prices * 0.99,
-            "close": prices,
-            "volume": rng.integers(100_000, 10_000_000, len(dates)).astype(float),
-        })
-        return Result.ok(df)
-
-    def _is_production(self) -> bool:
-        try:
-            from core.config import settings as _s
-            return _s.is_production
-        except Exception:
-            return False
-
     async def _fetch_ohlcv(self, symbol: str, start_date: str, end_date: str) -> Result[pd.DataFrame]:
-        """Load daily OHLCV data for a symbol from the database.
-
-        MLD-02: In production, fail-closed when real data is unavailable instead
-        of silently falling back to synthetic random OHLCV.  The synthetic path
-        remains available in dev/test environments only.
-        """
-        if not self.quote_repo:
-            if self._is_production():
-                return Result.fail(
-                    f"No quote_repo injected — cannot train on symbol '{symbol}' without real data "
-                    "(MLD-02: synthetic fallback disabled in production)"
-                )
-            return self._synthetic_ohlcv(start_date, end_date)
+        """Get real daily bars for a symbol; never manufacture training data."""
+        if self.quote_repo is None:
+            return Result.fail("No quote repository available for real-data training")
+        from datetime import date
 
         try:
-            from datetime import date as date_type
-
-            sd = date_type.fromisoformat(start_date) if start_date else date_type(2024, 1, 1)
-            ed = date_type.fromisoformat(end_date) if end_date else date_type.today()
+            sd = date.fromisoformat(start_date) if start_date else date(2024, 1, 1)
+            ed = min(date.fromisoformat(end_date), latest_completed_day()) if end_date else latest_completed_day()
+            if ed < sd:
+                return Result.fail("Training end date precedes start date")
         except ValueError:
-            return Result.fail(f"Invalid date format: {start_date} / {end_date}")
+            return Result.fail("Invalid training date (expected Gregorian YYYY-MM-DD)")
 
         try:
-            result = await self.quote_repo.get_range(symbol, sd, ed, timeframe="1d")
-        except Exception as exc:
-            if self._is_production():
-                return Result.fail(
-                    f"DB query failed for symbol '{symbol}': {exc} "
-                    "(MLD-02: synthetic fallback disabled in production)"
-                )
-            return self._synthetic_ohlcv(start_date, end_date)
-
-        if not result.success or not result.value:
-            if self._is_production():
-                return Result.fail(
-                    f"No OHLCV data for symbol '{symbol}' between {start_date} and {end_date} "
-                    "(MLD-02: synthetic fallback disabled in production)"
-                )
-            return self._synthetic_ohlcv(start_date, end_date)
-
-        quotes = result.value
-        rows = []
-        for q in quotes:
-            rows.append({
-                "date": q.date,
-                "open": q.price_open or q.price_first or 0,
-                "high": q.price_high or q.price_max or 0,
-                "low": q.price_low or q.price_min or 0,
-                "close": q.price_close or q.price_last or 0,
-                "volume": q.volume or 0,
-            })
-
-        df = pd.DataFrame(rows)
-        if df.empty:
+            # get_range accepts instrument IDs, not user-facing symbol names.
+            result = await self.quote_repo.get_range_by_symbol(symbol, sd, ed)
+            if not result.success or not result.value:
+                return Result.fail(f"No real daily OHLCV data for {symbol}")
+            df = quotes_to_daily_frame(result.value)
+            if df.index[-1].date() > ed or df.index[0].date() < sd:
+                return Result.fail("Quote dates fall outside the requested training period")
             return Result.ok(df)
-
-        df = df.sort_values("date").reset_index(drop=True)
-        # Remove rows with zero close (no trade days)
-        df = df[df["close"] > 0].reset_index(drop=True)
-        return Result.ok(df)
+        except (ValueError, KeyError, TypeError) as exc:
+            return Result.fail(f"Invalid daily data for {symbol}: {exc}")
+        except Exception:
+            logger.exception("Quote query failed for %s", symbol)
+            return Result.fail(f"Quote query failed for {symbol}")
 
     def _prepare_target(self, df: pd.DataFrame, horizon: int = 1) -> pd.Series:
         """Create a regression target: future price change percentage."""
@@ -148,69 +104,48 @@ class TrainingService:
         return target
 
     def _build_features(self, df: pd.DataFrame) -> tuple[FeatureMatrix, TargetVector]:
-        """Build feature matrix and target vector from OHLCV data."""
-        # Price-based features
-        price_fm = self.price_features.compute(df)
+        """Align returns to the original session axis before feature filtering."""
+        bars = checked_daily_frame(df)
+        target = self._prepare_target(bars, horizon=HORIZON)
+        features = feature_frame(bars, self.price_features, self.technical_features)
+        target = target.reindex(features.index)
+        valid = target.notna() & np.isfinite(target)
+        features, target = features.loc[valid], target.loc[valid]
+        return (
+            FeatureMatrix(data=features, feature_names=list(features.columns)),
+            TargetVector(data=target, name="next_return", task_type="regression"),
+        )
 
-        # Rename columns to match expected names
-        feature_df = df.rename(columns={
-            "open": "price_open",
-            "high": "price_high",
-            "low": "price_low",
-            "close": "price_close",
-            "volume": "volume",
-        })
-
-        # Technical features
-        tech_fm = self.technical_features.compute(feature_df)
-
-        # Combine features
-        combined_df = price_fm.to_df()
-        tech_df = tech_fm.to_df()
-        for col in tech_df.columns:
-            if col not in combined_df.columns:
-                combined_df[col] = tech_df[col]
-
-        # Drop rows with NaN (from rolling windows)
-        combined_df = combined_df.dropna().reset_index(drop=True)
-
-        # Build target
-        target_series = self._prepare_target(combined_df, horizon=1)
-        combined_df = combined_df.iloc[:len(target_series)].reset_index(drop=True)
-        target_series = target_series.iloc[:len(combined_df)]
-
-        # Remove remaining NaN targets
-        mask = target_series.notna()
-        combined_df = combined_df[mask].reset_index(drop=True)
-        target_series = target_series[mask].reset_index(drop=True)
-
-        feature_names = [c for c in combined_df.columns if c not in ("date", "time", "symbol")]
-        X = FeatureMatrix(data=combined_df[feature_names], feature_names=feature_names)  # noqa: N806
-        y = TargetVector(data=target_series.values, name="next_return", task_type="regression")
-        return X, y
-
-    def _split_time_series(self, X: FeatureMatrix, y: TargetVector, train_ratio: float = 0.8):  # noqa: N803
-        """Time-series split (no shuffle) to avoid look-ahead bias."""
+    def _split_time_series(self, X: FeatureMatrix, y: TargetVector, train_ratio: float = 0.8):
+        """One strictly forward holdout with the label horizon purged."""
+        if (
+            not isinstance(X.index, pd.DatetimeIndex)
+            or not X.index.is_monotonic_increasing
+            or not X.index.is_unique
+            or not isinstance(y.data, pd.Series)
+            or not X.index.equals(y.data.index)
+        ):
+            raise ValueError("features and labels need the same unique chronological dates")
+        if not 0 < train_ratio < 1:
+            raise ValueError("train_ratio must be between zero and one")
         n = X.shape[0]
-        split_idx = int(n * train_ratio)
-        X_train = FeatureMatrix(  # noqa: N806
-            data=X.data.iloc[:split_idx] if hasattr(X.data, "iloc") else X.data[:split_idx],
-            feature_names=X.feature_names,
-        )
-        y_train = TargetVector(
-            data=y.data[:split_idx] if hasattr(y.data, "__getitem__") else y.data[:split_idx],
-            name=y.name,
-            task_type=y.task_type,
-        )
-        X_val = FeatureMatrix(  # noqa: N806
-            data=X.data.iloc[split_idx:] if hasattr(X.data, "iloc") else X.data[split_idx:],
-            feature_names=X.feature_names,
-        )
-        y_val = TargetVector(
-            data=y.data[split_idx:] if hasattr(y.data, "__getitem__") else y.data[split_idx:],
-            name=y.name,
-            task_type=y.task_type,
-        )
+        holdout_size = max(MIN_HOLDOUT_SAMPLES, n - int(n * train_ratio))
+        holdout_start = n - holdout_size
+        train_stop = holdout_start - HORIZON
+        if train_stop < MIN_TRAIN_SAMPLES:
+            raise ValueError(
+                f"not enough valid targets: need {MIN_TRAIN_SAMPLES} train, "
+                f"{MIN_HOLDOUT_SAMPLES} holdout and {HORIZON} purged samples"
+            )
+
+        def subset(sl):
+            return (
+                FeatureMatrix(data=X.data.iloc[sl], feature_names=X.feature_names),
+                TargetVector(data=y.data.iloc[sl], name=y.name, task_type=y.task_type),
+            )
+
+        X_train, y_train = subset(slice(0, train_stop))
+        X_val, y_val = subset(slice(holdout_start, None))
         return X_train, X_val, y_train, y_val
 
     async def train_with_db_data(
@@ -229,16 +164,25 @@ class TrainingService:
         df = data_result.value
         if df is None:
             return Result.fail(f"Data fetch returned no data for {symbol}")
-        if df.empty or len(df) < 30:
-            return Result.fail(f"Not enough data for {symbol}: got {len(df)} rows (need ≥ 30)")
+        instrument_id = df.attrs.get("instrument_id")
+        if not instrument_id:
+            return Result.fail("Cannot train without a validated instrument identity")
 
-        # 2. Build features
-        X, y = self._build_features(df)  # noqa: N806
-        if X.shape[0] < 20:
-            return Result.fail(f"Not enough valid samples after feature engineering: {X.shape[0]}")
+        try:
+            bars = checked_daily_frame(df)
+            X, y = self._build_features(bars)
+            X_train, X_val, y_train, y_val = self._split_time_series(X, y)
+            target_dates = bars["date"].shift(-HORIZON)
+            train_last_target = target_dates.at[X_train.index[-1]]
+            holdout_start = X_val.index[0]
+            holdout_last_target = target_dates.at[X_val.index[-1]]
+            if not train_last_target < holdout_start < holdout_last_target:
+                return Result.fail("Training and holdout target dates overlap or are ambiguous")
+        except (ValueError, TypeError, KeyError, IndexError) as exc:
+            return Result.fail(f"Daily training data rejected: {exc}")
 
-        # 3. Split (time-series)
-        X_train, X_val, y_train, y_val = self._split_time_series(X, y)  # noqa: N806
+        if model_type not in {"linear_regression", "random_forest", "xgboost"}:
+            return Result.fail("This return contract requires linear_regression, random_forest or xgboost")
 
         # 4. Create model
         try:
@@ -252,51 +196,76 @@ class TrainingService:
             logger.info("Training %s on %s — %d train / %d val samples", model_type, symbol, X_train.shape[0], X_val.shape[0])
             model.fit(X_train, y_train)
 
-            # Evaluate on validation set
             preds = model.predict(X_val)
+            baseline = compare_return_baselines(y_train.values, y_val.values, preds.predictions)
+            if not baseline["demonstrated_skill"]:
+                return Result.fail(
+                    "Model did not beat the stronger of zero-return and train-median "
+                    f"baselines in both chronological holdout halves (model MAE "
+                    f"{baseline['model_mae']:.6g}, zero MAE {baseline['zero_return_mae']:.6g}, "
+                    f"median MAE {baseline['train_median_mae']:.6g}); no artifact saved"
+                )
             metrics = self.metrics_calc.compute(y_val.values, preds.predictions, task="regression")
+            # Percentage error is ill-defined for near-zero or zero returns.
+            metrics.pop("mape", None)
+            if not all(np.isfinite(value) for value in metrics.values()):
+                return Result.fail("Held-out metrics were non-finite; no artifact saved")
         except Exception as e:
             logger.exception("Training failed for %s/%s", symbol, model_type)
             return Result.fail(f"Training error: {e}")
 
-        # 6. Save model artifact
+        def iso(day):
+            return day.date().isoformat()
+
+        evaluation = {
+            "contract": HOLDOUT_CONTRACT,
+            "symbol": symbol,
+            "instrument_id": instrument_id,
+            "target": "return_to_next_observed_close",
+            "feature_as_of": "completed_daily_close",
+            "train_samples": X_train.shape[0],
+            "holdout_samples": X_val.shape[0],
+            "purged_samples": HORIZON,
+            "last_training_target_date": iso(train_last_target),
+            "first_holdout_feature_date": iso(holdout_start),
+            "last_holdout_target_date": iso(holdout_last_target),
+            "baseline": baseline,
+        }
         run_id = uuid.uuid4().hex[:12]
         meta = ModelArtifactMeta(
             model_id=f"{model_type}_{symbol}",
             version=f"v1-{run_id[:8]}",
             metrics=metrics,
-            params=model.params,
+            params={**model.params, "holdout": evaluation},
             feature_names=X.feature_names,
             stage="development",
+            dataset_hash=hashlib.sha256(
+                pd.util.hash_pandas_object(bars, index=True).to_numpy().tobytes()
+            ).hexdigest(),
         )
-        artifact_save_error: str | None = None
         try:
             artifact_path = self.artifact_manager.save_model(model, meta)
-            logger.info("Model saved to %s", artifact_path)
-        except Exception as e:
-            # MLD-15: save failure must NOT silently become status="completed".
-            # Record the error so callers can distinguish "trained but unsaved"
-            # from a fully persisted model.
-            logger.warning("Could not save model artifact: %s", e)
-            artifact_path = ""
-            artifact_save_error = str(e)
+        except Exception:
+            logger.exception("Could not save model artifact for %s/%s", symbol, model_type)
+            return Result.fail("Model trained but artifact save failed; no completion was recorded")
 
-        # 6b. Auto-refresh the ModelLoader cache so the freshly-trained
-        #     artifact is picked up without a restart.
-        self._invalidate_model_cache(symbol, model_type)
+        if self.owner_id is None:
+            self._invalidate_model_cache(symbol, model_type)
+        else:
+            self._invalidate_model_cache(symbol, model_type, self.owner_id, self.tenant_id)
 
-        # 7. Store run (use 'symbols' list for consistency with global service)
         run = {
             "id": run_id,
             "experiment_name": experiment_name or f"{model_type}-{symbol}-{datetime.now(UTC).strftime('%Y%m%d')}",
             "model_type": model_type,
             "symbol": symbol,
             "symbols": [symbol],
-            "status": "artifact_save_failed" if artifact_save_error else "completed",
+            "status": "completed",
             "metrics": metrics,
+            "evaluation": evaluation,
             "feature_names": X.feature_names,
             "artifact_path": artifact_path,
-            "artifact_save_error": artifact_save_error,
+            "artifact_save_error": None,
             "train_samples": X_train.shape[0],
             "val_samples": X_val.shape[0],
             "start_date": start_date,
@@ -308,7 +277,12 @@ class TrainingService:
         return Result.ok(run)
 
     @staticmethod
-    def _invalidate_model_cache(symbol: str, algorithm: str) -> None:
+    def _invalidate_model_cache(
+        symbol: str,
+        algorithm: str,
+        owner_id: str | None = None,
+        tenant_id: str | None = None,
+    ) -> None:
         """Evict the freshly-retrained model from the ModelLoader LRU cache.
 
         Called after every successful retrain so the next
@@ -319,7 +293,10 @@ class TrainingService:
         try:
             from ml.model_loader import get_model_loader
 
-            get_model_loader().invalidate(symbol=symbol, algorithm=algorithm)
+            get_model_loader(owner_id=owner_id, tenant_id=tenant_id).invalidate(
+                symbol=symbol,
+                algorithm=algorithm,
+            )
             logger.info("ModelLoader cache invalidated for %s/%s (auto-refresh)", symbol, algorithm)
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("Could not invalidate ModelLoader cache for %s/%s: %s", symbol, algorithm, e)

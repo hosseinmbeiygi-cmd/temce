@@ -8,6 +8,7 @@ data from other parts of the platform (backtesting, AI, analytics, etc.).
 
 from __future__ import annotations
 
+from datetime import date
 from logging import getLogger
 from typing import Any
 
@@ -577,6 +578,21 @@ class BrsApiQueryService:
         result = await self.session.execute(stmt)
         return [self._row_dict(r) for r in result.scalars().all()]
 
+    async def get_historical_daily_range(
+        self, symbol: str, start: date, end: date, *, limit: int = 500
+    ) -> list[dict[str, Any]]:
+        """Filter by the authoritative market date before limiting a symbol's series."""
+        model = HistoricalDailyModel
+        observed = sa_func.any_to_miladi(model.date)
+        stmt = (
+            select(model)
+            .where(model.symbol == symbol, observed.between(start, end))
+            .order_by(observed.desc(), model.id.desc())
+            .limit(limit)
+        )
+        result = await self.session.execute(stmt)
+        return [self._row_dict(r) for r in result.scalars().all()]
+
     async def get_candlesticks(
         self, symbol: str, ins_id: str | None = None, candle_type: str = "3", limit: int = 200
     ) -> list[dict[str, Any]]:
@@ -660,25 +676,26 @@ class BrsApiQueryService:
         number of rows returned (newest first) so a caller can request history
         without downloading the whole table (GS-24).
         """
-        stmt = select(CommodityPriceModel)
+        model = CommodityPriceModel
+        stmt = select(model)
         if category:
-            stmt = stmt.where(CommodityPriceModel.category == category)
-        stmt = stmt.order_by(CommodityPriceModel.category, CommodityPriceModel.symbol)
-        result = await self.session.execute(stmt)
-        rows = [self._row_dict(r) for r in result.scalars().all()]
+            stmt = stmt.where(model.category == category)
         if latest_only:
-            latest: dict[Any, dict[str, Any]] = {}
-            for r in rows:
-                key = r.get("symbol")
-                prev = latest.get(key)
-                if prev is None or (r.get("time_unix") or 0) >= (prev.get("time_unix") or 0):
-                    latest[key] = r
-            rows = list(latest.values())
+            ranked = stmt.with_only_columns(
+                model.id,
+                sa_func.row_number().over(
+                    partition_by=model.symbol,
+                    order_by=(sa_func.coalesce(model.time_unix, 0).desc(), model.id.desc()),
+                ).label("position"),
+            ).subquery()
+            stmt = select(model).join(ranked, ranked.c.id == model.id).where(ranked.c.position == 1)
         elif limit is not None:
-            rows.sort(key=lambda r: (r.get("time_unix") or 0), reverse=True)
+            stmt = stmt.order_by(sa_func.coalesce(model.time_unix, 0).desc())
+        stmt = stmt.order_by(model.category, model.symbol)
         if limit is not None:
-            rows = rows[:limit]
-        return rows
+            stmt = stmt.limit(limit)
+        result = await self.session.execute(stmt)
+        return [self._row_dict(r) for r in result.scalars().all()]
 
     async def get_commodity_categories(self) -> list[dict[str, Any]]:
         """
@@ -724,10 +741,28 @@ class BrsApiQueryService:
         self, limit: int = 50, sort_by: str = "rank"
     ) -> list[dict[str, Any]]:
         """Latest crypto price per symbol, sorted by ``sort_by`` (rank default)."""
-        order_col = getattr(CryptoPriceModel, sort_by, CryptoPriceModel.rank)
+        model = CryptoPriceModel
+        symbols = select(model.symbol).distinct().order_by(model.symbol).subquery()
+        # Probe the (symbol, fetched_at) index for each symbol instead of
+        # ranking every historical price. Older imports may have no timestamp.
+        per_symbol = select(model.id).where(model.symbol == symbols.c.symbol).correlate(symbols)
+        newest = (
+            per_symbol.where(model.fetched_at.is_not(None))
+            .order_by(model.fetched_at.desc(), model.id.desc())
+            .limit(1)
+            .scalar_subquery()
+        )
+        undated = (
+            per_symbol.where(model.fetched_at.is_(None))
+            .with_only_columns(sa_func.max(model.id))
+            .scalar_subquery()
+        )
+        order_col = getattr(model, sort_by, model.rank)
         stmt = (
-            self._latest_per_symbol(CryptoPriceModel)
-            .order_by(order_col.asc())
+            select(model)
+            .select_from(symbols)
+            .join(model, model.id == sa_func.coalesce(newest, undated))
+            .order_by(order_col.asc(), model.symbol)
             .limit(limit)
         )
         result = await self.session.execute(stmt)
@@ -837,7 +872,7 @@ class BrsApiQueryService:
     def _latest_per_symbol(model: Any):
         """Select the newest row per symbol (``fetched_at`` then ``id``).
 
-        Used for append-only price tables (gold/currency/crypto) that receive
+        Used for append-only price tables (gold/currency) that receive
         a new row per sync cycle. Without the dedup the API would return one
         row per historical cycle for the same symbol.
         """

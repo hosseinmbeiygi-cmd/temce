@@ -82,7 +82,7 @@ class FundCircuitBreaker:
     KEY_PREFIX = "fund:breaker:"
 
     def __init__(self, redis_url: str | None = None, redis_client: Any = None) -> None:
-        self._redis_url = redis_url or os.getenv("REDIS_URL", "redis://localhost:6379/0")
+        self._redis_url: str = str(redis_url or os.getenv("REDIS_URL") or "redis://localhost:6379/0")
         self._redis = redis_client
         self._tried_redis = redis_client is not None
         self._memory: dict[str, BreakerState] = {}

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Update ALL BrsApi tables within a hard 10,000 daily request budget.
+Update ALL BrsApi tables within the configured free-tier daily request budget
+(1,500 by default).
 
 Respects the persistent budget governor (file/Redis, shared across restarts),
 so a second run in the same day is capped to the REAL remaining budget and

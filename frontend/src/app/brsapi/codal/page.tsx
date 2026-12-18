@@ -11,7 +11,8 @@ import Link from "next/link";
 // ------ Types ------------------------------------------------------------------------------------------------------------------------------------------------
 
 interface CodalAnnouncement {
-  id: number;
+  id?: number;
+  tracing_no?: string;
   symbol: string | null;
   company_name: string | null;
   title: string | null;
@@ -45,15 +46,33 @@ interface LazyResponse {
   announcements: CodalAnnouncement[];
   count: number;
   stored: number;
+  page: number;
+  count_page: number;
+  count_announcement: number;
+  out_of_range: boolean;
+  account: { usage_today?: number; usage_today_limit?: number; usage_5min?: number; usage_5min_limit?: number };
   ins_id: string | null;
   instrument_id: string | null;
 }
 
 // ------ Components ---------------------------------------------------------------------------------------------------------------------------------
 
+function officialCodalUrl(raw: string | null): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const url = new URL(raw);
+    const hosts = ["codal.ir", "www.codal.ir", "excel.codal.ir"];
+    if (url.protocol === "https:" && hosts.includes(url.hostname) &&
+        !url.username && !url.password && !url.port) return url.href;
+  } catch { /* a missing or invalid optional URL is not a download */ }
+  return undefined;
+}
+
 function AnnouncementCard({ item }: { item: CodalAnnouncement }) {
-  const hasPdf = !!item.link_pdf;
-  const hasExcel = !!item.link_excel;
+  const pdf = officialCodalUrl(item.link_pdf);
+  const excel = officialCodalUrl(item.link_excel);
+  const report = officialCodalUrl(item.link);
+  const attachment = officialCodalUrl(item.link_attachment);
   const hasInstrument = !!item.instrument_symbol;
   const hasInsId = !!item.ins_id;
 
@@ -93,8 +112,9 @@ function AnnouncementCard({ item }: { item: CodalAnnouncement }) {
 
           {/* Date + Time */}
           <div className="flex items-center gap-3 mt-2 text-xs text-surface-500">
-            <span>{formatDateShamsi(item.date_publish)}</span>
-            {item.time_publish && <span>{formatTime(item.time_publish)}</span>}
+            {item.date_publish && <span>Published: {formatDateShamsi(item.date_publish)} {item.time_publish && formatTime(item.time_publish)}</span>}
+            {item.date_send && <span>Sent: {formatDateShamsi(item.date_send)} {item.time_send && formatTime(item.time_send)}</span>}
+            {item.date_title && <span>Title date: {formatDateShamsi(item.date_title)}</span>}
             {item.instrument_id && (
               <span className="font-mono text-[10px]">
                 instr: {item.instrument_id.substring(0, 8)}...
@@ -105,9 +125,9 @@ function AnnouncementCard({ item }: { item: CodalAnnouncement }) {
 
         {/* Action buttons */}
         <div className="flex flex-col gap-1.5 shrink-0">
-          {hasPdf && (
+          {pdf && (
             <a
-              href={item.link_pdf || undefined}
+              href={pdf}
               target="_blank"
               rel="noopener noreferrer"
               className="text-xs bg-accent-rose/10 text-accent-rose px-2.5 py-1 rounded-lg hover:bg-accent-rose/20 transition-colors text-center whitespace-nowrap"
@@ -115,9 +135,9 @@ function AnnouncementCard({ item }: { item: CodalAnnouncement }) {
               PDF
             </a>
           )}
-          {hasExcel && (
+          {excel && (
             <a
-              href={item.link_excel || undefined}
+              href={excel}
               target="_blank"
               rel="noopener noreferrer"
               className="text-xs bg-accent-emerald/10 text-accent-emerald px-2.5 py-1 rounded-lg hover:bg-accent-emerald/20 transition-colors text-center whitespace-nowrap"
@@ -125,15 +145,19 @@ function AnnouncementCard({ item }: { item: CodalAnnouncement }) {
               Excel
             </a>
           )}
-          {!hasPdf && !hasExcel && item.link && (
+          {report && (
             <a
-              href={item.link || undefined}
+              href={report}
               target="_blank"
               rel="noopener noreferrer"
               className="text-xs bg-primary-600/10 text-primary-300 px-2.5 py-1 rounded-lg hover:bg-primary-600/20 transition-colors text-center whitespace-nowrap"
             >
               \u0645\u0634\u0627\u0647\u062F\u0647
             </a>
+          )}
+          {attachment && (
+            <a href={attachment} target="_blank" rel="noopener noreferrer"
+              className="text-xs bg-surface-700 rounded-md px-2.5 py-1 text-center">Attachments</a>
           )}
         </div>
       </div>
@@ -199,29 +223,46 @@ export default function BrsapiCodalPage() {
   const [isFetching, setIsFetching] = useState(false);
   const [fetchMessage, setFetchMessage] = useState<string | null>(null);
 
-  // Lazy fetch: when symbol is entered, fetch from BrsApi API on-demand
-  const doLazyFetch = async () => {
-    if (!symbol.trim()) return;
+  const [company, setCompany] = useState("");
+  const [title, setTitle] = useState("");
+  const [dateField, setDateField] = useState("date_send");
+  const [providerResult, setProviderResult] = useState<LazyResponse | null>(null);
+  const [activeProviderQuery, setActiveProviderQuery] = useState("");
+
+  const doLazyFetch = async (pageNumber: number, savedQuery?: string) => {
+    if (isFetching) return;
     setIsFetching(true);
     setFetchMessage(null);
+    setProviderResult(null);
+    const params = new URLSearchParams(savedQuery);
+    if (!savedQuery) {
+      if (symbol.trim()) params.set("l18", symbol.trim());
+      if (company.trim()) params.set("l30", company.trim());
+      if (title.trim()) params.set("title", title.trim());
+      if (dateStart.trim()) params.set("date_start", dateStart.trim());
+      if (dateEnd.trim()) params.set("date_end", dateEnd.trim());
+      params.set("date_field", dateField);
+      setActiveProviderQuery(params.toString());
+    }
+    params.set("page", String(pageNumber));
     try {
-      const res = await apiGet<{ success: boolean; data: LazyResponse }>(
-        `/brsapi/codal-announcements/lazy/${encodeURIComponent(symbol.trim())}?page=1`
-      );
+      const res = await apiGet<{
+        success: boolean; data?: LazyResponse; error?: { message?: string };
+      }>("/brsapi/codal-announcements/provider-search?" + params.toString());
       if (res?.success && res.data) {
         const d = res.data;
-        setFetchMessage(
-          `${d.count} announcements fetched for "${d.symbol}"${
-            d.ins_id ? ` | ins_id: ${d.ins_id}` : ""
-          }${d.instrument_id ? ` | instrument_id: ${d.instrument_id}` : ""}`
-        );
+        setProviderResult(d);
+        setFetchMessage(d.out_of_range ? "This page is outside the result range." :
+          d.count_announcement === 0 ? "No matching announcements." :
+          d.count + " notices on this page; " + d.stored + " added to the database.");
       } else {
-        setFetchMessage("No data returned from API");
+        setFetchMessage(res?.error?.message || "Codal request failed.");
       }
     } catch {
-      setFetchMessage("Error fetching from API");
+      setFetchMessage("Could not reach the Codal service.");
+    } finally {
+      setIsFetching(false);
     }
-    setIsFetching(false);
   };
 
   // Query DB
@@ -261,7 +302,7 @@ export default function BrsapiCodalPage() {
   };
 
   const handleLazyFetch = async () => {
-    await doLazyFetch();
+    await doLazyFetch(1);
     // After lazy fetch, re-query DB
     setPage(1);
     refetch();
@@ -351,6 +392,23 @@ export default function BrsapiCodalPage() {
               />
             </div>
 
+            <label className="text-xs text-surface-500">Company name (API)
+              <input value={company} onChange={(e) => setCompany(e.target.value)} maxLength={200}
+                className="block bg-surface-800 border border-surface-700 rounded-lg px-3 py-2 text-surface-100" />
+            </label>
+            <label className="text-xs text-surface-500">Title (API)
+              <input value={title} onChange={(e) => setTitle(e.target.value)} maxLength={500}
+                className="block bg-surface-800 border border-surface-700 rounded-lg px-3 py-2 text-surface-100" />
+            </label>
+            <label className="text-xs text-surface-500">Date basis (API)
+              <select value={dateField} onChange={(e) => setDateField(e.target.value)}
+                className="block bg-surface-800 border border-surface-700 rounded-lg px-3 py-2 text-surface-100">
+                <option value="date_send">Sent</option>
+                <option value="date_publish">Published</option>
+                <option value="date_title">In title</option>
+              </select>
+            </label>
+
             {/* Search button */}
             <button
               onClick={handleSearch}
@@ -362,7 +420,7 @@ export default function BrsapiCodalPage() {
             {/* Fetch button (lazy) */}
             <button
               onClick={handleLazyFetch}
-              disabled={!symbol.trim() || isFetching}
+              disabled={isFetching}
               className="bg-primary-600 hover:bg-primary-500 text-white px-5 py-2 rounded-lg text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {isFetching ? "Fetching..." : `Fetch from API`}
@@ -390,6 +448,25 @@ export default function BrsapiCodalPage() {
           )}
         </div>
 
+        {providerResult && (
+          <section className="space-y-3" aria-label="Codal API results">
+            <div className="glass-card p-4 flex flex-wrap gap-3 text-sm">
+              <span>API: page {providerResult.page} / {providerResult.count_page}; {providerResult.count_announcement} matching notices</span>
+              {providerResult.account.usage_today_limit != null && (
+                <span>Day: {providerResult.account.usage_today ?? "?"} / {providerResult.account.usage_today_limit}</span>
+              )}
+              {providerResult.account.usage_5min_limit != null && (
+                <span>5 minutes: {providerResult.account.usage_5min ?? "?"} / {providerResult.account.usage_5min_limit}</span>
+              )}
+              <button type="button" disabled={providerResult.page <= 1 || isFetching}
+                onClick={() => void doLazyFetch(Math.max(1, Math.min(providerResult.page - 1, providerResult.count_page)), activeProviderQuery)}>Previous API page</button>
+              <button type="button" disabled={providerResult.page >= providerResult.count_page || isFetching}
+                onClick={() => void doLazyFetch(providerResult.page + 1, activeProviderQuery)}>Next API page</button>
+            </div>
+            {providerResult.announcements.map((row) => <AnnouncementCard key={row.tracing_no} item={row} />)}
+          </section>
+        )}
+        <h2 className="text-lg font-bold text-surface-100">Saved in database</h2>
         {/* ------ Results ------------------------------------------------------------------------------------------------------ */}
         {isLoading && announcements.length === 0 ? (
           <div className="space-y-3">

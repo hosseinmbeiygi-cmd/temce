@@ -6,18 +6,18 @@ on out-of-sample data, and reports robust performance metrics.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
-from backtesting.costs.iran_costs import IranTransactionCosts
 from core.logging import get_logger
 from core.result import Result
 from ml.models.registry import model_registry
 from ml.types import TargetVector
 from services.signal_feature_pipeline import MarketFeatures, SignalFeaturePipeline
-from services.statistical_acceptance_gate import TradeOutcome, evaluate_acceptance
+from services.statistical_acceptance_gate import evaluate_acceptance
 
 logger = get_logger(__name__)
 
@@ -87,17 +87,23 @@ class WalkForwardValidator:
 
     @staticmethod
     def _evaluate_predictions(pred_result: Any, target_vector: TargetVector) -> float:
-        """Evaluate prediction accuracy: count correct direction predictions."""
-        if target_vector.data is None:
-            return 0.5
-        correct = 0
-        total = 0
-        for i in range(len(target_vector.data)):
-            pred_val = float(pred_result.mean) if pred_result.predictions is not None else 0.5
-            actual = float(target_vector.data.iloc[i]) if hasattr(target_vector.data, "iloc") else 0
-            correct += 1 if (pred_val > 0.5 and actual > 0) or (pred_val <= 0.5 and actual <= 0) else 0
-            total += 1
-        return correct / max(total, 1)
+        """Score aligned, individual direction predictions instead of the batch mean."""
+        values = getattr(pred_result, "predictions", None)
+        if values is None or target_vector.data is None:
+            raise ValueError("Missing aligned predictions or targets")
+        actual = np.asarray(target_vector.data, dtype=float)
+        predicted = np.asarray(values, dtype=float)
+        if actual.ndim == 2 and actual.shape[1] == 1:
+            actual = actual[:, 0]
+        if predicted.ndim == 2 and predicted.shape[1] == 1:
+            predicted = predicted[:, 0]
+        if (
+            actual.ndim != 1 or predicted.ndim != 1
+            or predicted.shape != actual.shape or actual.size == 0
+            or not np.isfinite(predicted).all() or not np.isfinite(actual).all()
+        ):
+            raise ValueError("Predictions and targets must be finite, aligned per observation")
+        return float(np.mean((predicted > 0.5) == (actual > 0)))
 
     async def validate_model(
         self,
@@ -108,6 +114,7 @@ class WalkForwardValidator:
         closes: list[float] | None = None,
         num_windows: int = 5,
         train_ratio: float = 0.7,
+        cancel_check: Callable[[], Awaitable[bool]] | None = None,
     ) -> Result[WalkForwardResult]:
         """Run walk-forward validation for a model on market data.
 
@@ -136,6 +143,10 @@ class WalkForwardValidator:
             all_overfittings: list[float] = []
 
             for w in range(num_windows):
+                if cancel_check is not None and await cancel_check():
+                    from services.signal_insights_execution import SignalInsightsCancelled
+
+                    raise SignalInsightsCancelled()
                 start = w * window_size
                 train_end_idx = start + train_size
                 test_start_idx = train_end_idx
@@ -146,11 +157,11 @@ class WalkForwardValidator:
 
                 # Prepare train data
                 train_features = feature_sequence[start:train_end_idx]
-                train_targets = targets[start:train_end_idx] if targets is not None else None
+                train_targets = targets[start:train_end_idx] if closes is None and targets is not None else None
 
                 # Prepare test data
                 test_features = feature_sequence[test_start_idx:test_end_idx]
-                test_targets = targets[test_start_idx:test_end_idx] if targets is not None else None
+                test_targets = targets[test_start_idx:test_end_idx] if closes is None and targets is not None else None
 
                 # Convert to ML format
                 fm_train, tv_train = SignalFeaturePipeline.prepare_training_data(
@@ -251,48 +262,27 @@ class WalkForwardValidator:
                 and avg_test_sharpe > 0.5
             )
 
-            # سند v5.0 §7.2: feed the OOS results into the Acceptance Gate
-            result.oos_trade_count = sum(w.test_size for w in windows)
-
-            # BT-02: build TradeOutcome from actual price returns when closes are
-            # available.  Synthetic ±1.0 pnl values caused every model above 50%
-            # accuracy to trivially pass the gate regardless of real profitability.
-            _costs_model = IranTransactionCosts.from_config()
-            _round_trip_cost_pct = (_costs_model.buy_cost(1.0, 1) + _costs_model.sell_cost(1.0, 1)) * 100
-            oos_trades: list[TradeOutcome] = []
-            for win_idx, win in enumerate(windows):
-                period = 0 if win.window_index <= (result.num_windows + 1) // 2 else 1
-                win_num = win_idx
-                test_start_global = win_num * window_size + train_size
-                test_end_global = min((win_num + 1) * window_size, n)
-                if closes is not None and test_end_global < len(closes):
-                    # Use real bar-to-bar price returns for each OOS observation.
-                    win_closes = closes[test_start_global : test_end_global + 1]
-                    bar_returns = [
-                        (win_closes[i + 1] - win_closes[i]) / max(abs(win_closes[i]), 1e-9)
-                        for i in range(len(win_closes) - 1)
-                    ]
-                    pred_signal = win.test_accuracy * 2 - 1  # accuracy→direction: >0 bullish, <0 bearish
-                    for ret in bar_returns:
-                        pnl_pct = pred_signal * ret * 100  # pnl in %
-                        oos_trades.append(TradeOutcome(pnl_pct=pnl_pct, cost_pct=_round_trip_cost_pct, period_index=period))
-                else:
-                    # Fallback when no close prices: use accuracy-weighted synthetic
-                    # outcomes but log a warning so this path is visible.
-                    logger.warning(
-                        "BT-02: closes not available for window %d — using synthetic outcomes", win.window_index
-                    )
-                    n_win = int(round(win.test_accuracy * win.test_size))
-                    n_loss = win.test_size - n_win
-                    oos_trades.extend(TradeOutcome(pnl_pct=1.0, cost_pct=_round_trip_cost_pct, period_index=period) for _ in range(n_win))
-                    oos_trades.extend(TradeOutcome(pnl_pct=-1.0, cost_pct=_round_trip_cost_pct, period_index=period) for _ in range(n_loss))
-            acceptance = evaluate_acceptance(oos_trades, mc_ev_samples=None)
-            result.acceptance_passed = acceptance.passed
+            # This surface has only labels/close prices, not a causal ledger of
+            # signals and executable fills. Observed test accuracy must never
+            # become a position. Until execution evidence is integrated, return
+            # diagnostic metrics but keep financial acceptance closed.
+            acceptance = evaluate_acceptance([], mc_ev_samples=None)
+            if closes is None:
+                reason = "real close prices required; synthetic OOS outcomes are disabled"
+            else:
+                reason = "verified next-open fills required; close-only diagnostics cannot certify OOS PnL"
+            acceptance.failed_conditions.append(reason)
+            result.oos_trade_count = 0
+            result.acceptance_passed = False
             result.acceptance_reasons = acceptance.failed_conditions
 
             return Result.ok(result)
 
         except Exception as e:
+            from services.signal_insights_execution import SignalInsightsCancelled
+
+            if isinstance(e, SignalInsightsCancelled):
+                raise
             logger.error("Walk-forward validation failed: %s", e, exc_info=True)
             return Result.fail(str(e))
 

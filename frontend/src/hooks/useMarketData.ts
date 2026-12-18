@@ -512,7 +512,7 @@ export function useNewsItems(): LiveDataResult<NewsItem[]> {
   return envelopeResult(rows, rows.length > 0, feed?.dataAsOf ?? null, now, isError, isLoading);
 }
 
-/** Live market breadth, value & volume from market-dashboard overview. */
+/** Live market breadth, value & volume from the overview endpoint. */
 export function useMarketOverview(): LiveDataResult<MarketOverviewData | null> {
   const now = useNow();
   const { data, isError, isLoading } = useQuery({
@@ -521,9 +521,9 @@ export function useMarketOverview(): LiveDataResult<MarketOverviewData | null> {
       const res = await apiGet<{
         success: boolean;
         data_as_of?: string | null;
-        data: { overview?: { value?: DashboardOverview } };
-      }>("/market-dashboard");
-      const ov = res?.data?.overview?.value;
+        data: DashboardOverview | null;
+      }>("/market/overview");
+      const ov = res?.data;
       const dataAsOf = getDataAsOf(res);
       if (ov && typeof ov.gainers === "number") {
         return {
@@ -685,7 +685,7 @@ export function useGlobalMarkets(): LiveDataResult<GlobalQuote[]> {
     queryKey: ["live-global-markets"],
     queryFn: async (): Promise<{ rows: GlobalQuote[]; dataAsOf: string | null }> => {
       const [comRes, btcRes] = await Promise.all([
-        apiGet<{ success: boolean; data: Array<Record<string, unknown>>; data_as_of?: string | null }>("/brsapi/commodities"),
+        apiGet<{ success: boolean; data: Array<Record<string, unknown>>; data_as_of?: string | null }>("/brsapi/commodities?latest_only=true"),
         apiGet<{ success: boolean; data: Array<Record<string, unknown>>; data_as_of?: string | null }>("/brsapi/crypto?limit=50&sort_by=rank"),
       ]);
       const commodities = extractArray<Record<string, unknown>>(comRes);

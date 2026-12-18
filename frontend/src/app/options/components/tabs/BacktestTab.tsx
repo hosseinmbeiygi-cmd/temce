@@ -9,6 +9,27 @@ import { fmt } from "../helpers";
 import { ChartSkeleton } from "./Skeleton";
 import type { StrategyInfo } from "../types";
 
+const FALLBACK_STRATEGIES: StrategyInfo[] = [
+  {
+    id: "momentum",
+    name: "Momentum",
+    name_fa: "مومنتوم (۰۰–۲۰ روزه)",
+    category: "directional",
+    market: "tsetmc",
+    risk: "unknown",
+    legs: 1,
+  },
+  {
+    id: "always",
+    name: "Always",
+    name_fa: "همه دوره‌ها",
+    category: "baseline",
+    market: "tsetmc",
+    risk: "unknown",
+    legs: 1,
+  },
+];
+
 function MetricCard({ label, value, tone }: { label: string; value: string; tone: "emerald" | "rose" | "amber" | "slate" }) {
   const color = { emerald: "text-emerald-400", rose: "text-rose-400", amber: "text-amber-400", slate: "text-slate-200" }[tone];
   return (
@@ -56,7 +77,10 @@ export default function BacktestTab() {
     const isCurrent = beginRequest();
     apiGet<{ success: boolean; data: StrategyInfo[] }>("/options/strategies")
       .then((r) => {
-        if (isCurrent()) setStrategies(r.success ? r.data ?? [] : []);
+        if (!isCurrent()) return;
+        const loaded = r.success ? r.data ?? [] : [];
+        setStrategies(loaded);
+        setStrategy((current) => loaded.some((item) => item.id === current) ? current : loaded[0]?.id ?? "momentum");
       })
       .catch(() => {
         if (isCurrent()) setStrategies([]);
@@ -91,6 +115,7 @@ export default function BacktestTab() {
   };
 
   const m = result?.metrics;
+  const strategyOptions = strategies.length > 0 ? strategies : FALLBACK_STRATEGIES;
 
   return (
     <div className="space-y-4">
@@ -106,8 +131,11 @@ export default function BacktestTab() {
           onChange={(e) => setStrategy(e.target.value)}
           className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-200"
         >
-          <option value="momentum">مومنتوم (۰۰–۲۰ روزه)</option>
-          <option value="always">همه دوره‌ها</option>
+          {strategyOptions.map((item) => (
+            <option key={item.id} value={item.id}>
+              {item.name_fa || item.name}
+            </option>
+          ))}
         </select>
         <input
           value={dte}

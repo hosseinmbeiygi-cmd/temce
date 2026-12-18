@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from services.fund_identity import (
     decide_identity,
     derive_fund_id,
@@ -13,6 +15,49 @@ from services.fund_identity import (
     normalize_isin,
     normalize_symbol,
 )
+
+
+class _Rows:
+    def __init__(self, row=None):
+        self._row = row
+
+    def first(self):
+        return self._row
+
+
+class _IdentityLookupSession:
+    def __init__(self, canonical_id: str | None):
+        self.canonical_id = canonical_id
+        self.instrument_queries = 0
+
+    async def execute(self, statement, params=None):
+        sql = str(statement)
+        if "FROM instrument_master" in sql:
+            self.instrument_queries += 1
+            return _Rows((self.canonical_id,) if self.canonical_id else None)
+        return _Rows(None)
+
+
+@pytest.mark.asyncio
+async def test_resolve_matches_links_fund_to_master_only_by_exact_isin() -> None:
+    from services.fund_identity import resolve_matches
+
+    session = _IdentityLookupSession("brs-master-1")
+    matches = await resolve_matches(session, symbol="درآمد", isin=" irfixed01 ", national_id=None)
+
+    assert matches["instrument_id"] == "brs-master-1"
+    assert session.instrument_queries == 1
+
+
+@pytest.mark.asyncio
+async def test_resolve_matches_does_not_query_master_from_symbol_only() -> None:
+    from services.fund_identity import resolve_matches
+
+    session = _IdentityLookupSession("brs-master-1")
+    matches = await resolve_matches(session, symbol="درآمد", isin=None, national_id=None)
+
+    assert matches["instrument_id"] is None
+    assert session.instrument_queries == 0
 
 
 def test_normalize_symbol_arabic_and_zwnj():

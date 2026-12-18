@@ -8,6 +8,12 @@ import httpx
 from core.config import settings
 from core.logging import get_logger
 from core.result import Result
+from providers.tsetmc.governance import (
+    SHARED_TSETMC_COOLDOWN,
+    SHARED_TSETMC_LIMITER,
+    TSETMC_PUBLIC_SPEC,
+    TsetmcFailureCooldown,
+)
 
 logger = get_logger(__name__)
 
@@ -30,6 +36,10 @@ class HttpClient:
         concurrency: int | None = None,
         max_retries: int | None = None,
         retry_backoff: float | None = None,
+        provider_key: str | None = None,
+        provider_rate_limiter: Any | None = None,
+        provider_rate_limit_spec: Any | None = None,
+        provider_cooldown: TsetmcFailureCooldown | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout or settings.provider_default_timeout
@@ -42,6 +52,10 @@ class HttpClient:
         self._semaphore = asyncio.Semaphore(_conc)
         self.max_retries = _DEFAULT_MAX_RETRIES if max_retries is None else max(0, max_retries)
         self.retry_backoff = _DEFAULT_RETRY_BACKOFF if retry_backoff is None else max(0.0, retry_backoff)
+        self._provider_key = provider_key
+        self._provider_rate_limiter = provider_rate_limiter or SHARED_TSETMC_LIMITER
+        self._provider_rate_limit_spec = provider_rate_limit_spec or TSETMC_PUBLIC_SPEC
+        self._provider_cooldown = provider_cooldown or SHARED_TSETMC_COOLDOWN
 
     @staticmethod
     def _is_retryable(exc: Exception) -> bool:
@@ -60,7 +74,7 @@ class HttpClient:
                 base_url=self.base_url,
                 timeout=httpx.Timeout(self.timeout),
                 headers=self._headers,
-                follow_redirects=True,
+                follow_redirects=self._provider_key is None,
                 limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
             )
         return self._client
@@ -74,13 +88,30 @@ class HttpClient:
             last_error = "request failed"
             for attempt in range(self.max_retries + 1):
                 try:
+                    if self._provider_key is not None:
+                        if self._provider_cooldown.blocked(self._provider_key):
+                            return Result.fail(
+                                f"{self._provider_key} retry cooldown active; retry after 10 minutes"
+                            )
+                        allowed = await self._provider_rate_limiter.acquire(
+                            self._provider_key,
+                            spec=self._provider_rate_limit_spec,
+                            blocking=False,
+                        )
+                        if not allowed:
+                            return Result.fail(f"{self._provider_key} rate limit budget exhausted")
                     client = await self._get_client()
                     send = client.get if method == "GET" else client.post
                     resp = await send(path, headers=request_headers, **kwargs)
                     resp.raise_for_status()
+                    if self._provider_key is not None:
+                        self._provider_cooldown.clear(self._provider_key)
                     return Result.ok(resp)
                 except httpx.HTTPStatusError as e:
                     last_error = f"HTTP {e.response.status_code}: {e.response.text[:200]}"
+                    if self._provider_key is not None:
+                        self._provider_cooldown.mark_failure(self._provider_key)
+                        return Result.fail(last_error)
                     if not self._is_retryable(e) or attempt >= self.max_retries:
                         logger.error(
                             "HTTP %s for %s: %s",
@@ -91,6 +122,9 @@ class HttpClient:
                         return Result.fail(last_error)
                 except httpx.RequestError as e:
                     last_error = str(e)
+                    if self._provider_key is not None:
+                        self._provider_cooldown.mark_failure(self._provider_key)
+                        return Result.fail(last_error)
                     if not self._is_retryable(e) or attempt >= self.max_retries:
                         logger.error("Request failed for %s: %s", path, e)
                         return Result.fail(last_error)

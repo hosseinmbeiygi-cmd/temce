@@ -25,8 +25,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from apps.api.dependencies import get_db_session, require_roles
+from apps.api.dependencies import get_db_session, get_tenant_context, require_roles
 from core.dbcompat import as_bigint_id, as_text_id, commit_now
+from product_platform.tenancy.context import TenantContext
 from schemas.common.responses import ApiResponse
 from services.news_tag_symbol_mapper import NewsTagSymbolMapper
 
@@ -38,6 +39,7 @@ async def _audit(
     action: str,
     entity_id: str,
     actor: str,
+    tenant_id: str,
     changes: dict[str, Any] | None = None,
 ) -> None:
     """Append an audit_logs row for a mapping mutation.
@@ -50,12 +52,15 @@ async def _audit(
     await session.execute(
         text(
             """
-            INSERT INTO audit_logs (id, action, entity_type, entity_id, actor, changes, timestamp)
-            VALUES (:id, :action, 'news_tag_symbol_map', :entity_id, :actor, :changes, now())
+            INSERT INTO audit_logs
+                (id, tenant_id, action, entity_type, entity_id, actor, changes, timestamp)
+            VALUES
+                (:id, :tenant_id, :action, 'news_tag_symbol_map', :entity_id, :actor, :changes, now())
             """
         ),
         {
             "id": f"audit_{uuid.uuid4().hex[:40]}",
+            "tenant_id": tenant_id,
             "action": action,
             "entity_id": entity_id,
             "actor": actor,
@@ -150,6 +155,7 @@ async def set_manual_mapping(
     body: dict[str, Any],
     session: AsyncSession = Depends(get_db_session),
     user: dict = Depends(require_roles("admin")),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[dict]:
     """Create/replace a manual override for ``tag``.
 
@@ -195,6 +201,7 @@ async def set_manual_mapping(
         action="news_tag_map.manual_set",
         entity_id=tag,
         actor=actor,
+        tenant_id=context.tenant_id,
         changes={
             "resolved_type": resolved_type,
             "resolved_id": str(resolved_id),
@@ -213,6 +220,7 @@ async def delete_mapping(
     tag: str,
     session: AsyncSession = Depends(get_db_session),
     user: dict = Depends(require_roles("admin")),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[dict]:
     """Remove the mapping row for ``tag`` (read path falls back to pure
     spelling variants; the next ``auto_map_all`` may recreate an auto row)."""
@@ -233,6 +241,7 @@ async def delete_mapping(
         action="news_tag_map.delete",
         entity_id=tag,
         actor=str(user.get("sub") or "admin"),
+        tenant_id=context.tenant_id,
         changes={"previous_match_type": existing[0]},
     )
     # Same as set_manual: durable before the response (trap #3).

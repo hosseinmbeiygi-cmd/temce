@@ -43,7 +43,10 @@ async def test_a_failing_operation_is_recorded_and_the_rest_still_run(
         "sync_gold_currency",
     ):
         monkeypatch.setattr(service, method, _ok)
-    monkeypatch.setattr(service, "sync_all_symbols", _boom)
+    # The instrument operation intentionally syncs the five AllSymbols market
+    # types through the combined API, so isolate that operation by patching
+    # its current entry point rather than the legacy single-type helper.
+    monkeypatch.setattr(service, "sync_all_symbols_by_types", _boom)
 
     reports = await service.sync_all(session=object())  # type: ignore[arg-type]
 

@@ -56,7 +56,8 @@ def test_invalid_inputs():
 def test_years_to_expiry():
     expiry = date.today() + timedelta(days=180)
     t = years_to_expiry(expiry)
-    assert 0.48 < t < 0.51
+    # 180 calendar days / 252 trading-day year (DOM-01, IME commodity convention)
+    assert 0.70 < t < 0.73  # ≈ 180/252
 
 
 def test_years_to_expiry_past_raises():
@@ -69,8 +70,9 @@ def test_years_to_expiry_past_raises():
 def test_years_to_expiry_uses_tehran_today():
     """مبنا تاریخ تهران است، نه منطقهٔ زمانی سیستم (اختلاف یک‌روزه)."""
     today_tehran = now_tehran().date()
-    t = years_to_expiry(today_tehran + timedelta(days=365))
-    assert t == pytest.approx(1.0, abs=1e-3)
+    t = years_to_expiry(today_tehran + timedelta(days=252))
+    # 252 calendar days / 252 trading-day year (DOM-01) = ~1.0
+    assert t == pytest.approx(1.0, abs=0.02)
 
 
 def test_price_option():
@@ -142,8 +144,10 @@ def test_collar_basic():
         expiry=expiry,
     )
     assert collar.floor < spot < collar.cap
-    # cost می‌تواند مثبت یا منفی باشد (بسته به IV و strikes)
-    assert abs(collar.cost) < 5.0  # cost کم
+    # هزینه می‌تواند مثبت یا منفی باشد (بسته به IV و strikes)
+    # 90 day / 252 = ~0.357 year; with 30% risk-free rate, the cost is higher
+    # than it was under the old 365-day convention. Keep a generous bound.
+    assert abs(collar.cost) < 7.0
 
 
 def test_collar_floor_cap():

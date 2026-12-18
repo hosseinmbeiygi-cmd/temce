@@ -22,19 +22,58 @@ Endpoints:
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import Depends, FastAPI
+from fastapi.responses import JSONResponse
 
 from apps.api.dependencies import get_current_user
 from apps.api.endpoints.decision_engine import router as decision_engine_router
+from core import database
 from core.config import settings
-from core.database import close_database, get_session, init_database
+from core.database import close_database, get_session, init_database, select, text
 from core.logging import get_logger, setup_logging
+from models.decision_engine import DecisionArchitecture, DecisionResult
 
 logger = get_logger(__name__)
+
+_READY_TIMEOUT_SECONDS = 3.0  # Below the standalone Compose HTTP probe timeout.
+_SCHEMA_SQLSTATES = {"3F000", "42P01", "42703", "42501"}
+
+
+async def _readiness_failure() -> str | None:
+    """Probe the same primary database used by the Decision Engine handlers."""
+    try:
+        async with asyncio.timeout(_READY_TIMEOUT_SECONDS):
+            if database.async_session_factory is None:
+                # The core initializer can create tables in developer mode.
+                # A health probe must not apply schema or perform auto-seeding.
+                if settings.database_auto_create_tables:
+                    return "database_initialization_required"
+                # Core already serializes initialization with a single-flight lock.
+                await init_database()
+            factory = database.async_session_factory
+            if factory is None:
+                return "database_unavailable"
+            # Use the primary explicitly without committing or selecting rows.
+            async with factory() as session:
+                connection = await session.execute(text("SELECT 1"))
+                if connection.scalar_one() != 1:
+                    return "database_unavailable"
+                for model in (DecisionArchitecture, DecisionResult):
+                    # LIMIT 0 still validates the real queried columns and privileges.
+                    await session.execute(select(model).limit(0))
+    except TimeoutError:
+        return "database_probe_timeout"
+    except Exception as exc:
+        # Never include a DSN, driver text, statement, or runtime exception in the response.
+        original = getattr(exc, "orig", exc)
+        sqlstate = getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
+        return "schema_unavailable" if sqlstate in _SCHEMA_SQLSTATES else "database_unavailable"
+    return None
 
 
 async def _auto_seed_on_startup() -> dict:
@@ -43,10 +82,9 @@ async def _auto_seed_on_startup() -> dict:
     Returns a dict with seed status for startup logging.
     """
     try:
-        from sqlalchemy import func, select
+        from sqlalchemy import func
 
         from apps.api.endpoints.decision_engine import _auto_seed
-        from models.decision_engine import DecisionArchitecture, DecisionResult
 
         result: dict = {"arch_version": None, "arch_seeded": False, "decision_count": 0, "run_count": 0}
 
@@ -98,7 +136,7 @@ async def _auto_seed_on_startup() -> dict:
         return result
 
     except Exception as exc:
-        logger.warning("Decision Engine — startup auto-seed skipped: %s", exc)
+        logger.warning("Decision Engine — startup auto-seed skipped: %s", type(exc).__name__)
         return {"arch_version": None, "arch_seeded": False, "decision_count": 0, "run_count": 0}
 
 
@@ -120,7 +158,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         await init_database()
         logger.info("Decision Engine — database initialized (%.2fs)", time.time() - _startup_time)
     except Exception as exc:
-        logger.warning("Decision Engine — database init skipped: %s", exc)
+        logger.warning("Decision Engine — database init skipped: %s", type(exc).__name__)
 
     # ── Auto-seed Architecture Data ──
     seed_info = await _auto_seed_on_startup()
@@ -131,12 +169,13 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     if seed_info.get("arch_version"):
         logger.info("Decision Engine — architecture v%s | decisions: %d | runs: %d",
                      seed_info["arch_version"], seed_info["decision_count"], seed_info["run_count"])
-    logger.info("Decision Engine — ready to accept requests")
+    logger.info("Decision Engine — HTTP liveness available; see /ready for storage checks")
 
-    yield
-
-    with suppress(Exception):
-        await close_database()
+    try:
+        yield
+    finally:
+        with suppress(Exception):
+            await close_database()
     logger.info("Decision Engine — shut down (uptime: %.0fs)", time.time() - _startup_time)
 
 
@@ -168,6 +207,18 @@ def create_app() -> FastAPI:
     @app.get("/health", tags=["Health"])
     async def health() -> dict:
         return {"status": "ok", "service": "decision-engine"}
+
+    @app.get("/ready", tags=["Health"], responses={503: {"description": "Decision storage not ready"}})
+    async def ready() -> JSONResponse:
+        failure = await _readiness_failure()
+        payload = {"status": "ok", "service": "decision-engine"}
+        if failure:
+            payload.update(status="not_ready", reason=failure)
+        return JSONResponse(
+            payload,
+            status_code=503 if failure else 200,
+            headers={"Cache-Control": "no-store"},
+        )
 
     return app
 

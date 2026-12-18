@@ -94,6 +94,13 @@ export interface EnrichedSignal {
   vote_direction_scores: Record<string, number>;
   source: string;
   created_at: string;
+  /** Server-side closed-candle lifecycle. Directional signals are fail-closed. */
+  is_actionable?: boolean;
+  actionability_reason?: "stale_snapshot";
+  confirmation_status?: "confirmed" | "pending";
+  bar_confirmed?: boolean;
+  bar_close_at?: string | null;
+  execution_status?: "tradable" | "locked_buy_queue" | "locked_sell_queue" | "halted" | "unknown" | "not_directional" | null;
   decision_verdict?: string;
   decision_grade?: string;
   gate_results?: Array<{ gate: string; verdict: string; reason: string }>;

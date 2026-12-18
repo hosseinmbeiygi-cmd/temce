@@ -4,15 +4,13 @@ from typing import Any
 
 
 async def get_ml_prediction(symbol: str) -> dict[str, Any]:
-    """Return an ML-based prediction + confidence for the symbol.
-
-    Placeholder until the inference service is integrated.
-    """
+    """Report that this legacy assessment path lacks a verified ML prediction."""
     return {
         "symbol": symbol,
-        "direction": "sideways",
-        "horizon": "short",
-        "confidence": 0.5,
-        "technicalHealthScore": 75,
-        "notes": "placeholder",
+        "direction": None,
+        "horizon": None,
+        "confidence": None,
+        "technicalHealthScore": None,
+        "status": "unverified",
+        "notes": "No verified ML evidence is available in this assessment path.",
     }

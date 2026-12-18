@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from datetime import date
+from hashlib import sha1
+from math import isfinite
 from typing import Any
 
 from core.database import AsyncSession
 from core.ids import new_id
 from core.logging import get_logger
 from core.result import Result
+from core.time.market_dates import parse_market_date
 from domain.market_data.quote import Quote
 from repositories.instrument_repository import InstrumentRepository
 from repositories.quote_repository import QuoteRepository
@@ -95,9 +98,151 @@ class QuoteService:
         end_date: str,
     ) -> Result[int]:
         """
-        Historical ingestion not implemented yet.
+        Fetch and idempotently persist TSETMC daily closing-price history.
+
+        TSETMC returns ``dEven`` in either Gregorian or Jalali form depending
+        on the endpoint/data vintage.  We retain that provider value in
+        ``extra`` and store a canonical Gregorian ``date`` plus explicit
+        provenance fields.  Rows that cannot be parsed or validated are
+        rejected instead of being coerced into a plausible-looking candle.
         """
-        return Result.fail("Historical ingestion not implemented yet")
+        try:
+            start = date.fromisoformat(start_date)
+            end = date.fromisoformat(end_date)
+        except (TypeError, ValueError):
+            return Result.fail("Historical dates must be ISO YYYY-MM-DD", code="invalid_date")
+        if start > end:
+            return Result.fail("start_date must not be after end_date", code="invalid_date_range")
+
+        instrument_result = await self.instrument_repo.get_by_symbol(symbol)
+        if not instrument_result.success or instrument_result.value is None:
+            return Result.fail(f"Instrument {symbol} not found", code="instrument_not_found")
+        instrument = instrument_result.value
+        if not str(getattr(instrument, "ins_code", "") or "").strip():
+            return Result.fail(
+                f"Instrument {symbol} has no ins_code",
+                code="instrument_missing_ins_code",
+            )
+
+        api_result = await self.tsetmc.get_closing_price_history(instrument.ins_code)
+        if not api_result.success:
+            return Result.fail(
+                api_result.error or f"TSETMC history fetch failed for {symbol}",
+                code=api_result.error_code or "provider_error",
+            )
+        rows = self._history_rows(api_result.value)
+        quotes: list[Quote] = []
+        for row in rows:
+            quote = self._map_historical_row(row, instrument.id, symbol, start, end)
+            if quote is not None:
+                quotes.append(quote)
+
+        if not quotes:
+            return Result.fail(
+                f"No valid TSETMC history for {symbol} in requested range",
+                code="no_valid_history",
+            )
+
+        write_result = await self.quote_repo.bulk_save(
+            quotes,
+            conflict_target=("symbol", "date", "timeframe"),
+            on_conflict="update",
+        )
+        if not write_result.success or write_result.value is None:
+            return Result.fail(
+                write_result.error or f"Historical quote write failed for {symbol}",
+                code=write_result.error_code or "quote_write_failed",
+            )
+        return Result.ok(write_result.value.written)
+
+    @staticmethod
+    def _history_rows(payload: Any) -> list[dict[str, Any]]:
+        """Extract the documented TSETMC closing-price history array."""
+        if not isinstance(payload, dict):
+            return []
+        rows = payload.get("closingPriceHistory")
+        if not isinstance(rows, list):
+            return []
+        return [row for row in rows if isinstance(row, dict)]
+
+    @staticmethod
+    def _number(row: dict[str, Any], *keys: str, default: float = 0.0) -> float | None:
+        value: Any = default
+        for key in keys:
+            if key in row and row[key] is not None:
+                value = row[key]
+                break
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if isfinite(number) and number >= 0 else None
+
+    @classmethod
+    def _map_historical_row(
+        cls,
+        row: dict[str, Any],
+        instrument_id: str,
+        symbol: str,
+        start: date,
+        end: date,
+    ) -> Quote | None:
+        raw_date = row.get("dEven")
+        provenance = parse_market_date(str(raw_date) if raw_date is not None else None)
+        if provenance is None or not (start <= provenance.gregorian_date <= end):
+            return None
+
+        close = cls._number(row, "pClosing")
+        last = cls._number(row, "pDrCotVal", default=close or 0.0)
+        open_price = cls._number(row, "priceFirst")
+        high = cls._number(row, "priceMax")
+        low = cls._number(row, "priceMin")
+        yesterday = cls._number(row, "priceYesterday")
+        volume = cls._number(row, "zTotTran")
+        value = cls._number(row, "qTotTran5J")
+        if (
+            close is None
+            or close <= 0
+            or last is None
+            or open_price is None
+            or high is None
+            or low is None
+            or high < low
+            or volume is None
+            or value is None
+        ):
+            return None
+
+        canonical_date = provenance.gregorian_date.isoformat()
+        timeframe = "1d"
+        stable_key = f"{symbol}|{canonical_date}|{timeframe}".encode()
+        quote_id = f"quote_hist_{sha1(stable_key).hexdigest()[:32]}"
+        return Quote(
+            id=quote_id,
+            instrument_id=instrument_id,
+            symbol=symbol,
+            price_close=close,
+            price_open=open_price,
+            price_high=high,
+            price_low=low,
+            price_last=last,
+            price_change=cls._number(row, "priceChange") or 0.0,
+            price_change_pct=cls._number(row, "priceChangePercent") or 0.0,
+            volume=int(volume),
+            value=value,
+            trade_count=int(volume),
+            price_yesterday=yesterday or 0.0,
+            price_first=open_price,
+            price_max=high,
+            price_min=low,
+            time=str(row.get("hEven") or ""),
+            date=canonical_date,
+            gregorian_date=provenance.gregorian_date,
+            shamsi_date=provenance.shamsi_date,
+            timeframe=timeframe,
+            data_source="tsetmc",
+            extra={"provider_date": str(raw_date), "provider": "TSETMC"},
+        )
 
     # =============================
     # READ METHODS

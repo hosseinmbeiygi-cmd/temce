@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import date
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import Select, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,7 +11,50 @@ from core.result import Result
 from domain.market_data.quote import Quote
 from models.quote import QuoteModel
 from repositories.base_repository import InMemoryRepository
+from repositories.bulk import BulkWriteResult
 from repositories.db_base import DbRepository
+
+
+def _validate_quote(entity: Quote) -> str | None:
+    """Reject quote payloads that cannot identify or price a market row."""
+    for field in ("instrument_id", "symbol", "date", "timeframe"):
+        if not str(getattr(entity, field, "") or "").strip():
+            return f"invalid_quote:missing_{field}"
+
+    numeric_fields = (
+        "price_close",
+        "price_open",
+        "price_high",
+        "price_low",
+        "price_last",
+        "price_change",
+        "price_change_pct",
+        "volume",
+        "value",
+        "trade_count",
+        "price_yesterday",
+        "price_first",
+        "price_max",
+        "price_min",
+        "ask_price",
+        "ask_volume",
+        "bid_price",
+        "bid_volume",
+    )
+    for field in numeric_fields:
+        value = getattr(entity, field, None)
+        if value is not None:
+            try:
+                if float(value) < 0:
+                    return f"invalid_quote:negative_{field}"
+            except (TypeError, ValueError):
+                return f"invalid_quote:invalid_{field}"
+
+    high = float(entity.price_high or 0)
+    low = float(entity.price_low or 0)
+    if high > 0 and low > 0 and high < low:
+        return "invalid_quote:ohlc_order"
+    return None
 
 
 class QuoteRepository:
@@ -25,10 +69,85 @@ class QuoteRepository:
         return await self._mem.get(id)
 
     async def save(self, entity: Quote) -> Result[Quote]:
+        validation_error = _validate_quote(entity)
+        if validation_error:
+            return Result.fail(validation_error)
         if self._db:
             return await self._db.save(entity)
         return await self._mem.save(entity)
 
+    async def bulk_save(
+        self,
+        entities: Sequence[Quote],
+        *,
+        conflict_target: Sequence[str] | None = None,
+        update_columns: Sequence[str] | None = None,
+        preserve_columns: Sequence[str] = ("created_at",),
+        batch_size: int | None = None,
+        on_conflict: Literal["update", "nothing"] = "update",
+    ) -> Result[BulkWriteResult]:
+        """Insert or upsert many quotes in one chunked statement per batch.
+
+        Quote ingestion is the highest-volume write in the platform. This
+        method keeps the dual-backend contract: with a session it delegates to
+        ``DbRepository.bulk_save`` (multi-row ``ON CONFLICT``), without one it
+        updates the in-memory store. ``conflict_target`` defaults to the quote
+        primary key; pass ``("instrument_id", "date", "timeframe")`` when the
+        table has a matching unique index (including the time column on a
+        TimescaleDB hypertable).
+        """
+        for entity in entities:
+            validation_error = _validate_quote(entity)
+            if validation_error:
+                return Result.fail(f"{validation_error}:id={entity.id}")
+        if self._db:
+            return await self._db.bulk_save(
+                entities,
+                conflict_target=conflict_target,
+                update_columns=update_columns,
+                preserve_columns=preserve_columns,
+                batch_size=batch_size,
+                on_conflict=on_conflict,
+            )
+        if conflict_target:
+            # Keep the in-memory backend's semantics aligned with the
+            # PostgreSQL unique key used by daily ingestion.  Without this,
+            # tests and local private deployments would silently accumulate a
+            # second row for the same symbol/date/timeframe.
+            existing_by_key = {
+                tuple(getattr(entity, column, None) for column in conflict_target): entity
+                for entity in self._mem._store.values()
+            }
+            written = 0
+            for entity in entities:
+                key = tuple(getattr(entity, column, None) for column in conflict_target)
+                existing = existing_by_key.get(key)
+                if existing is not None and on_conflict == "nothing":
+                    continue
+                if existing is not None and existing.id != entity.id:
+                    self._mem._store.pop(existing.id, None)
+                self._mem._store[entity.id] = entity
+                existing_by_key[key] = entity
+                written += 1
+            return Result.ok(
+                BulkWriteResult(
+                    attempted=len(entities),
+                    written=written,
+                    chunks=1,
+                    deduplicated=len(entities) - written,
+                )
+            )
+        for entity in entities:
+            self._mem._store[entity.id] = entity
+        written = len({entity.id for entity in entities})
+        return Result.ok(
+            BulkWriteResult(
+                attempted=written,
+                written=written,
+                chunks=0 if not entities else 1,
+                deduplicated=len(entities) - written,
+            )
+        )
     async def delete(self, id: str) -> Result[bool]:
         if self._db:
             return await self._db.delete(id)
@@ -112,6 +231,29 @@ class QuoteRepository:
             if q.instrument_id == instrument_id and q.date == date_str:
                 return Result.ok(q)
         return Result.ok(None)
+
+    async def get_date_id_map(
+        self, instrument_id: str, date_strings: Sequence[str]
+    ) -> Result[dict[str, str]]:
+        """Map each requested date to the newest existing quote id.
+
+        Used by the CSV importer to decide insert-vs-update with one query
+        instead of one ``get_by_date`` per row, then feed the whole file to
+        ``bulk_save``. Duplicate rows for a date deliberately resolve to the
+        last-ingested row. Dates without a quote are absent from the map.
+        """
+        if self._db:
+            return await self._db.get_date_id_map(instrument_id, date_strings)
+        wanted = set(date_strings)
+        newest: dict[str, Quote] = {}
+        for quote in self._mem._store.values():
+            if quote.instrument_id != instrument_id or quote.date not in wanted:
+                continue
+            current = newest.get(quote.date)
+            rank = (str(quote.created_at or ""), quote.id)
+            if current is None or rank > (str(current.created_at or ""), current.id):
+                newest[quote.date] = quote
+        return Result.ok({date_value: quote.id for date_value, quote in newest.items()})
 
     async def get_market_summary(self) -> Result[dict[str, Any]]:
         if self._db:
@@ -254,6 +396,33 @@ class _QuoteDbRepo(DbRepository[Quote, QuoteModel]):
             return Result.ok(None)
         return Result.ok(self._to_domain(row))
 
+    async def get_date_id_map(
+        self, instrument_id: str, date_strings: Sequence[str]
+    ) -> Result[dict[str, str]]:
+        """One query (per 1 000 dates) for the ids of existing daily quotes."""
+        wanted = [value for value in dict.fromkeys(date_strings) if value]
+        if not wanted:
+            return Result.ok({})
+
+        mapping: dict[str, str] = {}
+        # 900 stays below the legacy SQLite ceiling of 999 bind variables;
+        # PostgreSQL handles the same chunk trivially.
+        for start in range(0, len(wanted), 900):
+            chunk = wanted[start : start + 900]
+            stmt = (
+                select(QuoteModel.date, QuoteModel.id)
+                .where(
+                    QuoteModel.instrument_id == instrument_id,
+                    QuoteModel.date.in_(chunk),
+                )
+                .order_by(desc(QuoteModel.created_at), desc(QuoteModel.id))
+            )
+            rows = (await self.session.execute(stmt)).all()
+            for date_value, quote_id in rows:
+                if date_value is not None:
+                    mapping.setdefault(date_value, quote_id)
+        return Result.ok(mapping)
+
     async def get_market_summary(self) -> Result[dict[str, Any]]:
         from sqlalchemy import func as sa_func
         from sqlalchemy import select
@@ -349,6 +518,8 @@ class _QuoteDbRepo(DbRepository[Quote, QuoteModel]):
             bid_volume=orm.bid_volume or 0,
             time=orm.time or "",
             date=orm.date or "",
+            gregorian_date=orm.gregorian_date,
+            shamsi_date=orm.shamsi_date or "",
             timeframe=orm.timeframe or "1d",
             data_source=orm.data_source or "tsetmc",
             created_at=orm.created_at,
@@ -379,6 +550,8 @@ class _QuoteDbRepo(DbRepository[Quote, QuoteModel]):
             bid_volume=domain.bid_volume or None,
             time=domain.time or None,
             date=domain.date or None,
+            gregorian_date=domain.gregorian_date,
+            shamsi_date=domain.shamsi_date or None,
             timeframe=domain.timeframe or "1d",
             data_source=domain.data_source or "tsetmc",
             created_at=domain.created_at,

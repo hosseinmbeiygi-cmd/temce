@@ -11,7 +11,6 @@ import {
   Package,
   Calendar,
   BarChart3,
-  DollarSign,
   AlertTriangle,
 } from "lucide-react";
 

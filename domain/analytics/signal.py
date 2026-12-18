@@ -22,6 +22,8 @@ class Signal(BaseEntity):
     time: str = ""
     description: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
+    owner_id: str | None = None
+    tenant_id: str | None = None
 
     def __init__(
         self,
@@ -40,6 +42,8 @@ class Signal(BaseEntity):
         extra: dict[str, Any] | None = None,
         created_at: datetime | None = None,
         updated_at: datetime | None = None,
+        owner_id: str | None = None,
+        tenant_id: str | None = None,
     ) -> None:
         super().__init__(id, created_at, updated_at)
         self.instrument_id = instrument_id
@@ -54,6 +58,8 @@ class Signal(BaseEntity):
         self.time = time
         self.description = description
         self.extra = extra or {}
+        self.owner_id = owner_id
+        self.tenant_id = tenant_id
 
     @property
     def is_bullish(self) -> bool:

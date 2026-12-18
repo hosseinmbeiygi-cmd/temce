@@ -1,4 +1,6 @@
-from sqlalchemy import BigInteger, Float, Index, Integer, String
+from datetime import date, datetime
+
+from sqlalchemy import BigInteger, Date, DateTime, Float, Index, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from models.base import Base, TimestampMixin
@@ -35,5 +37,15 @@ class QuoteModel(TimestampMixin, Base):
     bid_volume: Mapped[int | None] = mapped_column(BigInteger)
     time: Mapped[str | None] = mapped_column(String(20))
     date: Mapped[str | None] = mapped_column(String(20), index=True)
+    gregorian_date: Mapped[date | None] = mapped_column(Date, nullable=True, index=True)
+    shamsi_date: Mapped[str | None] = mapped_column(String(10), index=True)
     timeframe: Mapped[str | None] = mapped_column(String(10), server_default="1d")
     data_source: Mapped[str | None] = mapped_column(String(20), server_default="tsetmc")
+    # Dated execution provenance. NULL is intentional for legacy rows; signal
+    # outcome evaluation must fail closed until an authoritative state exists.
+    market_state: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    price_lowest_allowed: Mapped[float | None] = mapped_column(Float, nullable=True)
+    price_highest_allowed: Mapped[float | None] = mapped_column(Float, nullable=True)
+    execution_status: Mapped[str | None] = mapped_column(String(30), nullable=True, index=True)
+    execution_status_source: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    execution_status_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

@@ -41,6 +41,9 @@ class TestAuthOutsideProduction:
         from apps.api.auth import _auth_required
         from core.config import settings
 
+        # Do not let a process-level AUTH_DISABLED value from an unrelated
+        # auth test override the settings object under test.
+        monkeypatch.delenv("AUTH_DISABLED", raising=False)
         monkeypatch.setattr(settings, "auth_disabled", True, raising=False)
         assert _auth_required() is False
         monkeypatch.setattr(settings, "auth_disabled", False, raising=False)
@@ -157,7 +160,7 @@ class TestModelIntegrityGate:
         with pytest.raises(ValueError, match="ML-007"):
             loader._load_from_disk("xgboost_sym@latest")
 
-    def test_unverified_artifact_allowed_with_flag(self, tmp_path: Path, monkeypatch):
+    def test_unverified_artifact_refused_even_with_legacy_flag(self, tmp_path: Path, monkeypatch):
         monkeypatch.setenv("ML_ALLOW_UNVERIFIED_MODELS", "1")
         from ml.model_loader import ModelLoader
 
@@ -167,7 +170,8 @@ class TestModelIntegrityGate:
             pickle.dump({"v": 1}, fh)
 
         loader = ModelLoader(base_dir=str(tmp_path), maxsize=2)
-        assert loader._load_from_disk("xgboost_sym@latest") == {"v": 1}
+        with pytest.raises(ValueError, match="ML-007"):
+            loader._load_from_disk("xgboost_sym@latest")
 
     def test_verified_artifact_loads(self, tmp_path: Path, monkeypatch):
         monkeypatch.delenv("ML_ALLOW_UNVERIFIED_MODELS", raising=False)

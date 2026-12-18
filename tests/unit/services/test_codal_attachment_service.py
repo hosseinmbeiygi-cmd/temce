@@ -163,7 +163,7 @@ class TestS3Backend:
 
         key = await s3_service._persist(_s3_row(), b"abc", "application/pdf")
 
-        assert key == "codal/فولاد/12345_pdf.pdf"
+        assert key == "codal/archive_v2/10/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.pdf"
         assert fake.write_calls == [(key, b"abc", "application/pdf")]
 
     @pytest.mark.asyncio
@@ -220,3 +220,42 @@ class TestS3Backend:
         s3_service._s3_storage = fake
         await s3_service.close()
         assert fake.closed is True
+
+
+class TestRowToModel:
+    """RETURNING * rows include audit columns the model does not map."""
+
+    def test_ignores_unmapped_audit_columns(self) -> None:
+        from datetime import date
+
+        from services.codal_attachment_service import _attachment_from_row
+
+        row = {
+            "id": 1,
+            "announcement_id": 10,
+            "symbol": "فولاد",
+            "attachment_type": "pdf",
+            "source_url": "http://example.test/a.pdf",
+            "status": "pending",
+            # DB-only audit columns added by migration:
+            "gregorian_date": date(2026, 11, 26),
+            "shamsi_date": "1405-09-05",
+        }
+
+        obj = _attachment_from_row(row)
+
+        assert obj.id == 1
+        assert obj.announcement_id == 10
+        assert obj.attachment_type == "pdf"
+        assert obj.status == "pending"
+        assert not hasattr(obj, "gregorian_date")
+
+    def test_missing_optional_keys_are_fine(self) -> None:
+        from services.codal_attachment_service import _attachment_from_row
+
+        obj = _attachment_from_row(
+            {"id": 2, "announcement_id": 20, "attachment_type": "excel", "shamsi_date": "1405-09-05"}
+        )
+
+        assert obj.id == 2
+        assert obj.symbol is None

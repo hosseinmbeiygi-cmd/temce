@@ -7,12 +7,10 @@ import Skeleton from "@/components/Skeleton";
 import { Card } from "@/components/ui/Card";
 import { apiGet } from "@/lib/api";
 import {
-  BarChart3,
   CheckCircle2,
   XCircle,
   AlertTriangle,
   Database,
-  RefreshCw,
   Clock,
   HelpCircle,
   HardDrive,
@@ -46,30 +44,21 @@ interface DataQualityIssue {
   detectedAt: string;
 }
 
-const DEFAULT_METRICS: HealthMetric[] = [
-  { label: "پایگاه داده اصلی", status: "healthy", value: "فعال", details: "PostgreSQL 16 با ۱۲۸ اتصال همزمان", icon: "database", lastUpdated: "هم‌اکنون" },
-  { label: "Redis Cache", status: "healthy", value: "فعال", details: "Redis 7.2, ۸۵% حافظه استفاده شده", icon: "database", lastUpdated: "هم‌اکنون" },
-  { label: "API Core", status: "healthy", value: "۲۰۰ ms", details: "میانگین زمان پاسخ", icon: "database", lastUpdated: "۱ دقیقه قبل" },
-  { label: "WebSocket", status: "warning", value: "۱۲۰ ms", details: "تأخیر بالاتر از حد نرمال", icon: "database", lastUpdated: "۵ دقیقه قبل" },
-  { label: "Task Queue", status: "healthy", value: "۰ job", details: "صف پردازش خالی است", icon: "database", lastUpdated: "هم‌اکنون" },
-  { label: "TimescaleDB", status: "healthy", value: "فعال", details: "۳۲GB از ۱۰۰GB استفاده شده", icon: "database", lastUpdated: "هم‌اکنون" },
-];
+interface DataHealthResponse {
+  timestamp: string;
+  metrics: HealthMetric[];
+  sources: DataSourceStatus[];
+  issues: DataQualityIssue[];
+}
 
-const DEFAULT_SOURCES: DataSourceStatus[] = [
-  { source: "TSETMC", type: "بورس تهران", status: "connected", latency: "۳۴۰ ms", lastSync: "۱۴۰۵/۰۴/۱۵ ۱۴:۳۰", recordsCount: 1852340, errorRate: "۰.۲%" },
-  { source: "BRSAPI", type: "کدال", status: "connected", latency: "۲۸۰ ms", lastSync: "۱۴۰۵/۰۴/۱۵ ۱۴:۳۰", recordsCount: 892450, errorRate: "۰.۱%" },
-  { source: "Gold Desk", type: "طلا و ارز", status: "degraded", latency: "۱.۲ s", lastSync: "۱۴۰۵/۰۴/۱۵ ۱۴:۲۵", recordsCount: 12450, errorRate: "۳.۵%" },
-  { source: "Crypto Exchange", type: "ارز دیجیتال", status: "connected", latency: "۱۵۰ ms", lastSync: "۱۴۰۵/۰۴/۱۵ ۱۴:۳۰", recordsCount: 567200, errorRate: "۰.۰۵%" },
-  { source: "Forex Feed", type: "بازار جهانی", status: "connected", latency: "۲۱۰ ms", lastSync: "۱۴۰۵/۰۴/۱۵ ۱۴:۳۰", recordsCount: 34500, errorRate: "۰.۳%" },
-  { source: "Iran Economy", type: "شاخص‌های اقتصادی", status: "disconnected", latency: "N/A", lastSync: "۱۴۰۵/۰۴/۱۴ ۰۸:۰۰", recordsCount: 1230, errorRate: "۱۰۰%" },
-];
-
-const DEFAULT_ISSUES: DataQualityIssue[] = [
-  { id: "1", severity: "critical", source: "Gold Desk", description: "قطع ارتباط با منبع داده طلا - داده‌های لحظه‌ای به‌روز نمی‌شوند", affectedRecords: 450, detectedAt: "۱۴۰۵/۰۴/۱۵ ۱۴:۲۰" },
-  { id: "2", severity: "major", source: "TSETMC", description: "عدم تطابق در رکوردهای نماد فولاد - ۱۵ رکورد تکراری", affectedRecords: 15, detectedAt: "۱۴۰۵/۰۴/۱۵ ۱۳:۰۰" },
-  { id: "3", severity: "minor", source: "BRSAPI", description: "تغییر در ساختار فیلدهای گزارش کدال", affectedRecords: 3, detectedAt: "۱۴۰۵/۰۴/۱۵ ۱۰:۳۰" },
-  { id: "4", severity: "minor", source: "Crypto Exchange", description: "اختلاف ۰.۱٪ در قیمت بیت‌کوین بین دو صرافی", affectedRecords: 120, detectedAt: "۱۴۰۵/۰۴/۱۵ ۰۹:۱۵" },
-];
+function fmtTimestamp(value: string): string {
+  if (!value || value === "—") return "—";
+  try {
+    return new Date(value).toLocaleString("fa-IR", { hour: "2-digit", minute: "2-digit" });
+  } catch {
+    return value;
+  }
+}
 
 function getStatusIcon(status: string) {
   if (status === "healthy" || status === "connected") return CheckCircle2;
@@ -103,21 +92,17 @@ type TabKey = "overview" | "sources" | "issues";
 export default function DataHealthPage() {
   const [activeTab, setActiveTab] = useState<TabKey>("overview");
 
-  const { data: healthData, isLoading } = useQuery({
+  const { data: healthData, isLoading, isError, error, refetch } = useQuery({
     queryKey: ["data-health"],
-    queryFn: async () => {
-      try {
-        const r = await apiGet<{ metrics: HealthMetric[]; sources: DataSourceStatus[]; issues: DataQualityIssue[] }>("/system/health");
-        if (r?.metrics) return r;
-      } catch {}
-      return null;
-    },
+    queryFn: () =>
+      apiGet<{ success: boolean; data: DataHealthResponse }>("/system/health").then((r) => r.data!),
     staleTime: 30000,
+    refetchInterval: 60_000,
   });
 
-  const metrics = healthData?.metrics ?? DEFAULT_METRICS;
-  const sources = healthData?.sources ?? DEFAULT_SOURCES;
-  const issues = healthData?.issues ?? DEFAULT_ISSUES;
+  const metrics = healthData?.metrics ?? [];
+  const sources = healthData?.sources ?? [];
+  const issues = healthData?.issues ?? [];
 
   const TABS: { key: TabKey; label: string }[] = [
     { key: "overview", label: "نمای کلی" },
@@ -142,6 +127,16 @@ export default function DataHealthPage() {
         ))}
       </div>
 
+      {isError && (
+        <div className="mb-4 flex items-center gap-2 rounded-lg border border-accent-rose/30 bg-accent-rose/10 p-3 text-xs text-accent-rose">
+          <XCircle className="size-4 flex-shrink-0" />
+          <span className="flex-1">دریافت داده سلامت ناموفق بود: {String(error)}</span>
+          <button onClick={() => refetch()} className="rounded px-2 py-1 hover:bg-accent-rose/20">
+            تلاش دوباره
+          </button>
+        </div>
+      )}
+
       {isLoading ? (
         <div className="space-y-4">
           {Array.from({ length: 4 }).map((_, i) => (
@@ -159,11 +154,11 @@ export default function DataHealthPage() {
                   <span className="text-xs text-surface-500">{m.label}</span>
                   <Icon className={`size-4 ${getStatusColor(m.status)}`} />
                 </div>
-                <div className={`text-lg font-bold mb-1 ${getStatusColor(m.status)}`}>{m.value}</div>
+                <div dir="ltr" className={`text-lg font-bold mb-1 ${getStatusColor(m.status)}`}>{m.value}</div>
                 <p className="text-[10px] text-surface-500">{m.details}</p>
                 <div className="mt-2 flex items-center gap-1 text-[9px] text-surface-600">
                   <Clock className="size-3" />
-                  {m.lastUpdated}
+                  {fmtTimestamp(m.lastUpdated)}
                 </div>
               </div>
             );
@@ -195,11 +190,17 @@ export default function DataHealthPage() {
                         {s.status === "connected" ? "متصل" : s.status === "degraded" ? "مختل" : "قطع"}
                       </span>
                     </td>
-                    <td className="py-3 px-2 text-center text-surface-400 font-mono">{s.latency}</td>
-                    <td className="py-3 px-2 text-center text-surface-400">{s.lastSync}</td>
-                    <td className="py-3 px-2 text-center text-surface-400 font-mono">{s.recordsCount.toLocaleString("en-US")}</td>
-                    <td className="py-3 px-2 text-center">
-                      <span className={`font-mono ${s.errorRate === "۱۰۰%" ? "text-accent-rose" : parseFloat(s.errorRate) > 1 ? "text-accent-amber" : "text-accent-emerald"}`}>
+                    <td dir="ltr" className="py-3 px-2 text-center text-surface-400 font-mono">{s.latency}</td>
+                    <td dir="ltr" className="py-3 px-2 text-center text-surface-400">{s.lastSync}</td>
+                    <td dir="ltr" className="py-3 px-2 text-center text-surface-400 font-mono">{s.recordsCount.toLocaleString("en-US")}</td>
+                    <td dir="ltr" className="py-3 px-2 text-center">
+                      <span className={`font-mono ${(() => {
+                        const rate = parseFloat(s.errorRate);
+                        if (!Number.isFinite(rate)) return "text-surface-500";
+                        if (rate >= 50) return "text-accent-rose";
+                        if (rate > 1) return "text-accent-amber";
+                        return "text-accent-emerald";
+                      })()}`}>
                         {s.errorRate}
                       </span>
                     </td>
@@ -222,7 +223,7 @@ export default function DataHealthPage() {
                     </span>
                     <span className="text-xs text-surface-500">{issue.source}</span>
                   </div>
-                  <span className="text-[10px] text-surface-600">{issue.detectedAt}</span>
+                  <span dir="ltr" className="text-[10px] text-surface-600">{issue.detectedAt}</span>
                 </div>
                 <p className="text-sm text-surface-300 mb-2">{issue.description}</p>
                 <div className="flex items-center gap-4 text-[10px] text-surface-500">
@@ -240,7 +241,9 @@ export default function DataHealthPage() {
         </Card>
       )}
 
-      {/* Summary footer */}
+      {/* Summary footer — hidden while the aggregate is loading/erroring so the
+          page never shows a misleading "0/0 sources" frame. */}
+      {!isLoading && !isError && (
       <div className="mt-6 grid grid-cols-2 sm:grid-cols-4 gap-3">
         {[
           { label: "سرویس سالم", value: metrics.filter(m => m.status === "healthy").length.toString() + "/" + metrics.length, icon: CheckCircle2, color: "text-accent-emerald" },
@@ -258,6 +261,7 @@ export default function DataHealthPage() {
           );
         })}
       </div>
+      )}
     </AppLayout>
   );
 }

@@ -47,13 +47,16 @@ class MarketSignalProvider:
     async def get_index_signal(self) -> dict[str, float]:
         """نوسان ۳ روزه و تغییر ۳ روزه شاخص کل (درصد)."""
         try:
-            rows = (await self._session.execute(text("""
-                SELECT value, created_at
-                FROM brsapi_index_values
-                WHERE name = 'شاخص کل' OR name = 'TEDIX' OR name LIKE '%کل%'
-                ORDER BY created_at DESC
-                LIMIT 4
-            """))).fetchall()
+            # The session belongs to the caller. Keep a source failure inside
+            # a savepoint so the caller's surrounding transaction survives.
+            async with self._session.begin_nested():
+                rows = (await self._session.execute(text("""
+                    SELECT index_value, created_at
+                    FROM brsapi_index_values
+                    WHERE name = 'شاخص کل' OR name = 'TEDIX' OR name LIKE '%کل%'
+                    ORDER BY created_at DESC
+                    LIMIT 4
+                """))).fetchall()
             values = [float(r[0]) for r in rows if r[0] is not None]
             if len(values) < 2:
                 return {"volatility_3d": 0.0, "change_3d": 0.0, "available": False}
@@ -69,21 +72,36 @@ class MarketSignalProvider:
     async def get_volume_signal(self) -> dict[str, float]:
         """نسبت حجم معاملات امروز بازار به میانگین ۲۰ روزه."""
         try:
-            rows = (await self._session.execute(text("""
-                SELECT trade_value, created_at
-                FROM brsapi_symbol_snapshots
-                WHERE trade_value IS NOT NULL AND trade_value > 0
-                ORDER BY created_at DESC
-            """))).fetchall()
+            async with self._session.begin_nested():
+                rows = (await self._session.execute(text("""
+                    WITH ranked_snapshots AS (
+                        SELECT trade_value, created_at, symbol,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY symbol, CAST(created_at AS DATE)
+                                   ORDER BY created_at DESC, id DESC
+                               ) AS snapshot_rank
+                        FROM brsapi_symbol_snapshots
+                        WHERE trade_value IS NOT NULL AND trade_value > 0
+                    ), daily_totals AS (
+                        SELECT CAST(created_at AS DATE) AS snapshot_day,
+                               SUM(trade_value) AS daily_trade_value
+                        FROM ranked_snapshots
+                        WHERE snapshot_rank = 1
+                        GROUP BY CAST(created_at AS DATE)
+                        ORDER BY snapshot_day DESC
+                        LIMIT 21
+                    )
+                    SELECT daily_trade_value, snapshot_day
+                    FROM daily_totals
+                    ORDER BY snapshot_day DESC
+                """))).fetchall()
             if not rows:
                 return {"volume_ratio": 0.0, "available": False}
 
             # گروهبندی بر اساس تاریخ (هر روز = مجموع ارزش معاملات)
-            daily: dict[str, float] = {}
-            for r in rows:
-                day = str(r[1])[:10]
-                daily[day] = daily.get(day, 0.0) + float(r[0])
-            day_values = [v for _, v in sorted(daily.items(), reverse=True)]
+            # The query returns one aggregate per day after selecting one
+            # snapshot per symbol/day and limiting the history to 21 days.
+            day_values = [float(r[0]) for r in rows if r[0] is not None]
             if len(day_values) < 2:
                 return {"volume_ratio": 1.0, "available": False}
 

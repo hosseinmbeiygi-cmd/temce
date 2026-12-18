@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
+from numbers import Real
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 # Ensure model classes are registered before use
@@ -19,24 +21,43 @@ import ml.models.shallow.tree_models  # noqa: F401
 from core.logging import get_logger
 from core.result import Result
 from ml.artifacts import ArtifactManager
+from ml.daily_ohlcv import (
+    checked_daily_frame,
+    feature_frame,
+    latest_completed_day,
+    quotes_to_daily_frame,
+    verified_holdout,
+)
 from ml.features.price_features import PriceFeatures
 from ml.features.technical_features import TechnicalFeatures
-from ml.models.registry import model_registry
+from ml.models.base import BaseModel
 from ml.types import FeatureMatrix, PredictionResult
 from repositories.quote_repository import QuoteRepository
 
 logger = get_logger(__name__)
 
 
-class _PipelineAdapter:
-    """Adapt a raw sklearn Pipeline (model_pipeline.pkl) to the project's
-    FeatureMatrix-based predict API and expose feature-importance attributes.
+def _align_features(fm: FeatureMatrix, names: list[str]) -> FeatureMatrix:
+    if not names or len(set(names)) != len(names):
+        raise ValueError("model has no unique feature schema")
+    frame = fm.to_df()
+    if not frame.columns.is_unique or not set(names).issubset(frame.columns):
+        raise ValueError("model inputs missing or ambiguous; cannot invent features")
+    aligned = frame.loc[:, names].apply(pd.to_numeric, errors="coerce")
+    if aligned.empty or not np.isfinite(aligned.to_numpy(dtype=float)).all():
+        raise ValueError("model inputs contain missing or non-finite values")
+    return FeatureMatrix(data=aligned, feature_names=list(names))
 
-    The trained pipelines expect a DataFrame with their training columns
-    (38 features incl. trades/microstructure/candlestick) while the runtime
-    feature builder only produces price/technical columns — missing columns
-    are zero-filled so ``predict`` never raises on column mismatch.
-    """
+
+def _predict_return(model, fm: FeatureMatrix) -> float:
+    prediction = np.asarray(model.predict(fm).predictions, dtype=float).reshape(-1)
+    if prediction.size != 1 or not np.isfinite(prediction[0]) or prediction[0] <= -1:
+        raise ValueError("model did not produce one valid finite return")
+    return float(prediction[0])
+
+
+class _PipelineAdapter:
+    """Adapt a trained sklearn Pipeline without zero-filling unknown features."""
 
     def __init__(self, pipeline: Any, feature_names: list[str]) -> None:
         self._pipeline = pipeline
@@ -64,17 +85,12 @@ class _PipelineAdapter:
     def predict(self, fm: FeatureMatrix):
         from types import SimpleNamespace
 
-        import numpy as np
-
-        df = fm.to_df().copy()
         expected = getattr(self._pipeline, "feature_names_in_", None)
         columns = list(expected) if expected is not None else self._feature_names
-        for col in columns:
-            if col not in df.columns:
-                df[col] = 0.0
-        df = df[columns]
-        raw = self._pipeline.predict(df)
-        return SimpleNamespace(predictions=np.asarray(raw))
+        if columns != self._feature_names:
+            raise ValueError("saved feature schema disagrees with fitted pipeline")
+        aligned = _align_features(fm, columns)
+        return SimpleNamespace(predictions=np.asarray(self._pipeline.predict(aligned.to_df())))
 
 
 class InferenceService:
@@ -85,197 +101,144 @@ class InferenceService:
         quote_repo: QuoteRepository | None = None,
         artifact_manager: ArtifactManager | None = None,
         model_repo=None,
+        owner_id: str | None = None,
+        tenant_id: str | None = None,
     ) -> None:
         self.quote_repo = quote_repo
-        self.artifact_manager = artifact_manager or ArtifactManager()
+        self.owner_id = owner_id
+        self.tenant_id = tenant_id
+        self.artifact_manager = artifact_manager or ArtifactManager(
+            owner_id=owner_id,
+            tenant_id=tenant_id,
+        )
         self.model_repo = model_repo  # MlRepository (optional) — DB-registered models
         self.price_features = PriceFeatures(window_sizes=[5, 10, 20])
         self.technical_features = TechnicalFeatures()
         self._model_cache: dict[str, Any] = {}
 
-    async def _fetch_latest_quotes(self, symbol: str, limit: int = 100) -> Result[pd.DataFrame]:
-        """Fetch recent OHLCV data for a symbol to build prediction features."""
-        if not self.quote_repo:
-            return Result.fail("No database session")
-
+    async def _fetch_latest_quotes(self, symbol: str, limit: int = 180) -> Result[pd.DataFrame]:
+        """Obtain only completed daily bars and a unique stable identity."""
+        if self.quote_repo is None:
+            return Result.fail("No quote repository available for real-data inference")
+        end = latest_completed_day()
+        start = end - timedelta(days=limit)
         try:
-            from datetime import date as date_type
-            from datetime import timedelta
-
-            end = date_type.today()
-            start = end - timedelta(days=limit)
-            # F1: get_range(instrument_id) returned 0 rows when called with a
-            # symbol string; use get_range_by_symbol which filters on the symbol
-            # column (ix_quotes_symbol_date index).
             result = await self.quote_repo.get_range_by_symbol(symbol, start, end)
-        except Exception as e:
-            return Result.fail(f"DB query failed: {e}")
-
-        if not result.success or not result.value:
-            return Result.ok(pd.DataFrame())
-
-        quotes = result.value
-        rows = []
-        for q in quotes:
-            rows.append({
-                "date": q.date,
-                "open": q.price_open or q.price_first or 0,
-                "high": q.price_high or q.price_max or 0,
-                "low": q.price_low or q.price_min or 0,
-                "close": q.price_close or q.price_last or 0,
-                "volume": q.volume or 0,
-            })
-
-        df = pd.DataFrame(rows)
-        if df.empty:
+            if not result.success or not result.value:
+                return Result.fail(f"No daily quote data for {symbol}")
+            df = quotes_to_daily_frame(result.value)
+            if df.index[-1].date() > end or df.index[0].date() < start:
+                return Result.fail("Quotes returned outside the completed date window")
             return Result.ok(df)
-
-        df = df.sort_values("date").reset_index(drop=True)
-        df = df[df["close"] > 0].reset_index(drop=True)
-        return Result.ok(df)
+        except (ValueError, KeyError, TypeError) as exc:
+            return Result.fail(f"Invalid daily data for {symbol}: {exc}")
+        except Exception:
+            logger.exception("Quote query failed for %s", symbol)
+            return Result.fail(f"Quote query failed for {symbol}")
 
     def _build_prediction_features(self, df: pd.DataFrame) -> FeatureMatrix:
-        """Build feature matrix for prediction from OHLCV data."""
-        # Price features
-        price_fm = self.price_features.compute(df)
-
-        # Rename for technical features
-        feature_df = df.rename(columns={
-            "open": "price_open", "high": "price_high",
-            "low": "price_low", "close": "price_close", "volume": "volume",
-        })
-        tech_fm = self.technical_features.compute(feature_df)
-
-        # Combine
-        combined = price_fm.to_df()
-        tech_df = tech_fm.to_df()
-        for col in tech_df.columns:
-            if col not in combined.columns:
-                combined[col] = tech_df[col]
-
-        combined = combined.dropna().reset_index(drop=True)
-        feature_names = [c for c in combined.columns if c not in ("date", "time", "symbol")]
-        return FeatureMatrix(
-            data=combined[feature_names].iloc[-1:],
-            feature_names=feature_names,
-        )
+        bars = checked_daily_frame(df)
+        features = feature_frame(bars, self.price_features, self.technical_features)
+        latest = features.loc[features.index == bars.index[-1]]
+        return FeatureMatrix(data=latest, feature_names=list(features.columns))
 
     def _extract_feature_importance(self, model: Any, feature_names: list[str]) -> dict[str, float]:
-        """Extract feature importance from a trained model."""
-        importance = {}
-        if hasattr(model, "feature_importances_"):
-            importances = model.feature_importances_
-            for i, name in enumerate(feature_names):
-                if i < len(importances):
-                    importance[name] = float(importances[i])
-        elif hasattr(model, "coef_"):
-            coefs = abs(model.coef_)
-            if coefs.ndim > 1:
-                coefs = coefs[0]
-            for i, name in enumerate(feature_names):
-                if i < len(coefs):
-                    importance[name] = float(coefs[i])
-        return dict(sorted(importance.items(), key=lambda x: -x[1])[:15])
+        estimator = getattr(model, "_model", model)
+        weights = getattr(estimator, "feature_importances_", None)
+        if weights is None:
+            weights = getattr(estimator, "coef_", None)
+            if weights is not None:
+                weights = np.abs(weights)
+        if weights is None:
+            return {}
+        weights = np.asarray(weights)
+        if weights.ndim != 1 or weights.size != len(feature_names):
+            return {}
+        importance = {name: float(weight) for name, weight in zip(feature_names, weights, strict=False)
+                      if np.isfinite(weight)}
+        return dict(sorted(importance.items(), key=lambda item: -item[1])[:15])
+
+    @staticmethod
+    def _candidate_ids(model_id: str, symbol: str) -> list[str]:
+        suffix = "_" + symbol
+        if not symbol.strip() or symbol != symbol.strip():
+            raise ValueError("a specific symbol is required for validated inference")
+        return [model_id if model_id.endswith(suffix) else model_id + suffix]
+
+    async def _load_validated_model(
+        self, model_id: str, symbol: str, fm: FeatureMatrix, *, instrument_id: str | None = None,
+    ):
+        for candidate in self._candidate_ids(model_id, symbol):
+            if self.model_repo is not None:
+                loaded = await self._load_from_db_registry(
+                    candidate, fm, verified_symbol=symbol, instrument_id=instrument_id,
+                )
+                if loaded is not None:
+                    model, names, _, evaluation = loaded
+                    return model, names, evaluation
+            try:
+                model, meta = await asyncio.to_thread(self.artifact_manager.load_model, candidate)
+                if meta.model_id != candidate:
+                    raise ValueError("artifact model ID does not match request")
+                evaluation = verified_holdout(meta.params, symbol, instrument_id=instrument_id)
+                return model, meta.feature_names, evaluation
+            except Exception:
+                logger.debug("Validated artifact %s not available", candidate, exc_info=True)
+        raise ValueError(f"No validated trained model for {model_id}/{symbol}")
 
     async def predict_real(self, model_id: str, symbol: str) -> Result[dict[str, Any]]:
-        """Real prediction: load model + build features + infer + return result."""
-        # 1. Fetch recent data
+        """Predict from a validated, matching artifact, or abstain."""
         df_result = await self._fetch_latest_quotes(symbol)
         df = df_result.value
         if not df_result.success or df is None or df.empty:
-            return Result.fail(f"No data for {symbol}")
-        if len(df) < 30:
-            return Result.fail(f"Not enough data for {symbol}: {len(df)} rows")
-
-        # 2. Build features for latest row
-        fm = self._build_prediction_features(df)
-        if fm.shape[0] == 0:
-            return Result.fail("Feature engineering produced no valid rows")
-
-        # 3. Load model — prefer DB-registered artifacts, then artifact files:
-        #    a) DB ml_model_versions row (artifact_path for "{model_id}_{symbol}")
-        #    b) composite ID from training (e.g., "xgboost_فولاد")
-        #    c) bare model ID (e.g., "xgboost")
-        model = None
-        feature_names = fm.feature_names
-        from_path = False
-
-        candidate_ids = [
-            model_id,
-            f"{model_id}_{symbol}",
-        ]
-
-        # a) DB-registered artifact (new pipeline format: model_pipeline.pkl)
-        if self.model_repo is not None:
-            for cid in candidate_ids:
-                try:
-                    loaded = await self._load_from_db_registry(cid, fm)
-                    if loaded:
-                        model, feature_names, from_path = loaded
-                        break
-                except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
-                    logger.debug("DB model artifact %s unusable: %s", cid, exc)
-                    continue
-
-        # b) artifact file via ArtifactManager (model.pkl + metadata.json)
-        if model is None:
-            for cid in candidate_ids:
-                try:
-                    model_obj, meta = self.artifact_manager.load_model(cid)
-                    model = model_obj
-                    feature_names = meta.feature_names or feature_names
-                    from_path = True
-                    break
-                except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
-                    logger.debug("artifact file %s unusable: %s", cid, exc)
-                    continue
-
-        if model is None:
-            try:
-                model = model_registry.create(model_id)
-                from_path = False
-            except ValueError:
-                model = None
-
-        if model is None:
-            logger.warning("No trained model found for %s/%s, using mock fallback", model_id, symbol)
-            return await self._mock_predict(model_id, symbol)
-
-        # 4. Run inference
+            return Result.fail(df_result.error or f"No data for {symbol}")
         try:
-            result = model.predict(fm)
-            prediction_val = float(result.predictions[0]) if hasattr(result.predictions, "__len__") else float(result.predictions)
-        except Exception as e:
-            logger.error("Inference failed for %s: %s", model_id, e)
-            return Result.fail(f"Inference error: {e}")
+            instrument_id = df.attrs.get("instrument_id")
+            if not instrument_id:
+                raise ValueError("Cannot predict without a validated instrument identity")
+            bars = checked_daily_frame(df)
+            as_of = bars.index[-1].date()
+            age = (latest_completed_day() - as_of).days
+            if age < 0 or age > 10:
+                raise ValueError("latest completed quote is stale or future-dated")
+            fm = self._build_prediction_features(bars)
+            if fm.shape[0] == 0:
+                raise ValueError("no valid features for the latest completed daily bar")
+            model, feature_names, evaluation = await self._load_validated_model(
+                model_id, symbol, fm, instrument_id=instrument_id,
+            )
+            if as_of < date.fromisoformat(evaluation["last_holdout_target_date"]):
+                raise ValueError("quote predates the model's holdout evaluation")
+            prediction_val = _predict_return(model, _align_features(fm, feature_names))
+            last_close = float(bars["close"].iloc[-1])
+            price = last_close * (1 + prediction_val)
+            if not np.isfinite(price) or not np.isfinite(prediction_val * 100):
+                raise ValueError("model output is outside a finite price range")
+            return Result.ok({
+                "symbol": symbol,
+                "model_id": model_id,
+                "prediction": round(price, 2),
+                "predicted_change_pct": round(prediction_val * 100, 2),
+                "last_price": last_close,
+                "confidence": None,
+                "forecast_status": "experimental",
+                "feature_importance": self._extract_feature_importance(model, feature_names),
+                "model_loaded_from": "artifact",
+                "evaluation": evaluation,
+                "as_of": as_of.isoformat(),
+                "samples": len(bars),
+                "timestamp": datetime.now(UTC).isoformat(),
+            })
+        except (ValueError, KeyError, TypeError) as exc:
+            return Result.fail(str(exc))
+        except Exception:
+            logger.exception("Inference failed for %s/%s", model_id, symbol)
+            return Result.fail(f"Inference failed for {model_id}/{symbol}")
 
-        # 5. Extract feature importance from loaded model
-        feature_importance = self._extract_feature_importance(model, feature_names)
-
-        # 6. Compute confidence based on model internals or fallback
-        confidence = 0.75
-        if hasattr(model, "_model") and hasattr(model._model, "feature_importances_"):
-            # More features used = higher confidence
-            n_important = len([v for v in feature_importance.values() if v > 0.01])
-            confidence = min(0.95, 0.6 + n_important * 0.02)
-
-        last_close = float(df["close"].iloc[-1]) if len(df) > 0 else 0
-        predicted_change_pct = float(prediction_val * 100)
-
-        return Result.ok({
-            "symbol": symbol,
-            "model_id": model_id,
-            "prediction": round(last_close * (1 + prediction_val), 2),
-            "predicted_change_pct": round(predicted_change_pct, 2),
-            "last_price": last_close,
-            "confidence": round(confidence, 3),
-            "feature_importance": feature_importance,
-            "model_loaded_from": "artifact" if from_path else "untrained",
-            "samples": len(df),
-            "timestamp": datetime.now(UTC).isoformat(),
-        })
-
-    async def _load_from_db_registry(self, model_id: str, fm: FeatureMatrix):
+    async def _load_from_db_registry(
+        self, model_id: str, fm: FeatureMatrix, *,
+        verified_symbol: str | None = None, instrument_id: str | None = None,
+    ):
         """Load a model pipeline registered in ml_model_versions (DB).
 
         Returns (model, feature_names, from_path) or None when not found.
@@ -289,7 +252,7 @@ class InferenceService:
         from ml.artifacts import load_artifact_file
 
         try:
-            from core.database import select
+            from core.database import and_, or_, select
             from models.ml import MlModelVersionModel
 
             session = getattr(self.model_repo, "_session", None)
@@ -297,17 +260,39 @@ class InferenceService:
                 return None
             # Prefer the production version (set from latest_path.txt by the
             # registration script); fall back to most recently created.
-            stmt = (
-                select(MlModelVersionModel)
-                .where(MlModelVersionModel.model_id == model_id)
-                .order_by(MlModelVersionModel.created_at.desc())
-            )
+            stmt = select(MlModelVersionModel).where(MlModelVersionModel.model_id == model_id)
+            if self.owner_id is not None:
+                private_scope = MlModelVersionModel.user_id == self.owner_id
+                if self.tenant_id is not None:
+                    private_scope = and_(
+                        private_scope,
+                        MlModelVersionModel.tenant_id == self.tenant_id,
+                    )
+                stmt = stmt.where(or_(MlModelVersionModel.user_id.is_(None), private_scope))
+            stmt = stmt.order_by(MlModelVersionModel.created_at.desc())
             rows = (await session.execute(stmt)).scalars().all()
             row = next((r for r in rows if r.stage == "production"), rows[0] if rows else None)
             if row is None or not row.artifact_path:
                 return None
+            if verified_symbol is not None and row.stage != "production":
+                return None
+            params = {}
+            if row.parameters:
+                with contextlib.suppress(json_lib.JSONDecodeError, TypeError):
+                    raw = row.parameters
+                    parsed = raw if isinstance(raw, dict) else json_lib.loads(raw)
+                    if isinstance(parsed, dict):
+                        params = parsed
+            evaluation = None
+            if verified_symbol is not None:
+                evaluation = verified_holdout(params, verified_symbol, instrument_id=instrument_id)
+                if not params.get("feature_names"):
+                    return None
 
             artifact_dir = Path(row.artifact_path)
+            if not self.artifact_manager.is_allowed_artifact_path(artifact_dir):
+                logger.warning("Refusing ML artifact outside the current owner namespace: %s", artifact_dir)
+                return None
             pipeline_file = artifact_dir / "model_pipeline.pkl"
             if not pipeline_file.exists():
                 pipeline_file = artifact_dir / "model.pkl"
@@ -319,77 +304,46 @@ class InferenceService:
 
             loaded = await asyncio.to_thread(_read_pickle)
 
-            trained_features: list[str] = list(fm.feature_names)
-            if row.parameters:
-                with contextlib.suppress(json_lib.JSONDecodeError, TypeError):
-                    params = json_lib.loads(row.parameters)
-                    stored = params.get("feature_names")
-                    if isinstance(stored, list) and stored:
-                        trained_features = [str(s) for s in stored]
+            trained_features = list(fm.feature_names)
+            stored = params.get("feature_names")
+            if isinstance(stored, list) and stored:
+                trained_features = [str(name) for name in stored]
 
-            # Wrap raw pipelines so predict(fm) works with FeatureMatrix input
-            model = _PipelineAdapter(loaded, trained_features) if hasattr(loaded, "predict") else loaded
+            model = loaded if isinstance(loaded, BaseModel) else _PipelineAdapter(loaded, trained_features)
+            if evaluation is not None:
+                return model, trained_features, True, evaluation
             return model, trained_features, True
         except Exception as e:
             logger.debug("DB registry load failed for %s: %s", model_id, e)
             return None
 
-    async def _mock_predict(self, model_id: str, symbol: str) -> Result[dict[str, Any]]:
-        """No real model available — return error instead of mock prediction."""
-        return Result.fail(
-            f"No trained model found for {model_id}/{symbol}. "
-            "Please train a model first via /ml/train endpoint."
-        )
-
     async def predict(self, model_id: str, features: dict[str, Any]) -> Result[PredictionResult]:
-        """Predict using the provided feature dict.
-
-        Tries a trained artifact first; falls back to an untrained registry model
-        so that callers always get a numeric result even without a saved model.
-        """
-        import numpy as np
-
-        numeric = {k: float(v) for k, v in features.items() if isinstance(v, (int, float))}
-        if not numeric:
-            numeric = {"price_close": 38500.0}
-        df = pd.DataFrame([numeric])
-        fm = FeatureMatrix(data=df, feature_names=list(df.columns))
-
-        # Try saved artifact
-        for cid in [f"{model_id}_{features.get('symbol', '')}", model_id]:
-            if not cid.strip("_"):
-                continue
-            try:
-                model_obj, meta = self.artifact_manager.load_model(cid)
-                res = model_obj.predict(fm)
-                pred = float(np.asarray(res.predictions).flat[0])
-                return Result.ok(
-                    PredictionResult(predictions=np.array([pred]), model_id=model_id,
-                                     metadata={"confidence": 0.75, "source": "artifact"})
-                )
-            except Exception:
-                logger.debug("Artifact %s not usable for %s, trying next", cid, model_id, exc_info=True)
-                continue
-
-        # Fall back to registry-created (possibly untrained) model
+        """Score caller-provided features with a matching, evaluated model only."""
         try:
-            model = model_registry.create(model_id)
-        except (ValueError, KeyError):
-            model = None
-
-        if model is not None:
-            try:
-                res = model.predict(fm)
-                pred = float(np.asarray(res.predictions).flat[0])
-            except Exception:
-                pred = float(numeric.get("price_close", 38500)) * 0.001
-        else:
-            pred = float(numeric.get("price_close", 38500)) * 0.001
-
-        return Result.ok(
-            PredictionResult(predictions=np.array([pred]), model_id=model_id,
-                             metadata={"confidence": 0.5, "source": "untrained"})
-        )
+            symbol = features.get("symbol")
+            if not isinstance(symbol, str):
+                raise ValueError("features must specify the validated model's symbol")
+            numeric = {k: float(v) for k, v in features.items()
+                       if isinstance(v, Real) and not isinstance(v, bool)}
+            if not numeric:
+                raise ValueError("No numeric model features were provided")
+            fm = FeatureMatrix(data=pd.DataFrame([numeric]), feature_names=list(numeric))
+            model, names, evaluation = await self._load_validated_model(model_id, symbol, fm)
+            pred = _predict_return(model, _align_features(fm, names))
+            return Result.ok(PredictionResult(
+                predictions=np.array([pred]), model_id=model_id,
+                metadata={
+                    "confidence": None,
+                    "source": "artifact",
+                    "forecast_status": "experimental_caller_supplied_features",
+                    "evaluation": evaluation,
+                },
+            ))
+        except (ValueError, KeyError, TypeError) as exc:
+            return Result.fail(str(exc))
+        except Exception:
+            logger.exception("Caller-supplied feature inference failed for %s", model_id)
+            return Result.fail(f"Inference failed for {model_id}")
 
     async def batch_predict(self, model_id: str, features_list: list[dict[str, Any]]) -> Result[list[PredictionResult]]:
         results: list[PredictionResult] = []
@@ -403,7 +357,11 @@ class InferenceService:
         """Train a model on real data (delegates to TrainingService)."""
         from services.training_service import TrainingService
 
-        trainer = TrainingService(quote_repo=self.quote_repo, artifact_manager=self.artifact_manager)
+        trainer = TrainingService(
+            quote_repo=self.quote_repo,
+            artifact_manager=self.artifact_manager,
+            owner_id=self.owner_id,
+        )
         return await trainer.train_with_db_data(symbol, model_id, start_date, end_date)
 
     async def get_comparison(self) -> Result[list[dict[str, Any]]]:
@@ -424,14 +382,47 @@ class InferenceService:
             if self.model_repo is not None:
                 session = getattr(self.model_repo, "_session", None)
                 if session is not None:
-                    from core.database import select
+                    from core.database import and_, or_, select
                     from models.ml import MlModelModel, MlModelVersionModel
 
-                    models = (await session.execute(select(MlModelModel))).scalars().all()
-                    versions = (
-                        await session.execute(
-                            select(MlModelVersionModel).order_by(MlModelVersionModel.created_at.desc())
+                    model_stmt = select(MlModelModel)
+                    version_stmt = select(MlModelVersionModel).order_by(
+                        MlModelVersionModel.created_at.desc()
+                    )
+                    if self.owner_id is not None:
+                        # Public/system rows are readable; private rows must
+                        # belong to the authenticated owner.  The previous
+                        # unscoped comparison query could expose another
+                        # tenant's model metadata through this read-only view.
+                        model_scope = or_(
+                            MlModelModel.user_id.is_(None),
+                            MlModelModel.user_id == self.owner_id,
                         )
+                        version_scope = or_(
+                            MlModelVersionModel.user_id.is_(None),
+                            MlModelVersionModel.user_id == self.owner_id,
+                        )
+                        if self.tenant_id is not None:
+                            model_scope = or_(
+                                MlModelModel.user_id.is_(None),
+                                and_(
+                                    MlModelModel.user_id == self.owner_id,
+                                    MlModelModel.tenant_id == self.tenant_id,
+                                ),
+                            )
+                            version_scope = or_(
+                                MlModelVersionModel.user_id.is_(None),
+                                and_(
+                                    MlModelVersionModel.user_id == self.owner_id,
+                                    MlModelVersionModel.tenant_id == self.tenant_id,
+                                ),
+                            )
+                        model_stmt = model_stmt.where(model_scope)
+                        version_stmt = version_stmt.where(version_scope)
+
+                    models = (await session.execute(model_stmt)).scalars().all()
+                    versions = (
+                        await session.execute(version_stmt)
                     ).scalars().all()
                     ver_by_model: dict[str, list] = {}
                     for v in versions:
@@ -470,7 +461,10 @@ class InferenceService:
         # 2. Check global training service for completed runs
         from services.global_training_service import get_training_service
 
-        ts = get_training_service()
+        # Keep in-process training runs isolated as well as persisted rows.
+        # Passing no owner here would expose the process-wide demo/legacy run
+        # store to every authenticated comparison request.
+        ts = get_training_service(self.owner_id)
         runs_result = await ts.list_runs()
         if runs_result.success and runs_result.value is not None:
             for run in runs_result.value:

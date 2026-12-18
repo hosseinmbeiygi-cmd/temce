@@ -6,6 +6,15 @@ import httpx
 
 from core.config import settings
 from core.result import Result
+from providers.tsetmc.governance import (
+    SHARED_TSETMC_COOLDOWN,
+    SHARED_TSETMC_LIMITER,
+    TSETMC_PUBLIC_PROVIDER_KEY,
+    TSETMC_PUBLIC_SPEC,
+    TsetmcFailureCooldown,
+)
+
+__all__ = ["TSETMC_PUBLIC_PROVIDER_KEY", "TSETMC_PUBLIC_SPEC", "TsetmcClient"]
 
 
 class TsetmcClient:
@@ -17,27 +26,51 @@ class TsetmcClient:
 
     BASE_URL = "https://cdn.tsetmc.com/api"
 
-    def __init__(self, timeout: float | None = None) -> None:
+    def __init__(
+        self,
+        timeout: float | None = None,
+        *,
+        limiter: Any | None = None,
+        cooldown: TsetmcFailureCooldown | None = None,
+    ) -> None:
         self._timeout = timeout or float(settings.provider_default_timeout)
+        self._limiter = limiter or SHARED_TSETMC_LIMITER
+        self._cooldown = cooldown or SHARED_TSETMC_COOLDOWN
 
     # ── Internal helpers ──────────────────────────────
 
     async def _get(self, path: str, params: dict[str, Any] | None = None) -> Result[Any]:
         url = f"{self.BASE_URL}{path}"
         try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
+            if self._cooldown.blocked(TSETMC_PUBLIC_PROVIDER_KEY):
+                return Result.fail("TSETMC retry cooldown active; retry after 10 minutes")
+            allowed = await self._limiter.acquire(
+                TSETMC_PUBLIC_PROVIDER_KEY,
+                spec=TSETMC_PUBLIC_SPEC,
+                blocking=False,
+            )
+            if not allowed:
+                return Result.fail("TSETMC rate limit budget exhausted")
+
+            async with httpx.AsyncClient(timeout=self._timeout, follow_redirects=False) as client:
                 response = await client.get(url, params=params)
             if response.status_code != 200:
+                self._cooldown.mark_failure(TSETMC_PUBLIC_PROVIDER_KEY)
                 return Result.fail(f"TSETMC error {response.status_code}: {response.text[:200]}")
             data = response.json()
             if data is None:
+                self._cooldown.mark_failure(TSETMC_PUBLIC_PROVIDER_KEY)
                 return Result.fail("Empty response from TSETMC")
+            self._cooldown.clear(TSETMC_PUBLIC_PROVIDER_KEY)
             return Result.ok(data)
         except httpx.TimeoutException:
+            self._cooldown.mark_failure(TSETMC_PUBLIC_PROVIDER_KEY)
             return Result.fail("TSETMC request timeout")
         except httpx.HTTPError as exc:
+            self._cooldown.mark_failure(TSETMC_PUBLIC_PROVIDER_KEY)
             return Result.fail(f"TSETMC HTTP error: {exc}")
         except Exception as exc:
+            self._cooldown.mark_failure(TSETMC_PUBLIC_PROVIDER_KEY)
             return Result.fail(f"TSETMC unexpected error: {exc}")
 
     # ── Instrument endpoints ──────────────────────────
@@ -56,6 +89,11 @@ class TsetmcClient:
         else:
             instruments = []
         return Result.ok(instruments)
+
+    async def search_instruments(self, query: str) -> Result[dict[str, Any]]:
+        from urllib.parse import quote
+
+        return await self._get(f"/Instrument/GetInstrumentSearch/{quote(query, safe='')}")
 
     async def get_instrument_info(self, ins_code: str) -> Result[dict[str, Any]]:
         """اطلاعات پایه یک نماد"""

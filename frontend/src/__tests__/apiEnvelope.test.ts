@@ -3,7 +3,7 @@
 // این تست‌ها همان سه حالتی را قفل می‌کنند که قبلاً در فرانت قابل تفکیک نبودند:
 // داده، «موفق و خالی»، و «منبع خطا داده».
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   ApiEnvelopeError,
@@ -49,6 +49,16 @@ describe("readEnvelopeMeta", () => {
     expect(meta.dataAsOf).toBe("2026-10-28T11:58:00Z");
     expect(meta.errorCode).toBe("source_unavailable");
     expect(meta.errorMessage).toMatch(/Traceback/);
+    expect(meta.errorUserPresentable).toBe(false);
+  });
+
+  it("reads the backend's explicit user_presentable flag", () => {
+    const meta = readEnvelopeMeta({
+      success: false,
+      error: { message: "نماد در هیچ منبع داده‌ای شناسایی نشد", code: "engine_refused", user_presentable: true },
+    });
+    expect(meta.errorUserPresentable).toBe(true);
+    expect(meta.errorCode).toBe("engine_refused");
   });
 
   it("exposes helpers over the same envelope", () => {
@@ -76,6 +86,31 @@ describe("assertSuccessEnvelope", () => {
     expect((err as ApiEnvelopeError).message).toMatch(/داده در دسترس نیست/);
     // متن داخلی برای لاگ باقی می‌ماند.
     expect((err as ApiEnvelopeError).detail).toMatchObject({ message: expect.stringMatching(/Traceback/) });
+  });
+
+  it("surfaces the backend message verbatim when it is explicitly user_presentable", () => {
+    const err = (() => {
+      try {
+        assertSuccessEnvelope(
+          {
+            success: false,
+            error: {
+              message: "نماد «XYZ» در هیچ منبع داده‌ای شناسایی نشد؛ پایش بدون هویتِ تأییدشده آغاز نمی‌شود.",
+              code: "engine_refused",
+              user_presentable: true,
+            },
+          },
+          "/alerts/monitors",
+        );
+        return null;
+      } catch (error) {
+        return error;
+      }
+    })();
+    expect(err).toBeInstanceOf(ApiEnvelopeError);
+    expect((err as ApiEnvelopeError).message).toMatch(/در هیچ منبع داده‌ای شناسایی نشد/);
+    expect((err as ApiEnvelopeError).message).not.toMatch(/داده در دسترس نیست/);
+    expect((err as ApiEnvelopeError).code).toBe("engine_refused");
   });
 
   it("does not throw for success:true, for bare payloads, or for arrays", () => {
@@ -196,5 +231,58 @@ describe("apiGet envelope handling", () => {
     installFetch(() => ({ status: 500, body: { detail: "boom" } }));
     const { apiGet } = await import("@/lib/api");
     await expect(apiGet("/market/indices")).rejects.toThrow(/HTTP 500/);
+  });
+
+  it("retries a GET once when the proxy drops a connection (503 → 200)", async () => {
+    let call = 0;
+    const fetchMock = installFetch(() =>
+      ++call === 1
+        ? { status: 503, body: { detail: "socket hang up" } }
+        : { status: 200, body: { success: true, data: [{ symbol: "A" }] } },
+    );
+    const { apiGet } = await import("@/lib/api");
+    const res = await apiGet<{ data: Array<{ symbol: string }> }>("/market/indices");
+    expect(res.data).toEqual([{ symbol: "A" }]);
+    const calls = fetchMock.mock.calls.filter(([url]) => !String(url).includes("/auth/"));
+    expect(calls).toHaveLength(2); // 503 then 200
+  });
+
+  it("does not retry twice when every GET attempt fails", async () => {
+    const fetchMock = installFetch(() => ({ status: 503, body: { detail: "down" } }));
+    const { apiGet } = await import("@/lib/api");
+    await expect(apiGet("/market/indices")).rejects.toThrow(/HTTP 503/);
+    const calls = fetchMock.mock.calls.filter(([url]) => !String(url).includes("/auth/"));
+    expect(calls).toHaveLength(2); // original + one retry
+  });
+
+  it("never replays a 5xx POST (writes are not idempotent)", async () => {
+    const fetchMock = installFetch(() => ({ status: 500, body: { detail: "boom" } }));
+    const { apiPost } = await import("@/lib/api");
+    await expect(apiPost("/signals", {})).rejects.toThrow(/HTTP 500/);
+    const calls = fetchMock.mock.calls.filter(([url]) => !String(url).includes("/auth/"));
+    expect(calls).toHaveLength(1);
+  });
+});
+
+describe("apiPost JSON bodies", () => {
+  beforeEach(() => { vi.resetModules(); });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it.each([
+    { body: [{ strike: 1000, price: 80, type: "call" }] },
+    { body: [] },
+    { body: { symbol: "آزمایشی", enabled: true } },
+  ])("serializes body $body without adding an object wrapper", async ({ body }) => {
+    const envelope = { success: true, data: { accepted: true } };
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify(envelope), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { apiPost } = await import("@/lib/api");
+    const endpoint = "/options/analytics/volatility?stock_price=1000&historical_vol=0.35";
+    const result = await apiPost(endpoint, body, "unit-test-token");
+    expect(result).toEqual(envelope);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining(endpoint), expect.objectContaining({
+      method: "POST", body: JSON.stringify(body), credentials: "include",
+    }));
   });
 });

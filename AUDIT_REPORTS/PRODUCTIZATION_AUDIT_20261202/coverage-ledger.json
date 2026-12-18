@@ -1,0 +1,37 @@
+{
+  "source_inventory": {
+    "apps": 188,
+    "services": 297,
+    "core": 165,
+    "domain": 149,
+    "models": 55,
+    "repositories": 26,
+    "ingestion": 59,
+    "brsapi": 79,
+    "backtesting": 305,
+    "ml": 124,
+    "jobs": 61,
+    "integrations": 48,
+    "migrations_versions": 104,
+    "tests": 771,
+    "frontend_src": 532
+  },
+  "covered": [
+    "file structure and entrypoints",
+    "FastAPI router and auth dependency topology",
+    "user/session and ownership model",
+    "queue, worker, scheduler and production compose",
+    "Python/frontend dependencies and CI test declarations",
+    "entitlement and billing absence search",
+    "DE-03 applicability and semantic review",
+    "confirmed source-level ownership and token findings"
+  ],
+  "not_proven": [
+    "runtime data leakage impact from ChatEngine",
+    "production configuration and secret correctness",
+    "provider data freshness and quotas",
+    "migration execution and restore",
+    "load, cost and multi-replica behavior",
+    "fresh pytest, ruff, mypy and frontend build output"
+  ]
+}

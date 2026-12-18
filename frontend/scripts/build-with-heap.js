@@ -13,6 +13,8 @@
  * --max-old-space-size already present in NODE_OPTIONS wins.
  */
 const { spawn } = require("child_process");
+const fs = require("fs");
+const path = require("path");
 
 const DEFAULT_HEAP_MB = 6144;
 
@@ -42,7 +44,24 @@ const child = spawn("next", ["build"], {
   env: { ...process.env, NODE_OPTIONS: merged },
 });
 
+function syncStandaloneAssets() {
+  const root = process.cwd();
+  const standaloneRoot = path.join(root, ".next", "standalone");
+  if (!fs.existsSync(path.join(standaloneRoot, "server.js"))) return;
+
+  const assets = [
+    [path.join(root, ".next", "static"), path.join(standaloneRoot, ".next", "static")],
+    [path.join(root, "public"), path.join(standaloneRoot, "public")],
+  ];
+  for (const [source, destination] of assets) {
+    if (!fs.existsSync(source)) continue;
+    fs.cpSync(source, destination, { recursive: true, force: true });
+  }
+  console.log("[build] Synced public and .next/static into standalone output");
+}
+
 child.on("exit", (code, signal) => {
   if (signal) process.kill(process.pid, signal);
+  if (code === 0) syncStandaloneAssets();
   process.exit(code ?? 1);
 });

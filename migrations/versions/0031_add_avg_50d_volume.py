@@ -48,9 +48,9 @@ def upgrade() -> None:
             "TYPE BIGINT USING NULLIF(avg_50d_volume::TEXT, '')::BIGINT"
         )
     )
-    print("  ✅ Migration 0031 complete")
+    print("  OK Migration 0031 complete")
 
 
 def downgrade() -> None:
     op.drop_column("screener_profiles", "avg_50d_volume")
-    print("  ✅ Downgrade 0031 complete")
+    print("  OK Downgrade 0031 complete")

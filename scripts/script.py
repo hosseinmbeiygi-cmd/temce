@@ -12,6 +12,8 @@ import time
 
 import requests
 
+from brsapi.rate_limiter import DEFAULT_GLOBAL_DAILY_LIMIT
+
 # ============================ تنظیمات ============================
 # کلید فقط از محیط خوانده می‌شود (هرگز در کد هاردکد نمی‌شود).
 API_KEY = (os.environ.get("BRSAPI_API_KEY") or os.environ.get("BRSAPI_KEY") or "").strip()
@@ -20,9 +22,17 @@ if not API_KEY:
         "BRSAPI_KEY تنظیم نشده است. کلید را در .env (یا متغیر محیطی) قرار دهید."
     )
 
-DAILY_LIMIT = 10000
+DAILY_LIMIT = DEFAULT_GLOBAL_DAILY_LIMIT
 MIN_DELAY_BETWEEN_REQUESTS = 4.0   # حداقل فاصله زمانی بین دو درخواست (تضمین عدم 429)
 MAX_WORKERS = 2                   # تعداد ترد همزمان (کمتر = امن‌تر در برابر 429)
+
+
+def require_live_enabled() -> None:
+    """Fail closed unless direct provider traffic was explicitly enabled."""
+    if os.environ.get("BRSAPI_ENABLED", "false").strip().lower() not in {"1", "true", "yes"}:
+        raise RuntimeError(
+            "BRSAPI_ENABLED=true is required for the legacy direct downloader."
+        )
 
 DATA_DIR = "transactions_data"
 DATES_CACHE_DIR = "trade_days_cache"
@@ -186,6 +196,9 @@ def get_active_trade_dates(symbol: str, limiter: StrictRateLimiter, session: req
         except Exception:
             pass
 
+    from brsapi.legacy_guard import require_governed_transport
+    require_governed_transport()
+
     allowed, _ = limiter.wait_and_acquire()
     if not allowed:
         return []
@@ -236,6 +249,9 @@ def test_single_symbol(test_symbol="فولاد"):
     تابع اعتبارسنجی سریع:
     قبل از اجرای کل بازار، تست می‌کند که API متصل است و دیتا به درستی دریافت می‌شود.
     """
+    require_live_enabled()
+    from brsapi.legacy_guard import require_governed_transport
+    require_governed_transport()
     print(f"\n--- تست اتصال با نماد: {test_symbol} ---")
     session = requests.Session()
     limiter = StrictRateLimiter()

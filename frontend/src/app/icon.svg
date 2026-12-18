@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="TEMCE">
+  <rect width="64" height="64" rx="16" fill="#0b1220"/>
+  <path d="M14 43V21h8v22h-8Zm14 0V13h8v30h-8Zm14 0V27h8v16h-8Z" fill="#6ee7b7"/>
+  <path d="m12 18 13 8 12-10 15 7" fill="none" stroke="#fbbf24" stroke-linecap="round" stroke-linejoin="round" stroke-width="4"/>
+</svg>

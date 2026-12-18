@@ -10,60 +10,20 @@ name: CI
 on:
   push:
     branches: [main, develop]
-    paths:
-      - "**/*.py"
-      - "pyproject.toml"
-      - "requirements*.txt"
-      - "frontend/src/**/*.ts"
-      - "frontend/src/**/*.tsx"
-      - "frontend/src/**/*.js"
-      - "frontend/package.json"
-      - "frontend/package-lock.json"
-      - "frontend/tsconfig.json"
-      - "frontend/next.config.*"
-      - "frontend/eslint.config.mjs"
-      - "frontend/vitest.config.ts"
-      - "frontend/public/golddesk-sw.js"
-      - "nginx-golddesk.conf"
-      - "monitoring/golddesk-prometheus.yml"
-      - "Dockerfile*"
-      - "docker-compose*.yml"
-      - "docs/**"
-      - "scripts/check_mermaid_blocks.py"
-      - "scripts/check_mermaid_syntax.cjs"
-      - ".github/workflows/ci.yml"
   pull_request:
-    branches: [main]
-    paths:
-      - "**/*.py"
-      - "pyproject.toml"
-      - "requirements*.txt"
-      - "frontend/src/**/*.ts"
-      - "frontend/src/**/*.tsx"
-      - "frontend/src/**/*.js"
-      - "frontend/package.json"
-      - "frontend/package-lock.json"
-      - "frontend/tsconfig.json"
-      - "frontend/next.config.*"
-      - "frontend/eslint.config.mjs"
-      - "frontend/vitest.config.ts"
-      - "frontend/public/golddesk-sw.js"
-      - "nginx-golddesk.conf"
-      - "monitoring/golddesk-prometheus.yml"
-      - "Dockerfile*"
-      - "docker-compose*.yml"
-      - "docs/**"
-      - "scripts/check_mermaid_blocks.py"
-      - "scripts/check_mermaid_syntax.cjs"
-      - ".github/workflows/ci.yml"
+    branches: [main, develop]
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
-  NODE_VERSION: "20"
+  NODE_VERSION: "24"
   PYTHON_VERSION: "3.11"
 
 jobs:
+  secrets:
+    uses: ./.github/workflows/secrets-scan.yml
+    secrets: inherit
+
   # ── Lint & Typecheck ──────────────────────────────────────
   lint:
     name: Lint & Typecheck
@@ -118,7 +78,14 @@ jobs:
         run: python scripts/quality_ratchet.py check --tool mypy-strict-gold
 
       - name: Production config gate (prod-check)
-        run: ENV=production SECRET_KEY=ci-test-key-with-32-chars-minimum-xxxx CORS_ORIGINS='["https://example.com"]' DATABASE_URL=postgresql://market:market@localhost:5432/market_test AUTH_COOKIE_SECURE=true OTLP_ENDPOINT=http://otel:4318 python -c "from core.config import settings; settings.environment='production'; settings.validate_production(); print('prod-check OK')"
+        run: |
+          export SECRET_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+          make prod-check
+        env:
+          CORS_ORIGINS: '["https://example.com"]'
+          DATABASE_URL: postgresql://localhost/market_test
+          AUTH_COOKIE_SECURE: "true"
+          OTLP_ENDPOINT: http://otel:4318
 
       - name: Lint Dockerfiles
         uses: hadolint/hadolint-action@v3.1.0
@@ -167,7 +134,13 @@ jobs:
       # I5 — این مرحله نبود: درخت frontend ۴۶ فایل تست vitest دارد که هیچ‌وقت
       # در CI اجرا نمی‌شدند، پس شکستن رندر/لایهٔ API فقط محلی کشف می‌شد.
       - name: Frontend unit tests (vitest)
-        run: cd frontend && npx vitest run --reporter=default
+        run: cd frontend && npm test
+
+      - name: Lint frontend
+        run: cd frontend && npm run lint
+
+      - name: Build frontend
+        run: cd frontend && npm run build
 
       # ── S3 — اسکن secret ───────────────────────────────────────────
       # `secrets-scan.yml` از قبل gitleaks را اجرا می‌کند، ولی آن اقدام
@@ -193,18 +166,6 @@ jobs:
               nginx-golddesk.conf \
               .env.example \
               PLAN_GOLD.md
-
-      # gitleaks روی runnerهای پیش‌فرض GitHub نیست؛ اگر نصب بود، درخت کامل را
-      # بدون git history و با --redact می‌زند. اگر نبود، فقط اطلاع می‌دهد.
-      - name: Secret scan — full tree (advisory)
-        continue-on-error: true
-        run: |
-          if command -v gitleaks >/dev/null 2>&1; then
-            gitleaks detect --source . --no-git --config .gitleaks.toml --redact
-          else
-            echo "gitleaks on this runner is not installed; .gitleaks.toml is still" \
-                 "used by secrets-scan.yml (commit mode). Advisory step skipped."
-          fi
 
   # ── Mermaid docs syntax check ─────────────────────────────
   docs:
@@ -270,7 +231,7 @@ jobs:
         run: |
           pytest tests/unit/backtesting/test_cost_parity.py tests/unit/backtesting/test_engine_runner.py -v -x
         env:
-          DATABASE_URL: postgresql://market:market@localhost:5432/market_test
+          DATABASE_URL: postgresql+asyncpg://market:market@localhost:5432/market_test
           REDIS_URL: redis://localhost:6379/0
           ENV: test
 
@@ -283,7 +244,7 @@ jobs:
             --timeout=60 \
             -x -v
         env:
-          DATABASE_URL: postgresql://market:market@localhost:5432/market_test
+          DATABASE_URL: postgresql+asyncpg://market:market@localhost:5432/market_test
           REDIS_URL: redis://localhost:6379/0
           ENV: test
 
@@ -297,7 +258,7 @@ jobs:
             --timeout=120 \
             -v
         env:
-          DATABASE_URL: postgresql://market:market@localhost:5432/market_test
+          DATABASE_URL: postgresql+asyncpg://market:market@localhost:5432/market_test
           REDIS_URL: redis://localhost:6379/0
           ENV: test
           GOLD_API_TOKEN_SALT: ci-only-salt-not-a-real-secret
@@ -372,7 +333,7 @@ jobs:
       - name: Migrate database
         run: alembic upgrade head
         env:
-          DATABASE_URL: postgresql://market:market@localhost:5432/market_test
+          DATABASE_URL: postgresql+asyncpg://market:market@localhost:5432/market_test
           ENV: test
 
       # DB-06: nothing else in the repo ever runs the downgrade path. One step
@@ -384,7 +345,7 @@ jobs:
           alembic upgrade head
           alembic current
         env:
-          DATABASE_URL: postgresql://market:market@localhost:5432/market_test
+          DATABASE_URL: postgresql+asyncpg://market:market@localhost:5432/market_test
           ENV: test
 
       - name: Run needs_db tests
@@ -393,7 +354,7 @@ jobs:
             tests/unit tests/gold_desk tests/test_db.py \
             --timeout=300 -v
         env:
-          DATABASE_URL: postgresql://market:market@localhost:5432/market_test
+          DATABASE_URL: postgresql+asyncpg://market:market@localhost:5432/market_test
           DATABASE_URL_ASYNC: postgresql+asyncpg://market:market@localhost:5432/market_test
           REDIS_URL: redis://localhost:6379/0
           ENV: test
@@ -403,7 +364,7 @@ jobs:
   build:
     name: Docker Build & Push
     runs-on: ubuntu-latest
-    needs: [lint, test]
+    needs: [secrets, lint, docs, test, needs-db]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
 
     strategy:

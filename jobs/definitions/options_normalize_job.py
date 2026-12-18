@@ -6,7 +6,7 @@ contract per fetch cycle).  Three normalized tables were defined in
 
   option_contracts  — one row per unique contract (symbol); upserted on
                       each run so that field changes (name, sector) are picked up.
-  option_snapshots  — one row per (contract_id, date); uses today's UTC date
+  option_snapshots  — one row per (contract_id, date); uses today's Tehran date
                       and the latest fetched_at row for that symbol.
 
 The job is idempotent: ``ON CONFLICT DO UPDATE`` for both tables.
@@ -17,15 +17,46 @@ OptionsNormalizeJob).
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import date, timedelta
+from typing import Any
 
 from sqlalchemy import text
 
+from core.time import today_tehran
+from core.time.market_dates import parse_market_date
 from jobs.base_job import BaseJob
 from jobs.job_context import JobContext
 from jobs.job_result import JobResult
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_option_expiry(
+    raw_date: Any,
+    days_remaining: Any,
+    *,
+    reference_date: date,
+) -> date | None:
+    """Resolve a provider expiry without fabricating a date.
+
+    BrsApi can expose ``date_end`` as either a Gregorian or Jalali market
+    date. ``days_remaining`` is used only when the provider omitted the date;
+    otherwise an invalid/missing source fails closed.
+    """
+    if raw_date is not None and str(raw_date).strip():
+        parsed = parse_market_date(str(raw_date))
+        if parsed is not None:
+            return parsed.gregorian_date
+
+    if days_remaining is None or isinstance(days_remaining, bool):
+        return None
+    try:
+        remaining = int(days_remaining)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if remaining < 0:
+        return None
+    return reference_date + timedelta(days=remaining)
 
 
 class OptionsNormalizeJob(BaseJob):
@@ -41,10 +72,48 @@ class OptionsNormalizeJob(BaseJob):
 
 
 async def _normalize(session) -> JobResult:
-    today = datetime.now(timezone.utc).date().isoformat()
+    reference_date = today_tehran()
+    today = reference_date.isoformat()
 
     # ── 1. Upsert option_contracts ────────────────────────────────────────────
     # Latest snapshot per symbol gives the most up-to-date contract metadata.
+    latest_contract_rows = (
+        await session.execute(
+            text("""
+                SELECT DISTINCT ON (symbol)
+                    symbol, underlying_symbol, option_type, strike_price,
+                    date_end, days_remaining, isin, contract_size
+                FROM brsapi_option_snapshots
+                WHERE symbol IS NOT NULL
+                ORDER BY symbol, fetched_at DESC NULLS LAST
+            """)
+        )
+    ).mappings().all()
+    contract_params: list[dict[str, Any]] = []
+    for row in latest_contract_rows:
+        expiry_date = resolve_option_expiry(
+            row.get("date_end"),
+            row.get("days_remaining"),
+            reference_date=reference_date,
+        )
+        if expiry_date is None:
+            logger.warning(
+                "OptionsNormalizeJob: skipping %s without a valid provider expiry",
+                row.get("symbol"),
+            )
+            continue
+        contract_params.append(
+            {
+                "symbol": row.get("symbol"),
+                "underlying_symbol": row.get("underlying_symbol") or "",
+                "option_type": row.get("option_type") or "call",
+                "strike_price": row.get("strike_price") or 0.0,
+                "expiry_date": expiry_date,
+                "isin": row.get("isin"),
+                "contract_size": row.get("contract_size") or 1000,
+            }
+        )
+
     upsert_contracts = text("""
         INSERT INTO option_contracts (
             symbol, underlying_symbol, option_type, strike_price,
@@ -52,29 +121,11 @@ async def _normalize(session) -> JobResult:
             is_active, currency, style, settlement_mode, asset_class,
             created_at, updated_at
         )
-        SELECT DISTINCT ON (symbol)
-            symbol,
-            COALESCE(underlying_symbol, ''),
-            COALESCE(option_type, 'call'),
-            COALESCE(strike_price, 0.0),
-            CASE
-                WHEN date_end IS NOT NULL AND date_end ~ '^\\d{4}-\\d{2}-\\d{2}$'
-                THEN date_end::date
-                ELSE CURRENT_DATE + COALESCE(days_remaining, 30)
-            END,
-            isin,
-            COALESCE(contract_size, 1000),
-            'tse',
-            TRUE,
-            'IRR',
-            'european',
-            'cash',
-            'equity',
-            NOW(),
-            NOW()
-        FROM brsapi_option_snapshots
-        WHERE symbol IS NOT NULL
-        ORDER BY symbol, fetched_at DESC NULLS LAST
+        VALUES (
+            :symbol, :underlying_symbol, :option_type, :strike_price,
+            :expiry_date, :isin, :contract_size,
+            'tse', TRUE, 'IRR', 'european', 'cash', 'equity', NOW(), NOW()
+        )
         ON CONFLICT (symbol) DO UPDATE
             SET underlying_symbol  = EXCLUDED.underlying_symbol,
                 option_type        = EXCLUDED.option_type,
@@ -85,8 +136,9 @@ async def _normalize(session) -> JobResult:
                 is_active          = TRUE,
                 updated_at         = NOW()
     """)
-    r_contracts = await session.execute(upsert_contracts)
-    n_contracts = r_contracts.rowcount
+    if contract_params:
+        await session.execute(upsert_contracts, contract_params)
+    n_contracts = len(contract_params)
 
     # ── 2. Upsert today's option_snapshots ───────────────────────────────────
     # Join the latest brsapi row per symbol with the just-upserted contracts.

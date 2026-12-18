@@ -46,8 +46,12 @@ class ReportService:
         json_exporter: JsonExporter | None = None,
         html_exporter: HtmlExporter | None = None,
         session: AsyncSession | None = None,
+        owner_id: str | None = None,
+        tenant_id: str | None = None,
     ) -> None:
         self._session = session
+        self.owner_id = owner_id
+        self.tenant_id = tenant_id
         self._market_builder = market_builder or _build_market_builder(session)
         self._symbol_builder = symbol_builder or _build_symbol_builder(session)
         self._portfolio_builder = portfolio_builder or PortfolioReportBuilder()
@@ -95,7 +99,11 @@ class ReportService:
                 return Result.fail("Database is not initialized")
             async with async_session_factory() as session:
                 repo = PortfolioRepository(session=session)
-                portfolio_result = await repo.get(portfolio_id)
+                portfolio_result = await repo.get_owned(
+                    portfolio_id,
+                    owner_id=self.owner_id,
+                    tenant_id=self.tenant_id,
+                )
                 portfolio = portfolio_result.value
                 if not portfolio_result.success or portfolio is None:
                     return Result.fail(f"Portfolio not found: {portfolio_id}")
@@ -116,15 +124,40 @@ class ReportService:
     async def generate_backtest_report(self, backtest_id: str) -> Result[dict[str, Any]]:
         logger.info("Generating backtest report for backtest=%s", backtest_id)
         try:
-            result = await self._backtest_builder.build({"backtest_id": backtest_id})
+            from repositories.backtest_repository import BacktestRepository
+
+            repository = BacktestRepository(
+                session=self._session,
+                owner_id=self.owner_id,
+                tenant_id=self.tenant_id,
+            )
+            run_result = await repository.get(backtest_id)
+            if not run_result.success or run_result.value is None:
+                return Result.fail(f"Backtest run not found: {backtest_id}")
+            run = run_result.value
+            metrics = dict(run.extra or {})
+            report_input = {
+                "id": run.id,
+                "run_id": run.id,
+                "strategy_name": run.strategy_name,
+                "initial_capital": run.initial_capital,
+                "final_capital": run.current_capital,
+                "total_return_pct": run.total_return_pct,
+                "status": run.status,
+                "symbols": run.instrument_ids,
+                "metrics": metrics,
+                "equity_curve": metrics.get("equity_curve", []),
+                "trades": metrics.get("trades", []),
+            }
+            result = await self._backtest_builder.build(report_input)
         except (OSError, ValueError, KeyError, RuntimeError) as exc:
             logger.warning(
-                "backtest report build failed for %s; retrying once: %s",
+                "backtest report build failed for %s: %s",
                 backtest_id,
                 exc,
                 exc_info=True,
             )
-            result = await self._backtest_builder.build({"backtest_id": backtest_id})
+            return Result.fail(f"Failed to generate backtest report: {exc}")
         if not result.success or result.value is None:
             return Result.fail(f"Failed to generate backtest report: {result.error}")
         data = result.value

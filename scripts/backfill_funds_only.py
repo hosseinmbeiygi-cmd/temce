@@ -23,6 +23,8 @@ from datetime import datetime
 
 import requests
 
+from brsapi.rate_limiter import DEFAULT_GLOBAL_DAILY_LIMIT
+
 # کلیدها و رمزها فقط از محیط می‌آیند: fallback هاردکد یعنی لو رفتن در git history.
 API_KEY = (os.environ.get("BRSAPI_API_KEY") or os.environ.get("BRSAPI_KEY") or "").strip()
 if not API_KEY:
@@ -52,6 +54,41 @@ ENDPOINTS = {
     "codal":       ("/Codal/Announcement.php", {}, 5.5),
 }
 ALL = ["nav", "transaction", "history0", "history1", "candle2", "candle3", "shareholder", "codal"]
+MAX_REQUESTS = DEFAULT_GLOBAL_DAILY_LIMIT
+
+
+def require_live_enabled() -> None:
+    """Fail closed unless direct provider traffic was explicitly enabled."""
+    if os.environ.get("BRSAPI_ENABLED", "false").strip().lower() not in {"1", "true", "yes"}:
+        raise RuntimeError(
+            "BRSAPI_ENABLED=true is required for the legacy direct downloader."
+        )
+
+
+def validate_request_cap(max_requests: int, *, daily_limit: int = DEFAULT_GLOBAL_DAILY_LIMIT) -> int:
+    """Keep this legacy direct-HTTP runner below the shared free-tier cap."""
+    if max_requests < 1:
+        raise ValueError("max_requests must be positive")
+    if max_requests > daily_limit:
+        raise ValueError(f"max_requests cannot exceed the configured daily limit ({daily_limit})")
+    return max_requests
+
+
+class RequestBudgetExhausted(RuntimeError):
+    """Raised before a direct HTTP attempt when this run has no budget left."""
+
+
+class RequestBudget:
+    def __init__(self, max_requests: int) -> None:
+        self.max_requests = validate_request_cap(max_requests)
+        self.used = 0
+
+    def reserve(self) -> None:
+        if self.used >= self.max_requests:
+            raise RequestBudgetExhausted(
+                f"BrsApi request cap reached ({self.used}/{self.max_requests})"
+            )
+        self.used += 1
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s",
                     handlers=[logging.FileHandler("funds_backfill.log", encoding="utf-8"), logging.StreamHandler()])
@@ -79,8 +116,12 @@ def get_fund_symbols():
     conn.close()
     return sorted(set(syms))
 
-def fetch(path, params, retries=3):
+def fetch(path, params, retries=3, *, budget: RequestBudget | None = None):
+    from brsapi.legacy_guard import require_governed_transport
+    require_governed_transport()
     for i in range(retries):
+        if budget is not None:
+            budget.reserve()
         try:
             r = requests.get(BASE_URL + path, params={"key": API_KEY, **params}, headers=HEADERS, timeout=20)
             if r.status_code in (429, 403):
@@ -154,7 +195,9 @@ def transfer_to_pg(endpoint, symbol, data):
         logging.warning(f"PG transfer skip {endpoint}/{symbol}: {str(e)[:120]}")
         return 0
 
-def run(endpoints, date_str, limit):
+def run(endpoints, date_str, limit, max_requests: int = MAX_REQUESTS):
+    require_live_enabled()
+    budget = RequestBudget(max_requests)
     syms = get_fund_symbols()
     if limit:
         syms = syms[:limit]
@@ -170,7 +213,11 @@ def run(endpoints, date_str, limit):
             params = {"l18": sym, **fixed}
             if ep == "transaction":
                 params["date"] = date_str
-            data = fetch(path, params)
+            try:
+                data = fetch(path, params, budget=budget)
+            except RequestBudgetExhausted as exc:
+                logging.warning(str(exc))
+                return
             os.makedirs(os.path.dirname(out), exist_ok=True)
             if data is None:
                 logging.warning(f"FAIL {ep} {sym}")
@@ -195,6 +242,9 @@ if __name__ == "__main__":
     ap.add_argument("--endpoint", default="all", help="all | comma list of: " + ",".join(ALL))
     ap.add_argument("--date", default="latest", help="YYYY-MM-DD for transaction, or 'latest'")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--max-requests", type=int, default=MAX_REQUESTS,
+                    help=f"hard cap for this run (default {MAX_REQUESTS})")
     a = ap.parse_args()
+    validate_request_cap(a.max_requests)
     eps = ALL if a.endpoint == "all" else [e.strip() for e in a.endpoint.split(",") if e.strip() in ALL]
-    run(eps, a.date, a.limit)
+    run(eps, a.date, a.limit, a.max_requests)

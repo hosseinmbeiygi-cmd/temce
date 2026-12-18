@@ -2,6 +2,10 @@
 
 Uses the QuantSignalOrchestrator for the full pipeline:
   Engine → ML predictions → Voting → Confidence calibration → Cross-market signals.
+
+Stock signals include confirmed 5m/15m resolutions when the current-session
+TSETMC candlestick feed is available; daily and longer resolutions use the
+historical daily source.
 """
 
 from __future__ import annotations
@@ -39,6 +43,8 @@ _cache_at: float = 0.0
 # Tracks keys with a background rebuild already in flight so requests during
 # a rebuild don't each spawn another one.
 _rebuild_in_flight: set[str] = set()
+_rebuild_retry_at: dict[str, float] = {}
+_REBUILD_RETRY_SECONDS = 30.0
 
 # The pipeline is always built with a generous superset so any requested
 # (min_confidence, min_strength, limit) can be derived from the cache.
@@ -57,6 +63,7 @@ _pipeline_semaphore = asyncio.Semaphore(1)
 # running in the background. The NEXT poll hits a warm cache.
 _COLD_START_GRACE_SECONDS = 3.0
 _cold_start_build_task: asyncio.Task[dict[str, Any]] | None = None
+_cold_start_key: str | None = None
 
 
 async def _build_report(key: str, factory: Any) -> dict[str, Any]:
@@ -106,7 +113,8 @@ async def warm_signal_cache() -> None:
 
         # Run as the tracked cold-start task so early user requests wait the
         # short grace period on THIS build instead of queueing a duplicate one.
-        global _cold_start_build_task
+        global _cold_start_build_task, _cold_start_key
+        _cold_start_key = key
         _cold_start_build_task = asyncio.create_task(_build_report(key, _build))
         report = await _cold_start_build_task
         logger.info("Signal cache warmed at startup: %d signals", len(report.get("signals", [])))
@@ -141,18 +149,21 @@ async def _get_cached_report(
         return _cache[1], None
     if _cache is not None and _cache[0] == key:
         # Stale value: refresh in background, serve current data.
-        if key not in _rebuild_in_flight:
-            _cache_at = time.monotonic()  # avoid re-triggering per request
+        if key not in _rebuild_in_flight and now >= _rebuild_retry_at.get(key, 0.0):
+            # Throttle retries independently of snapshot age.
+            _rebuild_retry_at[key] = now + _REBUILD_RETRY_SECONDS
             _rebuild_in_flight.add(key)
             task = asyncio.create_task(_run_background_rebuild(key, factory))
-            return _cache[1], task
-        return _cache[1], None
+            return {**_cache[1], "snapshot_stale": True}, task
+        return {**_cache[1], "snapshot_stale": True}, None
     # Empty/different key — instead of blocking the caller for the entire
     # (tens-of-seconds) pipeline, wait a short grace period for the in-flight
     # build (startup warm-up) to finish, then hand back a "building" payload
     # while the build continues. First poll may be empty; the next one is warm.
-    global _cold_start_build_task
+    global _cold_start_build_task, _cold_start_key
     if _cold_start_build_task is not None and not _cold_start_build_task.done():
+        if _cold_start_key != key:
+            return None, None
         try:
             return await asyncio.wait_for(
                 asyncio.shield(_cold_start_build_task), timeout=_COLD_START_GRACE_SECONDS
@@ -163,6 +174,7 @@ async def _get_cached_report(
             logger.exception("Cold-start signal build failed; scheduling retry")
             _cold_start_build_task = None
     if _cold_start_build_task is None or _cold_start_build_task.done():
+        _cold_start_key = key
         _cold_start_build_task = asyncio.create_task(_build_report(key, factory))
     return None, None  # caller serves the "building" payload
 
@@ -171,6 +183,7 @@ async def _run_background_rebuild(key: str, factory: Any) -> None:
     """Background task that regenerates the report for the current key."""
     try:
         await _build_report(key, factory)  # stores into _cache under the semaphore
+        _rebuild_retry_at.pop(key, None)
         logger.info("Signal cache rebuilt in background (%s)", key)
     except Exception:
         logger.exception("Background signal cache rebuild failed (%s)", key)
@@ -180,7 +193,7 @@ async def _run_background_rebuild(key: str, factory: Any) -> None:
 
 @router.get("", summary="Multi-market signals", description="Aggregated buy/sell signals from all markets with ML voting & calibrated confidence")
 async def get_multi_market_signals(
-    timeframe: str = Query("all", description="daily / 2day / 3day / weekly / monthly / quarterly / all"),
+    timeframe: str = Query("all", description="5m / 15m / daily / 2day / 3day / weekly / monthly / quarterly / all"),
     market: str = Query("all", description="stock / gold / currency / crypto / option / commodity / ime / all"),
     signal: str = Query("all", description="buy / sell / hold / all"),
     min_strength: float = Query(0.0, ge=0.0, le=1.0),
@@ -242,6 +255,17 @@ async def get_multi_market_signals(
         if min_strength > 0:
             signals_list = [s for s in signals_list if (s.get("boosted_score") or 0) / 100.0 >= min_strength]
 
+        # Recompute lifecycle labels at the server boundary.  A cached
+        # decision verdict must never make an in-progress candle actionable.
+        from services.signal_lifecycle import public_signal_payload
+
+        signals_list = [public_signal_payload(s) for s in signals_list]
+        if data.get("snapshot_stale") is True:
+            for row in signals_list:
+                row.update(observed_direction=row.get("direction"), direction="wait",
+                           is_actionable=False, actionability_reason="stale_snapshot",
+                           decision_verdict="stale_snapshot", decision_grade="BLOCKED")
+
         # Dedupe: the pipeline can emit the same (symbol, market, timeframe,
         # direction) more than once (identical confidence/price). Keep the best
         # boosted_score per key so the dashboard never shows twin rows.
@@ -289,6 +313,13 @@ async def get_multi_market_signals(
             bucket = by_market.setdefault(m, {"buy": 0, "sell": 0, "hold": 0})
             bucket[d if d in ("buy", "sell") else "hold"] += 1
         summary["markets"] = by_market
+        summary["actionable_count"] = sum(s.get("is_actionable") is True for s in signals_list)
+        if not summary["actionable_count"]:
+            data["no_signal_reason"] = (
+                "stale_snapshot" if data.get("snapshot_stale") is True
+                else "building" if data.get("building") is True
+                else "no_confirmed_release"
+            )
         data["summary"] = summary
 
         return ApiResponse(

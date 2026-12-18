@@ -13,6 +13,7 @@ class DimCompany(Base):
     __tablename__ = "dim_company"
 
     company_id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbol: Mapped[str] = mapped_column(String(50), unique=True, nullable=False, index=True)
     company_name: Mapped[str | None] = mapped_column(String(200))
     national_id: Mapped[str | None] = mapped_column(String(30))
@@ -188,6 +189,7 @@ class AnalysisReport(TimestampMixin, Base):
 
     report_id: Mapped[str] = mapped_column(String(50), primary_key=True)
     company_id: Mapped[str | None] = mapped_column(String(50), ForeignKey("dim_company.company_id"), index=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbol: Mapped[str | None] = mapped_column(String(50), index=True)
     report_type: Mapped[str | None] = mapped_column(String(20), default="professional")
     analysis_version: Mapped[str | None] = mapped_column(String(20))

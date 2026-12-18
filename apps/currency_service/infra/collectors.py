@@ -11,6 +11,7 @@ gregorian, jalali].
 """
 from __future__ import annotations
 
+import dataclasses
 import re
 from datetime import UTC, datetime
 
@@ -101,7 +102,10 @@ async def fetch_nobitex_usdt(client: httpx.AsyncClient) -> RatePair | None:
 class LiveCollector:
     """Tgju + Nobitex with per-venue fixture fallback.
 
-    ``official_cbi``/``nima`` always come from the fixture (no free API).
+    ``official_cbi``/``nima`` always come from the fixture (no free API). Because
+    those numbers feed ``bubble_index`` and the kill switch, every venue that is
+    not a live observation is recorded in ``degraded_venues`` and tagged with
+    ``is_live=False`` so callers can refuse to treat it as market truth.
     """
 
     async def fetch(self) -> RateSnapshot:
@@ -109,12 +113,28 @@ class LiveCollector:
         async with httpx.AsyncClient(
             timeout=HTTP_TIMEOUT, headers={"User-Agent": "Mozilla/5.0"}
         ) as client:
-            free = await fetch_tgju_dollar(client) or fixture.free
-            usdt = await fetch_nobitex_usdt(client) or fixture.usdt
+            live_free = await fetch_tgju_dollar(client)
+            live_usdt = await fetch_nobitex_usdt(client)
+
+        degraded: list[str] = []
+        free = live_free or dataclasses.replace(fixture.free, is_live=False)
+        usdt = live_usdt or dataclasses.replace(fixture.usdt, is_live=False)
+        if live_free is None:
+            degraded.append("free")
+        if live_usdt is None:
+            degraded.append("usdt")
+        # No free JSON API exists for these two; they are never live observations.
+        nima = dataclasses.replace(fixture.nima, is_live=False)
+        degraded += ["nima", "official_cbi"]
+        if degraded:
+            logger.warning(
+                "currency snapshot degraded; fixture-backed venues: %s", ", ".join(degraded)
+            )
         return RateSnapshot(
             timestamp=datetime.now(tz=UTC),
             free=free,
             usdt=usdt,
-            nima=fixture.nima,
+            nima=nima,
             official_cbi=fixture.official_cbi,
+            degraded_venues=tuple(degraded),
         )

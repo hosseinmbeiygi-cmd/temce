@@ -50,7 +50,7 @@ function formatDate(iso: string | null): string {
 }
 
 export default function ProfilePage() {
-  const { user, logout } = useAuth();
+  const { logout } = useAuth();
   const router = useRouter();
   const queryClient = useQueryClient();
 

@@ -1,25 +1,10 @@
-"""Job Queue Consumer — executes jobs pulled from the Redis queue.
-
-Runs inside the dedicated ``worker`` replicas (``apps/worker``).  Each
-message published by :class:`jobs.queue_publisher.JobQueuePublisher` is:
-
-1. Popped from ``job:queue`` (``BRPOP`` — round-robin across workers).
-2. Auth-verified against the shared token (messages without a valid token
-   are dropped and counted).
-3. Dispatched through the existing ``job_dispatcher`` (which applies the
-   distributed ``JobLocking`` lock so the job runs exactly once even if the
-   same message was pushed by multiple scheduler replicas).
-4. On hard failure, retried up to ``max_retries`` times via ``job:retry``,
-   then moved to ``job:dead`` (dead-letter) for manual inspection.
-
-Fallback / dev mode: when ``JOB_QUEUE_ENABLED=false`` the worker simply
-idles; the scheduler executes jobs in-process instead (see docs/job-queue.md).
-"""
+"""Execute Redis Stream entries with fenced acknowledgement and legacy list adoption."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import secrets
 import time
 import uuid
 from contextlib import suppress
@@ -28,12 +13,9 @@ from typing import Any
 from core.config import settings
 from core.logging import get_logger
 from jobs.job_context import JobContext
+from jobs.stream_queue import StreamEntry, StreamQueue
 
 logger = get_logger(__name__)
-
-# Lock/duplicate failures mean "another worker already handled it" — benign.
-_BENIGN_ERROR_MARKERS = ("Lock not acquired", "Duplicate")
-
 
 class JobQueueConsumer:
     """Consume and execute job messages from a Redis-backed queue."""
@@ -75,8 +57,8 @@ class JobQueueConsumer:
         self._poll_timeout = poll_timeout if poll_timeout is not None else settings.job_queue_consumer_timeout
         self._lease_seconds = settings.job_queue_lease_seconds
         self._worker_id = uuid.uuid4().hex[:12]
-        self._processing_queue = f"{self._queue_name}:processing:{self._worker_id}"
-        self._worker_lease_key = f"{self._queue_name}:worker:{self._worker_id}"
+        self._stream: StreamQueue | None = None
+        self._entry: StreamEntry | None = None
 
         self._running = False
         self._task: asyncio.Task[Any] | None = None
@@ -141,130 +123,46 @@ class JobQueueConsumer:
             with suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
-        client = self._redis()
-        if client is not None:
-            # JOB-05: requeue any messages still in this worker's processing list
-            # before clearing the lease, so a clean shutdown never loses work.
-            try:
-                if hasattr(client, "rpop") and hasattr(client, "lpush"):
-                    while True:
-                        raw = await client.rpop(self._processing_queue)
-                        if raw is None:
-                            break
-                        raw_str = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
-                        await client.lpush(self._queue_name, raw_str)
-                        logger.debug("Requeued processing message on stop: %.80s", raw_str)
-            except Exception:  # noqa: BLE001
-                logger.warning("Could not requeue processing messages on stop", exc_info=True)
-            try:
-                await client.delete(self._worker_lease_key)
-            except Exception:  # noqa: BLE001
-                logger.debug("Could not remove queue worker lease", exc_info=True)
         logger.info("JobQueueConsumer stopped (processed=%d failed=%d)", self.processed, self.failed)
-
-    # ── Main loop ─────────────────────────────────────────────────────
 
     async def _consume_loop(self) -> None:
         client = self._redis()
         if client is None:
-            logger.warning("JobQueueConsumer: Redis unavailable — consumer idle")
+            logger.warning("Redis unavailable at worker startup")
             return
-
-        try:
-            try:
-                await client.set(self._worker_lease_key, "1", ex=self._lease_seconds)
-            except TypeError:
-                # Small Redis-compatible test clients may expose px only.
-                await client.set(self._worker_lease_key, "1", px=self._lease_seconds * 1000)
-            await self._recover_orphaned_messages(client)
-        except Exception:  # noqa: BLE001
-            logger.warning("JobQueueConsumer: orphan recovery unavailable", exc_info=True)
-
+        stream = StreamQueue(client, self._queue_name, self._dead_queue, self._worker_id, self._lease_seconds)
+        self._stream = stream
+        group_ready = False
         while self._running:
             try:
-                if hasattr(client, "expire"):
-                    await client.expire(self._worker_lease_key, self._lease_seconds)
-                # JOB-05: periodic orphan recovery so workers that crash without
-                # a clean stop don't leave messages stuck forever after their lease expires.
+                if not group_ready:
+                    await stream.ensure_group()
+                    group_ready = True
                 now = time.monotonic()
                 if now - self._last_orphan_recovery >= self._orphan_recovery_interval:
-                    try:
-                        await self._recover_orphaned_messages(client)
-                    except Exception:  # noqa: BLE001
-                        logger.debug("Periodic orphan recovery failed", exc_info=True)
+                    await stream.recover_legacy_workers()
                     self._last_orphan_recovery = now
-                raw = await self._claim_message(client)
-                if raw is None:
+                entry = await stream.claim(self._poll_timeout)
+                if entry is None:
                     continue
-                # JOB-04: only ACK (remove from processing list) after the
-                # message is fully handled — either dispatched successfully OR
-                # safely placed in retry/dead-letter queue.  An unconditional
-                # finally-ACK would silently drop messages when _requeue /
-                # _dead_letter fail (e.g. Redis flap during the write).
-                handled_ok = await self._handle_message(raw)
-                if handled_ok:
-                    await self._ack_message(client, raw)
-                # If handle_message returned False, the message stays in the
-                # processing list and will be recovered by orphan recovery.
+                self._entry = entry
+                heartbeat = asyncio.create_task(stream.heartbeat(entry))
+                try:
+                    if await self._handle_message(entry.payload) and self._entry is not None:
+                        await stream.settle(entry)
+                finally:
+                    self._entry = None
+                    heartbeat.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await heartbeat
             except asyncio.CancelledError:
                 raise
-            except Exception as e:  # noqa: BLE001 — keep the loop alive
-                logger.error("JobQueueConsumer loop error: %s", e)
+            except Exception as exc:
+                group_ready = False
+                logger.error("Queue consumer iteration failed (%s)", type(exc).__name__)
                 await asyncio.sleep(1)
 
-    async def _claim_message(self, client: Any) -> str | None:
-        """Move a message to this worker's processing list before execution.
-
-        ``BRPOPLPUSH`` is the Redis list equivalent of a lease: a crash leaves
-        the item in the worker-specific processing list, where a later worker
-        can recover it after this worker lease expires. The fallback keeps
-        lightweight fake clients and old Redis-compatible clients working.
-        """
-        if hasattr(client, "brpoplpush"):
-            value = await client.brpoplpush(
-                self._queue_name,
-                self._processing_queue,
-                self._poll_timeout,
-            )
-            if value is None:
-                return None
-            if isinstance(value, bytes):
-                return value.decode("utf-8", errors="replace")
-            return str(value)
-        result = await client.brpop(self._queue_name, self._poll_timeout)
-        if not result:
-            return None
-        value = result[1]
-        if isinstance(value, bytes):
-            return value.decode("utf-8", errors="replace")
-        return str(value)
-
-    async def _ack_message(self, client: Any, raw: str) -> None:
-        if hasattr(client, "lrem"):
-            await client.lrem(self._processing_queue, 1, raw)
-
-    async def _recover_orphaned_messages(self, client: Any) -> None:
-        """Requeue messages left by workers whose lease has expired."""
-        if not hasattr(client, "scan_iter") or not hasattr(client, "rpop"):
-            return
-        pattern = f"{self._queue_name}:processing:*"
-        async for key in client.scan_iter(match=pattern):
-            key_text = key.decode() if isinstance(key, bytes) else str(key)
-            if key_text == self._processing_queue:
-                continue
-            worker_id = key_text.rsplit(":", 1)[-1]
-            worker_lease = f"{self._queue_name}:worker:{worker_id}"
-            if await client.exists(worker_lease):
-                continue
-            while True:
-                raw = await client.rpop(key_text)
-                if raw is None:
-                    break
-                await client.lpush(self._queue_name, raw)
-            await client.delete(key_text)
-            logger.warning("Recovered orphaned queue messages from %s", key_text)
-
-    async def _handle_message(self, raw: str) -> bool:
+    async def _handle_message(self, raw: str | bytes) -> bool:
         """Handle a single message and return True when the message should be ACKed.
 
         Returns False only when the message MUST stay in the processing list
@@ -274,29 +172,36 @@ class JobQueueConsumer:
         """
         try:
             payload = json.loads(raw)
-        except (json.JSONDecodeError, TypeError):
+        except (ValueError, TypeError, UnicodeError):
             logger.error("JobQueueConsumer: malformed message dropped")
             self.failed += 1
             return True  # Drop the undecodable message; ACK so it doesn't block.
 
-        # ── Auth check ─────────────────────────────────────────────────
-        if self._token and payload.get("token") != self._token:
-            logger.warning(
-                "JobQueueConsumer: rejected message with invalid token (%s)",
-                payload.get("job_name", "unknown"),
-            )
-            self.rejected_auth += 1
-            return True  # Drop auth-rejected poison pill; ACK.
-
-        job_name = payload.get("job_name", "")
-        params = payload.get("params") or {}
-        job_id = payload.get("job_id", "")
-        attempt = int(payload.get("attempt", 1))
-
-        if not job_name:
-            logger.error("JobQueueConsumer: message without job_name dropped")
+        if not isinstance(payload, dict):
             self.failed += 1
-            return True  # Drop; ACK.
+            return True
+        supplied = payload.get("token")
+        if self._token and (not isinstance(supplied, str) or not secrets.compare_digest(
+            supplied.encode(), self._token.encode()
+        )):
+            logger.warning("Rejected unauthenticated job")
+            self.rejected_auth += 1
+            return True
+
+        job_name = payload.get("job_name")
+        params = payload.get("params", {})
+        job_id = payload.get("job_id")
+        attempt = payload.get("attempt", 1)
+        if (not isinstance(job_name, str) or not job_name or not isinstance(params, dict)
+                or not isinstance(job_id, str) or not job_id
+                or type(attempt) is not int or attempt < 1):
+            logger.error("Dropped invalid job envelope")
+            self.failed += 1
+            return True
+        if self._entry is not None:
+            attempt += self._entry.deliveries - 1
+            if attempt > self._max_retries:
+                return await self._handle_failure(payload, job_name, "worker visibility timeout", attempt)
 
         logger.info("Consuming job %s (id=%s attempt=%d)", job_name, job_id, attempt)
         context = JobContext(job_id=job_id or "", job_name=job_name, params=params)
@@ -304,8 +209,8 @@ class JobQueueConsumer:
         try:
             result = await self._dispatch(job_name, params, context)
         except Exception as e:  # noqa: BLE001
-            logger.error("Job %s crashed: %s", job_name, e)
-            error = str(e)
+            logger.error("Job %s crashed (%s)", job_name, type(e).__name__)
+            error = type(e).__name__
             # JOB-04: propagate failure to _handle_failure which may raise if
             # the requeue/dead-letter Redis write fails — caller then keeps the
             # message in the processing list.
@@ -320,14 +225,24 @@ class JobQueueConsumer:
             self.processed += 1
             return True
 
-        error = getattr(result, "error", "") or "unknown error"
-        # Benign: another worker already ran this job (distributed lock).
-        if any(marker in error for marker in _BENIGN_ERROR_MARKERS):
-            logger.info("Job %s skipped — already handled elsewhere (%s)", job_name, error)
+        if getattr(result, "cancelled", False):
+            logger.info("Job %s cancelled cooperatively", job_name)
             self.processed += 1
             return True
 
-        return await self._handle_failure(payload, job_name, error, attempt)
+        error = getattr(result, "error", "") or ""
+        # A lock/duplicate failure means another worker already handled the job:
+        # benign, ACK without retrying or dead-lettering (JOB-05).
+        if "Lock not acquired" in error or error == "Duplicate job":
+            logger.info("Job %s skipped: another worker holds the lock", job_name)
+            self.processed += 1
+            return True
+        # Job exceptions can include upstream URLs or credentials. Keep the
+        # diagnostic text in the dead-letter but strip secret-bearing patterns.
+        from core.utils import safe_error_message
+
+        reason = safe_error_message(Exception(error), default_message="job execution failed")
+        return await self._handle_failure(payload, job_name, reason, attempt)
 
     async def _dispatch(self, job_name: str, params: dict[str, Any], context: JobContext) -> Any:
         dispatcher = self._dispatcher
@@ -350,18 +265,18 @@ class JobQueueConsumer:
             if attempt < self._max_retries:
                 # JOB-06: apply exponential backoff with jitter before requeueing
                 # so a transient 30s DB/network outage doesn't burn all retries.
-                await self._retry_policy.wait(job_name)
-                await self._retry_policy.record_retry(job_name)
+                await self._retry_policy.wait(payload["job_id"])
+                await self._retry_policy.record_retry(payload["job_id"])
                 await self._requeue(payload, attempt + 1)
                 logger.warning("Job %s requeued (attempt %d) — %s", job_name, attempt + 1, error)
             else:
-                await self._retry_policy.clear_retries(job_name)
+                await self._retry_policy.clear_retries(payload["job_id"])
                 await self._dead_letter(payload, error)
                 logger.error("Job %s dead-lettered after %d attempts: %s", job_name, attempt, error)
             self.failed += 1
             return True  # Safely placed; ACK the original message.
         except Exception as re:  # noqa: BLE001
-            logger.error("Job %s requeue/dead-letter failed (%s) — message kept in processing", job_name, re)
+            logger.error("Job %s requeue/dead-letter failed (%s) — message kept in processing", job_name, type(re).__name__)
             self.failed += 1
             return False  # Leave the message for orphan recovery.
 
@@ -371,7 +286,12 @@ class JobQueueConsumer:
         if client is None:
             raise RuntimeError("Redis unavailable — cannot requeue")
         payload["attempt"] = attempt
-        await client.lpush(self._queue_name, json.dumps(payload, ensure_ascii=False, default=str))
+        serialized = json.dumps(payload, ensure_ascii=False, default=str)
+        if self._stream is not None and self._entry is not None:
+            await self._stream.settle(self._entry, "retry", serialized)
+            self._entry = None
+        else:
+            await client.lpush(self._queue_name, serialized)
 
     async def _dead_letter(self, payload: dict[str, Any], error: str) -> None:
         client = self._redis()
@@ -379,23 +299,15 @@ class JobQueueConsumer:
             raise RuntimeError("Redis unavailable — cannot dead-letter")
         payload["error"] = error
         payload["dead_lettered_at"] = time.time()
-        await client.lpush(self._dead_queue, json.dumps(payload, ensure_ascii=False, default=str))
+        payload.pop("token", None)
+        serialized = json.dumps(payload, ensure_ascii=False, default=str)
+        if self._stream is not None and self._entry is not None:
+            await self._stream.settle(self._entry, "dead", serialized)
+            self._entry = None
+        else:
+            await client.lpush(self._dead_queue, serialized)
         self.dead_lettered += 1
-        # Q2 P1: threshold alert (cooldown via Redis key)
-        with suppress(Exception):
-            dl_len = int(await client.llen(self._dead_queue) or 0)
-            if dl_len >= settings.dl_alert_threshold:
-                cooldown_key = "alert:dl_threshold"
-                if not await client.get(cooldown_key):
-                    await client.setex(cooldown_key, settings.dl_alert_cooldown_seconds, "1")
-                    with suppress(Exception):
-                        from integrations.notifications.telegram_sender import TelegramSender
-
-                        sender = TelegramSender()
-                        await sender.send(
-                            f"⚠️ DL queue depth {dl_len} >= {settings.dl_alert_threshold} — job {payload.get('job_name')} dead-lettered: {error[:200]}"
-                        )
-                    logger.warning("DL threshold exceeded: %d >= %d", dl_len, settings.dl_alert_threshold)
+        # The scheduled DeadQueueMonitorJob is the sole notifier for queue depth.
 
     # ── Diagnostics ───────────────────────────────────────────────────
 

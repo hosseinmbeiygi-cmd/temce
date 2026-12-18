@@ -18,6 +18,8 @@ These tests lock in:
 
 from __future__ import annotations
 
+import asyncio
+import json
 import time
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -25,6 +27,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 import brsapi.client as client_mod
+import brsapi.config as brsapi_config
 from brsapi.budget import BrsApiBudgetGovernor, BudgetBlockedError, BudgetSoftRejectError
 from brsapi.config import EndpointConfig
 from brsapi.rate_limiter import RateLimiter, RateLimitExhaustedError
@@ -65,6 +68,50 @@ class _FakeRedis:
         self._data[key] = str(cur)
         return cur
 
+    async def eval(self, script: str, nkeys: int, *parts: str) -> int | str:
+        if nkeys == 1:
+            key, seconds = parts
+            target = max(float(await self.get(key) or 0), time.time() + float(seconds))
+            await self.set(key, str(target))
+            return str(target)
+        assert nkeys == 7
+        daily, window, block, cgcc, hold, free, endpoint_cgcc, *args = parts
+        count, limit, _, spacing, five_limit, member, _, market_cgcc, is_free, is_commodity, commodity_limit = args
+        tokens, timestamp = int(count), time.time()
+        raw_block = await self.get(block)
+        if raw_block and json.loads(raw_block).get("blocked_until", 0) > timestamp:
+            return -3
+        if float(await self.get(hold) or 0) > timestamp:
+            return -5
+        used = int(self._data.get(daily, 0))
+        has_endpoint_buckets = any(
+            key.startswith("brsapi:budget:market-cgcc:market_")
+            for key in self._data
+        )
+        endpoint_used = int(
+            self._data[endpoint_cgcc]
+            if endpoint_cgcc in self._data
+            else (0 if has_endpoint_buckets else self._data.get(cgcc, 0))
+        )
+        if market_cgcc == "1" and endpoint_used + tokens > int(commodity_limit):
+            return -6
+        if is_free != "1" and used + tokens > int(limit):
+            return -1
+        await self.zremrangebyscore(window, float("-inf"), timestamp - 300)
+        if await self.zcard(window) + tokens > int(five_limit):
+            return -2
+        latest = await self.zrange(window, -1, -1, withscores=True)
+        if latest and timestamp - latest[0][1] < float(spacing):
+            return -4
+        if market_cgcc == "1":
+            await self.incrby(cgcc, tokens)
+            await self.set(endpoint_cgcc, str(endpoint_used + tokens))
+        await self.zadd(window, {f"{member}:{i}": timestamp for i in range(tokens)})
+        if is_free == "1":
+            await self.incrby(free, tokens)
+            return used
+        return await self.incrby(daily, tokens)
+
     async def zadd(self, key: str, mapping: dict[str, float]) -> int:
         self._zsets.setdefault(key, {}).update(mapping)
         return len(mapping)
@@ -95,6 +142,11 @@ def no_redis(monkeypatch: pytest.MonkeyPatch) -> None:
     persisted daily counter and the budget starts already exhausted.
     """
     monkeypatch.setattr(BrsApiBudgetGovernor, "_connect_redis", AsyncMock(return_value=None))
+
+
+@pytest.fixture(autouse=True)
+def _skip_dispatch_spacing_except_in_timing_tests(monkeypatch) -> None:
+    monkeypatch.setattr("brsapi.budget.MIN_REQUEST_SPACING_SECONDS", 0.0)
 
 
 def _limiter(daily: int, five_min: int = 500, fail_fast: bool = True) -> RateLimiter:
@@ -189,6 +241,22 @@ async def test_daily_exhausted_fail_fast_blocks_before_network(no_redis, tmp_pat
     with pytest.raises(RateLimitExhaustedError, match="daily budget exhausted"):
         await g.check_allowed("tsetmc")
     with pytest.raises(RateLimitExhaustedError, match="daily budget exhausted"):
+        await g.acquire("tsetmc")
+
+
+async def test_production_governor_fails_closed_without_persistent_budget_backend(
+    monkeypatch, tmp_path
+) -> None:
+    """A live governor must not spend quota when its shared counter is unavailable."""
+    state_file = tmp_path / "budget_state.json"
+    g = BrsApiBudgetGovernor(rate_limiter=_limiter(5), state_file=state_file)
+    monkeypatch.setattr(g, "_connect_redis", AsyncMock(return_value=None))
+    monkeypatch.setattr(g, "_try_load_file", lambda: False)
+
+    await g.initialize()
+
+    assert (await g.stats())["governor"]["backend"] == "memory"
+    with pytest.raises(BudgetBlockedError, match="persistent budget backend"):
         await g.acquire("tsetmc")
 
 
@@ -419,9 +487,9 @@ async def test_non_critical_rejected_at_soft_ceiling_but_critical_passes(tmp_pat
         await g.acquire("tsetmc", critical=True)
 
     with pytest.raises(BudgetSoftRejectError, match="non-critical"):
-        await g.acquire("tsetmc", endpoint="/Tsetmc/AllSymbols.php")
+        await g.acquire("tsetmc", endpoint="/Tsetmc/Candlestick.php")
     with pytest.raises(BudgetSoftRejectError, match="non-critical"):
-        await g.check_allowed("tsetmc", "/Tsetmc/AllSymbols.php")
+        await g.check_allowed("tsetmc", "/Tsetmc/Candlestick.php")
 
     # The same slot is still open for the same-day market record.
     await g.acquire("tsetmc", endpoint="/Tsetmc/History.php", critical=True)
@@ -466,3 +534,263 @@ async def test_endpoints_default_to_non_critical_except_the_daily_record() -> No
         "SYMBOL_DETAIL", "NAV", "TRANSACTION",
         "HISTORY_PRICE", "HISTORY_REALLEGAL", "CANDLESTICK",
     }
+
+
+async def test_exact_5000_boundary_shared_across_redis_workers_no_fail_fast() -> None:
+    fake = _FakeRedis()
+    first = BrsApiBudgetGovernor(rate_limiter=_limiter(5000), redis_client=fake, fail_fast=False)
+    second = BrsApiBudgetGovernor(rate_limiter=_limiter(5000), redis_client=fake, fail_fast=False)
+    key = f"brsapi:budget:daily:{BrsApiBudgetGovernor._tehran_today()}"
+    await fake.set(key, "4999")
+    results = await asyncio.gather(
+        first.acquire("codal"), second.acquire("tsetmc"), return_exceptions=True
+    )
+    assert sum(r is None for r in results) == 1
+    assert sum(isinstance(r, RateLimitExhaustedError) for r in results) == 1
+    assert int(await fake.get(key)) == 5000
+    with pytest.raises(RateLimitExhaustedError):
+        await second.check_allowed("ime", fail_fast=False)
+
+
+async def test_exact_5000_boundary_shared_across_file_workers_no_fail_fast(tmp_path) -> None:
+    path = tmp_path / "budget.json"
+    today = BrsApiBudgetGovernor._tehran_today()
+    path.write_text(json.dumps({"date": today, "count": 4999}), encoding="utf-8")
+    first = BrsApiBudgetGovernor(rate_limiter=_limiter(5000), state_file=path, fail_fast=False)
+    second = BrsApiBudgetGovernor(rate_limiter=_limiter(5000), state_file=path, fail_fast=False)
+    results = await asyncio.gather(
+        first.acquire("codal"), second.acquire("ime"), return_exceptions=True
+    )
+    assert sum(r is None for r in results) == 1
+    assert sum(isinstance(r, RateLimitExhaustedError) for r in results) == 1
+    assert json.loads(path.read_text(encoding="utf-8"))["count"] == 5000
+
+
+async def test_redis_reservation_error_fails_closed() -> None:
+    fake = _FakeRedis()
+    fake.eval = AsyncMock(side_effect=ConnectionError("redis unavailable"))
+    gate = BrsApiBudgetGovernor(rate_limiter=_limiter(5000), redis_client=fake)
+    with pytest.raises(BudgetBlockedError, match="shared budget reservation failed"):
+        await gate.acquire("codal")
+    assert await gate.available_daily() == 5000
+
+
+async def test_file_write_error_fails_closed(tmp_path, monkeypatch) -> None:
+    gate = BrsApiBudgetGovernor(rate_limiter=_limiter(5000), state_file=tmp_path / "budget.json")
+    def fail_write(_):
+        raise OSError("disk unavailable")
+    monkeypatch.setattr(gate, "_write_file", fail_write)
+    with pytest.raises(BudgetBlockedError, match="shared budget reservation failed"):
+        await gate.acquire("ime")
+    assert await gate.available_daily() == 5000
+
+
+async def test_file_rolling_window_is_shared_without_spending_failed_slot(tmp_path) -> None:
+    path = tmp_path / "budget.json"
+    first = BrsApiBudgetGovernor(rate_limiter=_limiter(5000, five_min=1), state_file=path)
+    second = BrsApiBudgetGovernor(rate_limiter=_limiter(5000, five_min=1), state_file=path)
+    await first.acquire("codal")
+    with pytest.raises(RateLimitExhaustedError, match="5-min window full"):
+        await second.acquire("ime")
+    assert await second.available_daily() == 4999
+
+
+async def test_redis_worker_sees_cooldown_set_by_other_worker() -> None:
+    fake = _FakeRedis()
+    first = BrsApiBudgetGovernor(rate_limiter=_limiter(5000), redis_client=fake)
+    second = BrsApiBudgetGovernor(rate_limiter=_limiter(5000), redis_client=fake)
+    await second.initialize()
+    await first.report_302("heavy-file")
+    with pytest.raises(BudgetBlockedError, match="persisted cooldown"):
+        await second.acquire("codal")
+    assert await second.available_daily() == 5000
+
+
+async def test_local_autoselect_never_resets_budget_on_backend_switch(tmp_path) -> None:
+    path = tmp_path / "budget.json"
+    seed = BrsApiBudgetGovernor(rate_limiter=_limiter(5000), state_file=path)
+    assert seed._choose_local_backend(redis_available=True) == "redis"
+    assert seed._choose_local_backend(redis_available=False) == "redis"
+
+    # The file selected on hosts without Redis also remains sticky.
+    path2 = tmp_path / "budget2.json"
+    other = BrsApiBudgetGovernor(rate_limiter=_limiter(5000), state_file=path2)
+    assert other._choose_local_backend(redis_available=False) == "file"
+    assert other._choose_local_backend(redis_available=True) == "file"
+
+
+async def test_auto_mode_falls_back_to_pinned_file_when_redis_is_unavailable(
+    tmp_path, monkeypatch
+) -> None:
+    """An auto-configured worker must keep using the persisted local counter.
+
+    A previous Redis-backed run pins ``backend=redis`` in the state file.  If
+    Redis is temporarily unavailable, auto mode may safely use the same file;
+    falling to process memory would either block unnecessarily or risk a fresh
+    counter after a restart.
+    """
+    path = tmp_path / "budget.json"
+    path.write_text(
+        json.dumps(
+            {
+                "backend": "redis",
+                "date": "2099-01-01",
+                "count": 3,
+                "block": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(brsapi_config.settings, "budget_backend", "auto")
+    monkeypatch.setattr(brsapi_config.settings, "budget_state_file", str(path))
+    gate = BrsApiBudgetGovernor(rate_limiter=_limiter(5000))
+
+    await gate.initialize()
+
+    assert gate._backend == "file"
+    assert await gate.available_daily() == 5000
+    await gate.acquire("tsetmc")
+
+
+async def test_require_redis_never_falls_back_to_an_independent_file(tmp_path) -> None:
+    path = tmp_path / "budget.json"
+    gate = BrsApiBudgetGovernor(rate_limiter=_limiter(5000), state_file=path)
+    gate._backend_mode = "redis"
+    with pytest.raises(BudgetBlockedError, match="persistent budget backend"):
+        await gate.acquire("codal")
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("backend", ["file", "redis"])
+async def test_free_commodity_still_counts_toward_shared_pacing(
+    backend, tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr("brsapi.budget.MIN_REQUEST_SPACING_SECONDS", 0.35)
+    options = {"state_file": tmp_path / "budget.json"} if backend == "file" else {"redis_client": _FakeRedis()}
+    first = BrsApiBudgetGovernor(rate_limiter=_limiter(5000), **options)
+    second = BrsApiBudgetGovernor(rate_limiter=_limiter(5000), **options)
+    await first.acquire("commodity", endpoint="/Market/Commodity.php")
+    started = time.monotonic()
+    await second.acquire("codal", endpoint="/Codal/v2/Announcement.php")
+    assert time.monotonic() - started >= 0.33
+    data = (await first.stats())["global"]
+    assert data["daily_count"] == data["free_daily_count"] == 1
+    assert data["5min_count"] == 2
+    assert data["market_cgcc_daily_count"] == 1
+    assert data["min_dispatch_spacing_ms"] == 350
+
+
+@pytest.mark.parametrize("backend", ["file", "redis"])
+async def test_upstream_rate_hold_blocks_other_workers_without_a_302_signal(backend, tmp_path) -> None:
+    options = {"state_file": tmp_path / "budget.json"} if backend == "file" else {"redis_client": _FakeRedis()}
+    first = BrsApiBudgetGovernor(rate_limiter=_limiter(5000), **options)
+    second = BrsApiBudgetGovernor(rate_limiter=_limiter(5000), **options)
+    await second.initialize()
+    await first.report_rate_limit(300)
+    await first.report_ok()
+    with pytest.raises(RateLimitExhaustedError, match="upstream rate-limit hold"):
+        await second.acquire("tsetmc")
+    assert await second.available_daily() == 5000
+    assert (await first.stats())["block"]["302_count"] == 0
+
+
+async def test_rolling_hard_maximum_1000(tmp_path) -> None:
+    fake = _FakeRedis()
+    now = time.time()
+    fake._zsets["brsapi:budget:5min"] = {str(i): now - 10 for i in range(999)}
+    gate = BrsApiBudgetGovernor(rate_limiter=_limiter(5000, five_min=9000), redis_client=fake)
+    await gate.acquire("codal")
+    with pytest.raises(RateLimitExhaustedError, match="5-min window full"):
+        await gate.acquire("commodity", endpoint="/Market/Commodity.php")
+    stats = (await gate.stats())["global"]
+    assert stats["5min_count"] == stats["5min_limit"] == 1000
+    assert stats["daily_count"] == 1
+    assert stats["market_cgcc_daily_count"] == 0
+
+
+@pytest.mark.parametrize("backend", ["file", "redis", "memory"])
+async def test_market_cgcc_paths_after_aio_exhaustion(backend, tmp_path):
+    options = {"state_file": tmp_path / "budget.json"} if backend == "file" else {}
+    if backend == "memory":
+        options["persist"] = False
+    if backend == "redis":
+        options["redis_client"] = _FakeRedis()
+    g = BrsApiBudgetGovernor(rate_limiter=_limiter(1), **options)
+    await g.acquire("tsetmc", endpoint="/Tsetmc/Transaction.php")
+    for endpoint in (
+        "/Market/Commodity.php",
+        "/Market/Cryptocurrency.php",
+        "/Market/Gold_Currency.php",
+    ):
+        await g.check_allowed(endpoint=endpoint)
+        await g.acquire("tsetmc", endpoint=endpoint)
+    for endpoint in ("/Tsetmc/AllSymbols.php", "/Tsetmc/Option.php"):
+        with pytest.raises(RateLimitExhaustedError, match="daily budget"):
+            await g.acquire("tsetmc", endpoint=endpoint)
+    assert await g.available_daily() == 0
+    stats = (await g.stats())["global"]
+    assert stats["daily_count"] == 1
+    assert stats["free_daily_count"] == 3
+    assert stats["commodity_daily_count"] == 1
+    assert stats["market_cgcc_counts"] == {
+        "/market/commodity.php": 1,
+        "/market/cryptocurrency.php": 1,
+        "/market/gold_currency.php": 1,
+    }
+    assert stats["5min_count"] == 4
+
+
+@pytest.mark.parametrize("backend", ["file", "redis", "memory"])
+async def test_market_cgcc_limits_are_independent_per_endpoint(backend, tmp_path, monkeypatch):
+    monkeypatch.setattr("brsapi.budget._COMMODITY_DAILY_LIMIT", 1)
+    options = {"state_file": tmp_path / "budget.json"} if backend == "file" else {}
+    if backend == "memory":
+        options["persist"] = False
+    if backend == "redis":
+        options["redis_client"] = _FakeRedis()
+    g = BrsApiBudgetGovernor(rate_limiter=_limiter(1), **options)
+    endpoints = (
+        "/Market/Commodity.php",
+        "/Market/Cryptocurrency.php",
+        "/Market/Gold_Currency.php",
+    )
+    for endpoint in endpoints:
+        await g.acquire("commodity", endpoint=endpoint)
+    for endpoint in endpoints:
+        with pytest.raises(RateLimitExhaustedError, match="commodity daily budget"):
+            await g.acquire("commodity", endpoint=endpoint)
+    assert (await g.stats())["global"]["daily_count"] == 0
+
+
+@pytest.mark.parametrize("backend", ["file", "redis"])
+async def test_commodity_cap_persists_without_consuming_paid(backend, tmp_path, monkeypatch):
+    monkeypatch.setattr("brsapi.budget._COMMODITY_DAILY_LIMIT", 1)
+    options = {"state_file": tmp_path / "budget.json"} if backend == "file" else {"redis_client": _FakeRedis()}
+    first = BrsApiBudgetGovernor(rate_limiter=_limiter(5), **options)
+    second = BrsApiBudgetGovernor(rate_limiter=_limiter(5), **options)
+    await first.acquire("commodity", endpoint="/Market/Commodity.php")
+    with pytest.raises(RateLimitExhaustedError, match="commodity daily budget"):
+        await second.acquire("commodity", endpoint="/Market/Commodity.php")
+    await second.acquire("tsetmc", endpoint="/Tsetmc/AllSymbols.php")
+    stats = (await second.stats())["global"]
+    assert stats["daily_count"] == 1
+    assert stats["free_daily_count"] == 1
+    assert stats["commodity_daily_count"] == 1
+    assert stats["5min_count"] == 2
+
+
+async def test_client_fetch_market_cgcc_without_debiting_aio():
+    from brsapi.client import BrsApiClient
+    from brsapi.config import BrsApiEndpoints
+
+    client = BrsApiClient(api_key="test", base_url="http://test.local", rate_limiter=_limiter(1))
+    client._client = AsyncMock()
+    client._client.get = AsyncMock(return_value=_FakeResp(200, b'[{"id":1}]'))
+    await client._governor.acquire("tsetmc", endpoint="/Tsetmc/Transaction.php")
+    for endpoint in (BrsApiEndpoints.COMMODITY, BrsApiEndpoints.CRYPTOCURRENCY):
+        result = await client.fetch(endpoint)
+        assert result.success, result.error
+    assert client._client.get.await_count == 2
+    stats = (await client._governor.stats())["global"]
+    assert stats["daily_count"] == 1
+    assert stats["free_daily_count"] == 2

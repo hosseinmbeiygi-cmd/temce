@@ -23,6 +23,8 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from sqlalchemy import and_
+
 from core.database import AsyncSession, select
 from core.question_bank.engine import Evaluation
 from core.question_bank.registry import ResolvedBank, resolve
@@ -227,9 +229,20 @@ def _next_review_at(answers: dict[str, Answer], now: datetime) -> datetime | Non
 class PreBuySheetService:
     """Draft + review persistence for one user."""
 
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(self, session: AsyncSession, tenant_id: str | None = None) -> None:
         self.session = session
+        self.tenant_id = tenant_id
         self.evidence = PreBuyEvidenceService(session=session)
+
+    def _owner_scope(self, model, user_id: str):
+        """Keep legacy tenant-less sheets compatible without widening ownership."""
+
+        if self.tenant_id:
+            return and_(
+                model.user_id == user_id,
+                model.tenant_id == self.tenant_id,
+            )
+        return model.user_id == user_id
 
     async def classify(self, symbol: str) -> Classification:
         """What the stored tables say a symbol is — without creating anything."""
@@ -265,8 +278,11 @@ class PreBuySheetService:
         row = (
             await self.session.execute(
                 select(PreBuySheet)
-                .where(PreBuySheet.user_id == user_id, PreBuySheet.symbol == symbol,
-                       PreBuySheet.status == "DRAFT")
+                .where(
+                    self._owner_scope(PreBuySheet, user_id),
+                    PreBuySheet.symbol == symbol,
+                    PreBuySheet.status == "DRAFT",
+                )
                 .order_by(PreBuySheet.id.desc())
                 .limit(1)
             )
@@ -288,6 +304,7 @@ class PreBuySheetService:
         evidence = await self.evidence.resolve(symbol, rb.evidence_by_key())
         name = evidence.get("detail.name")
         row = PreBuySheet(
+            tenant_id=self.tenant_id,
             user_id=user_id, symbol=symbol, bank_version=BANK_VERSION, status="DRAFT",
             answers={}, evidence=evidence_to_json(evidence),
             detail=evaluation_to_json(bank_evaluate({}, {}, rb)),
@@ -334,7 +351,10 @@ class PreBuySheetService:
     async def owned(self, user_id: str, sheet_id: int) -> PreBuySheet | None:
         return (
             await self.session.execute(
-                select(PreBuySheet).where(PreBuySheet.id == sheet_id, PreBuySheet.user_id == user_id)
+                select(PreBuySheet).where(
+                    PreBuySheet.id == sheet_id,
+                    self._owner_scope(PreBuySheet, user_id),
+                )
             )
         ).scalar_one_or_none()
 
@@ -398,7 +418,7 @@ class PreBuySheetService:
         if sheet.status == "SUBMITTED":
             raise ValueError(ALREADY_ARCHIVED)
         review = PreBuyReview(
-            sheet_id=sheet.id, user_id=sheet.user_id, symbol=sheet.symbol,
+            sheet_id=sheet.id, tenant_id=self.tenant_id, user_id=sheet.user_id, symbol=sheet.symbol,
             instrument_type=sheet.instrument_type,
             bank_version=BANK_VERSION, answers=dict(sheet.answers), evidence=dict(sheet.evidence),
             detail=dict(sheet.detail or {}), verdict=sheet.verdict,
@@ -425,7 +445,7 @@ class PreBuySheetService:
         rows = (
             await self.session.execute(
                 select(PreBuySheet)
-                .where(PreBuySheet.user_id == user_id)
+                .where(self._owner_scope(PreBuySheet, user_id))
                 .order_by(PreBuySheet.updated_at.desc().nullslast())
                 .limit(200)
             )
@@ -436,7 +456,10 @@ class PreBuySheetService:
         rows = (
             await self.session.execute(
                 select(PreBuyReview)
-                .where(PreBuyReview.user_id == user_id, PreBuyReview.sheet_id == sheet_id)
+                .where(
+                    self._owner_scope(PreBuyReview, user_id),
+                    PreBuyReview.sheet_id == sheet_id,
+                )
                 .order_by(PreBuyReview.created_at.desc())
             )
         ).scalars().all()

@@ -1,4 +1,6 @@
-from sqlalchemy import Float, Index, Integer, String
+from datetime import date
+
+from sqlalchemy import Date, Float, Index, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from models.base import Base, TimestampMixin
@@ -21,4 +23,6 @@ class TradeModel(TimestampMixin, Base):
     side: Mapped[str | None] = mapped_column(String(10), index=True)
     time: Mapped[str | None] = mapped_column(String(20))
     date: Mapped[str | None] = mapped_column(String(20), index=True)
+    gregorian_date: Mapped[date | None] = mapped_column(Date, index=True)
+    shamsi_date: Mapped[str | None] = mapped_column(String(10), index=True)
     data_source: Mapped[str | None] = mapped_column(String(20), server_default="tsetmc")

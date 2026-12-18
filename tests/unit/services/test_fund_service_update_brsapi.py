@@ -101,8 +101,8 @@ class TestUpdateFromBrsapiExistingFund:
         assert result["symbol"] == "آگاس"
         assert result["name"] == "آتیه‌اندیشان اقتصاد پایدار"
         assert result["isin"] == "IRAGAS0001"
-        assert result["nav"] == 15_500                    # price_last
-        assert result["nav_change_pct"] == pytest.approx(3.33, abs=0.1)
+        assert result["nav"] == 10_000  # genuine NAV is retained when only prices refresh
+        assert result["nav_change_pct"] is None
         assert result["price_last"] == 15_500
         assert result["price_yesterday"] == 15_000
         assert result["price_max"] == 15_800
@@ -121,7 +121,7 @@ class TestUpdateFromBrsapiExistingFund:
         # Verify the same fund entity was updated (not a new one)
         get_result = await service.get_by_id(original_id)
         assert get_result.success
-        assert get_result.value.nav == 15_500
+        assert get_result.value.nav == 10_000
         assert get_result.value.total_units == 10_000_000
 
     @pytest.mark.asyncio
@@ -164,7 +164,7 @@ class TestUpdateFromBrsapiExistingFund:
         result = await service.update_from_brsapi(symbol="UP", brsapi=mock_brsapi)
 
         # (12000 - 10000) / 10000 * 100 = 20%
-        assert result["nav_change_pct"] == 20.0
+        assert result["nav_change_pct"] is None
 
     @pytest.mark.asyncio
     async def test_nav_change_pct_negative(self, mock_brsapi):
@@ -178,7 +178,7 @@ class TestUpdateFromBrsapiExistingFund:
 
         result = await service.update_from_brsapi(symbol="DOWN", brsapi=mock_brsapi)
 
-        assert result["nav_change_pct"] == -10.0
+        assert result["nav_change_pct"] is None
 
     @pytest.mark.asyncio
     async def test_nav_change_zero_when_no_yesterday(self, mock_brsapi):
@@ -192,8 +192,8 @@ class TestUpdateFromBrsapiExistingFund:
 
         result = await service.update_from_brsapi(symbol="NY", brsapi=mock_brsapi)
 
-        assert result["nav_change"] == 0
-        assert result["nav_change_pct"] == 0.0
+        assert result["nav_change"] is None
+        assert result["nav_change_pct"] is None
 
 
 class TestUpdateFromBrsapiNewFund:
@@ -216,7 +216,7 @@ class TestUpdateFromBrsapiNewFund:
         assert result["symbol"] == "NEWFUND"
         assert result["name"] == "صندوق جدید"
         assert result["isin"] == "IRNEW001"
-        assert result["nav"] == 10_000
+        assert result["nav"] is None
         assert result["fund_type"] == "سهامی"  # Default type
 
         # Verify persisted
@@ -352,6 +352,10 @@ class TestUpdateFromBrsapiFundTypeInference:
 class TestUpdateFromBrsapiSession:
     """Tests for session commit/rollback behavior."""
 
+    @pytest.fixture(autouse=True)
+    def confirmed_fund_fixture(self, monkeypatch):
+        monkeypatch.setattr("brsapi.nav_policy.fund_nav_symbol", AsyncMock(return_value=True))
+
     @pytest.mark.asyncio
     async def test_commit_on_success(self, mock_brsapi):
         """When session is present, commit is called on success."""
@@ -433,9 +437,9 @@ class TestUpdateFromBrsapiEdgeCases:
 
         result = await service.update_from_brsapi(symbol="ZERO", brsapi=mock_brsapi)
 
-        assert result["nav"] == 0
-        assert result["nav_change"] == 0
-        assert result["nav_change_pct"] == 0.0
+        assert result["nav"] is None
+        assert result["nav_change"] is None
+        assert result["nav_change_pct"] is None
         assert result["trade_volume"] == 0
         assert result["market_value"] == 0.0
         # حجم مبنا the one figure that must NOT be 0 here: the snapshot never carried one.

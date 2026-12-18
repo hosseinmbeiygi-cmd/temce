@@ -49,6 +49,8 @@ class JobRunRecorder:
                         progress_pct=0,
                         params=json.dumps(params or {}, ensure_ascii=False, default=str)[:8000],
                         triggered_by="scheduler",
+                        owner_id=str((params or {}).get("_owner_id") or "") or None,
+                        tenant_id=str((params or {}).get("_tenant_id") or "") or None,
                     )
                 )
                 await session.commit()
@@ -72,6 +74,10 @@ class JobRunRecorder:
         elif result.skipped:
             # "skipped" is a valid gate outcome, not a failure (see JobResult).
             status = "skipped"
+            message = result.message
+            data = result.data
+        elif result.cancelled:
+            status = "cancelled"
             message = result.message
             data = result.data
         elif result.success:

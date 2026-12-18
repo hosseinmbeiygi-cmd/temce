@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from datetime import date, timedelta
 
 import pytest
@@ -29,11 +30,16 @@ from services.corporate_action_service import (
     load_observed_price_moves,
     resolve_event_factor,
 )
+from tests._database_guard import validate_isolated_test_database_url
 
 GOLDEN_SYMBOLS = ("وساخت", "خودرو", "وسپه", "خبهمن", "خساپا")
 
 
 def _app_db_reachable() -> bool:
+    gate = validate_isolated_test_database_url(settings.database_url_async, environ=os.environ)
+    if gate is not True:
+        return False
+
     async def _ping() -> bool:
         engine = create_async_engine(settings.database_url_async)
         try:

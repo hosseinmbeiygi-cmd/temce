@@ -1,18 +1,19 @@
 """Alembic home for service-private tables (audit run2, D4).
 
-Several services own tables that are created with ``CREATE TABLE IF NOT EXISTS``
-at runtime and are used with no ORM model and no migration:
+Several services used to own tables that were created with
+``CREATE TABLE IF NOT EXISTS`` at runtime and were used with no ORM model and
+no migration:
 
 * ``signal_performance`` / ``signal_weight_accuracy`` — services/signal_performance_tracker.py
 * ``calibration_models``                              — services/probability_calibrator.py
 * ``isotonic_calibration``                            — services/isotonic_calibrator.py
 * ``diagnostic_runs`` / ``diagnostic_findings``       — services/diagnostics_runner.py
 
-Runtime-only DDL means a clean production database (no ``create_all``, migrations
-only) does not have them, and the first call fails with ``UndefinedTable``. This
-migration gives every one of them a canonical home. The runtime ``CREATE TABLE IF
-NOT EXISTS`` calls are intentionally left in place as a self-heal guard (they are
-no-ops once the migration has run) — mirroring the watchlist pattern in 0117.
+Runtime-only DDL meant a clean production database (no ``create_all``, migrations
+only) did not have them, and the first call failed with ``UndefinedTable``. This
+migration gives every one of them a canonical home. Runtime DDL has since been
+removed from the services; a missing migration is therefore an explicit
+deployment/configuration failure rather than an implicit schema mutation.
 
 It also adds ``uq_signal_accuracy_pending_key``: the partial unique index the
 quant orchestrator relied on existing (it is created at runtime in

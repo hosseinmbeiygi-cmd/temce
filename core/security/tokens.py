@@ -13,6 +13,12 @@ logger = get_logger(__name__)
 # Redis key prefix for revoked access tokens (by jti).
 _REVOKED_PREFIX = "auth:revoked:"
 
+#: Counts every time a revocation check was skipped instead of answered.
+#: Revocation is deliberately fail-open (see ``is_token_revoked``), so this
+#: counter is the only way an operator can see the window actually opening.
+#: Exposed for health/metrics scraping; keys are the skip reason.
+REVOCATION_SKIPS: dict[str, int] = {"redis_unavailable": 0, "error": 0, "user_store_unavailable": 0}
+
 # ── WebSocket handshake tickets (audit FE-06) ────────────────────────────
 # A browser cannot attach an Authorization header to a WebSocket handshake,
 # and putting the long-lived access token in the query string leaks it into
@@ -74,6 +80,17 @@ def create_refresh_token(data: dict[str, Any], expires_delta: timedelta | None =
     return jwt.encode(to_encode, settings.secret_key, algorithm=settings.jwt_algorithm)
 
 
+def hash_refresh_token(token: str) -> str:
+    """SHA-256 of a refresh token — the only form ever persisted.
+
+    ``user_sessions`` rows identify a session by this hash; a database dump
+    then cannot be replayed as a valid refresh credential.
+    """
+    import hashlib
+
+    return hashlib.sha256((token or "").encode("utf-8")).hexdigest()
+
+
 def decode_refresh_token(token: str) -> dict[str, Any]:
     data = decode_access_token(token)
     if data.get("type") != "refresh":
@@ -102,12 +119,18 @@ async def is_token_revoked(jti: str | None) -> bool:
         from core.cache import get_cache
         cache = get_cache()
         if not cache.is_connected:
+            REVOCATION_SKIPS["redis_unavailable"] += 1
             logger.warning("Revocation check skipped: Redis unavailable for jti=%s", jti)
             return False
         value = await cache.get(_REVOKED_PREFIX + jti)
         return value is not None
     except Exception:
-        logger.debug("Revocation check failed for jti=%s", jti, exc_info=True)
+        # A security control that silently no-ops on error is worse than one that
+        # is documented as fail-open: nobody can see it happening. Kept fail-open
+        # for availability, but surfaced at warning level and counted so an
+        # operator can alert on it.
+        REVOCATION_SKIPS["error"] += 1
+        logger.warning("Revocation check errored for jti=%s; token treated as valid", jti, exc_info=True)
         return False
 
 
@@ -165,10 +188,19 @@ async def is_user_session_revoked(user_id: str | None, issued_at: Any) -> bool:
 
         cache = get_cache()
         if not cache.is_connected:
+            REVOCATION_SKIPS["user_store_unavailable"] += 1
+            logger.warning(
+                "User-session revocation check skipped: store unavailable for %s", user_id
+            )
             return False
         value = await cache.get(_USER_REVOKED_PREFIX + str(user_id))
     except Exception:  # noqa: BLE001
-        logger.debug("User revocation check failed for %s", user_id, exc_info=True)
+        REVOCATION_SKIPS["error"] += 1
+        logger.warning(
+            "User-session revocation check errored for %s; token treated as valid",
+            user_id,
+            exc_info=True,
+        )
         return False
     if value is None:
         return False
@@ -205,11 +237,13 @@ async def validate_access_token(token: str) -> dict[str, Any]:
     return payload
 
 
-async def revoke_token(jti: str | None, ttl: int = 3600) -> None:
+async def revoke_token(jti: str | None, ttl: int = 3600, value: str = "1") -> None:
     """Revoke an access token by its jti for ``ttl`` seconds (token lifetime).
 
     No-op when Redis is unavailable — the token cannot be persisted to a
     blacklist. Callers should still clear server-side refresh tokens.
+    ``value`` lets refresh-token revocations store the revocation instant so
+    the rotation-grace check can tell a fresh race from an old replay.
     """
     if not jti:
         return
@@ -219,7 +253,7 @@ async def revoke_token(jti: str | None, ttl: int = 3600) -> None:
         if not cache.is_connected:
             logger.warning("Revoke skipped: Redis unavailable for jti=%s (ttl=%s)", jti, ttl)
             return
-        await cache.set(_REVOKED_PREFIX + jti, "1", ttl=max(1, int(ttl)))
+        await cache.set(_REVOKED_PREFIX + jti, value, ttl=max(1, int(ttl)))
     except Exception:
         logger.debug("Revoke failed for jti=%s", jti, exc_info=True)
 
@@ -244,7 +278,12 @@ async def revoke_access_token(token: str) -> None:
 
 
 async def revoke_refresh_token(token: str) -> None:
-    """Blacklist a refresh token by jti until it would have expired anyway."""
+    """Blacklist a refresh token by jti until it would have expired anyway.
+
+    The marker stores the revocation instant (epoch seconds) so
+    :func:`refresh_token_recently_rotated` can distinguish a rotation race
+    loser from a long-retired replay.
+    """
     try:
         payload = decode_refresh_token(token)
     except AuthenticationError:
@@ -252,7 +291,92 @@ async def revoke_refresh_token(token: str) -> None:
     await revoke_token(
         payload.get("jti"),
         ttl=_ttl_until_expiry(payload, default=settings.refresh_token_expire_days * 86400),
+        value=str(int(datetime.now(UTC).timestamp())),
     )
+
+
+# How long a just-rotated-away refresh token still counts as "the loser of a
+# concurrent refresh" rather than a replay. Long enough to cover two requests
+# that raced within one page; short enough that a stolen retired token expires
+# as a credential quickly.
+REFRESH_ROTATION_GRACE_SECONDS = 30
+_REFRESH_GRACE_PREFIX = "auth:refresh_grace:"
+
+
+async def remember_refresh_rotation(old_token: str, new_token: str) -> None:
+    """Keep the replacement token for a very short, race-only grace window.
+
+    The raw token is held only in the cache for the duration of the benign
+    concurrent-refresh window; it is never persisted in PostgreSQL.  If the
+    cache is unavailable, the grace path remains disabled and the old token
+    is rejected as a replay.
+    """
+    try:
+        from core.cache import get_cache
+
+        old_payload = decode_refresh_token(old_token)
+        jti = old_payload.get("jti")
+        cache = get_cache()
+        if not jti or not cache.is_connected:
+            return
+        await cache.set(
+            _REFRESH_GRACE_PREFIX + str(jti),
+            new_token,
+            ttl=REFRESH_ROTATION_GRACE_SECONDS,
+        )
+    except Exception:  # noqa: BLE001 — grace is an availability optimization
+        logger.debug("Could not store refresh rotation grace", exc_info=True)
+
+
+async def get_refresh_rotation_grace(jti: str | None) -> str | None:
+    """Return the just-issued replacement for a recent rotation, if any."""
+    if not jti:
+        return None
+    try:
+        from core.cache import get_cache
+
+        cache = get_cache()
+        if not cache.is_connected:
+            return None
+        value = await cache.get(_REFRESH_GRACE_PREFIX + str(jti))
+        return value if isinstance(value, str) and value else None
+    except Exception:  # noqa: BLE001 — fail closed on grace lookup errors
+        logger.debug("Could not read refresh rotation grace", exc_info=True)
+        return None
+
+
+async def refresh_token_recently_rotated(jti: str | None,
+                                          grace_seconds: int = REFRESH_ROTATION_GRACE_SECONDS) -> bool:
+    """True when *jti* is a refresh token rotated away within ``grace_seconds``.
+
+    Rotation revokes the presented token with a timestamp marker. A concurrent
+    refresh (second tab, retry racing a poll, double-mounted provider) presents
+    the just-retired token moments later; rejecting it logs the user out for a
+    benign race. Only a *recent* rotation qualifies — a token revoked long ago
+    stays hard-revoked, so replay protection is intact. Fails closed (False)
+    when the marker is missing, unreadable, or Redis is unavailable.
+    """
+    if not jti:
+        return False
+    try:
+        from core.cache import get_cache
+        cache = get_cache()
+        if not cache.is_connected:
+            return False
+        value = await cache.get(_REVOKED_PREFIX + jti)
+    except Exception:
+        logger.debug("Rotation-grace check failed for jti=%s", jti, exc_info=True)
+        return False
+    if value is None:
+        return False
+    try:
+        revoked_at = float(value)
+    except (TypeError, ValueError):
+        # A plain "1" marker (or anything unreadable) carries no instant —
+        # treat it as an old-style revocation, never within the grace window.
+        return False
+    age = datetime.now(UTC).timestamp() - revoked_at
+    return 0 <= age <= grace_seconds
 
 
 def _ws_ticket_key(ticket: str) -> str:

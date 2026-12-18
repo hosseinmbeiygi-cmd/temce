@@ -29,6 +29,7 @@ Endpoints:
 from __future__ import annotations
 
 from datetime import date
+from math import isfinite
 from typing import Any, cast
 
 from fastapi import APIRouter, Depends, Query
@@ -36,7 +37,8 @@ from sqlalchemy import text
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from apps.api.dependencies import get_db_session
+from apps.api.dependencies import get_db_session, require_roles
+from brsapi.nav_policy import fund_nav_symbol
 from core.logging import get_logger
 from services.fund_discovery import FundDiscoveryService
 from services.fund_quant_engine import (
@@ -71,13 +73,17 @@ async def _load_nav_points(
     session: AsyncSession, fund_id: str, limit: int = 500
 ) -> list[dict[str, Any]]:
     """تاریخچه NAV از DB (جدول جدید + fallback به brsapi_nav_records قدیمی)."""
+    if not await fund_nav_symbol(session, fund_id.split(":", 1)[-1]):
+        return []
     rows = (
         await session.execute(
             text(
                 """
-                SELECT nav_date, COALESCE(nav_statistical, nav_redemption, nav_issue) AS nav
+                SELECT nav_date, COALESCE(CASE WHEN nav_statistical > 0 THEN nav_statistical END,
+                                          CASE WHEN nav_redemption > 0 THEN nav_redemption END,
+                                          CASE WHEN nav_issue > 0 THEN nav_issue END) AS nav
                 FROM fund_nav_history
-                WHERE fund_id = :fid AND COALESCE(nav_statistical, nav_redemption, nav_issue) IS NOT NULL
+                WHERE fund_id = :fid AND (nav_statistical > 0 OR nav_redemption > 0 OR nav_issue > 0)
                 ORDER BY nav_date ASC
                 LIMIT :lim
                 """
@@ -85,7 +91,10 @@ async def _load_nav_points(
             {"fid": fund_id, "lim": limit},
         )
     ).fetchall()
-    points = [{"date": str(r[0]), "nav": float(r[1])} for r in rows]
+    points = [
+        {"date": str(r[0]), "nav": float(r[1])}
+        for r in rows if r[1] is not None and isfinite(float(r[1])) and float(r[1]) > 0
+    ]
     if len(points) >= 30:
         return points
     # fallback: جدول قدیمی NAV (شمسی → میلادی با jdatetime در لایه quant)
@@ -93,7 +102,8 @@ async def _load_nav_points(
         await session.execute(
             text(
                 """
-                SELECT date, COALESCE(nav_redemption, nav_issue) AS nav
+                SELECT date, COALESCE(CASE WHEN nav_redemption > 0 THEN nav_redemption END,
+                                      CASE WHEN nav_issue > 0 THEN nav_issue END) AS nav
                 FROM brsapi_nav_records
                 WHERE symbol = :sym AND (nav_redemption > 0 OR nav_issue > 0)
                 ORDER BY date ASC
@@ -108,7 +118,7 @@ async def _load_nav_points(
 
         for r in rows_old:
             gd = normalize_date(r[0])
-            if gd is not None and r[1]:
+            if gd is not None and r[1] is not None and isfinite(float(r[1])) and float(r[1]) > 0:
                 points.append({"date": str(gd), "nav": float(r[1])})
     # dedupe + sort
     seen: set[str] = set()
@@ -193,6 +203,9 @@ async def get_nav_history(
         "success": True,
         "data": {
             "fund_id": _canonical_fund_id(fund_id),
+            "status": "not_applicable" if result.fetched_from == "not_applicable" else (
+                "available" if result.data else "missing"
+            ),
             "points": result.data,
             "count": len(result.data) if isinstance(result.data, list) else 0,
             "freshness": result.freshness,
@@ -491,7 +504,11 @@ async def get_portfolio_diffs(
 # ── Monitoring (P1) ──────────────────────────────────────────────────────────
 
 
-@router.get("/monitoring", summary="متریک‌های پایش ماژول صندوق‌ها")
+@router.get(
+    "/monitoring",
+    summary="متریک‌های پایش ماژول صندوق‌ها",
+    dependencies=[Depends(require_roles("admin"))],
+)
 async def get_monitoring(
     service: FundReadThroughService = Depends(_get_service),
 ) -> dict[str, Any]:
@@ -530,7 +547,11 @@ async def get_monitoring(
 # ── Discovery / Coverage / Alias / Quarantine (Additive) ─────────────────────
 
 
-@router.post("/discover", summary="اجرای کشف کامل Universe (Zero-Config In-Page)")
+@router.post(
+    "/discover",
+    summary="اجرای کشف کامل Universe (Zero-Config In-Page)",
+    dependencies=[Depends(require_roles("admin"))],
+)
 async def run_discovery(
     market: str | None = Query(default=None, description="tse|ime"),
     limit: int | None = Query(default=None, ge=1, le=3000),
@@ -621,7 +642,11 @@ async def get_aliases(
     }
 
 
-@router.get("/quarantine", summary="داده‌های قرنطینه‌شده (Data Quality)")
+@router.get(
+    "/quarantine",
+    summary="داده‌های قرنطینه‌شده (Data Quality)",
+    dependencies=[Depends(require_roles("admin"))],
+)
 async def list_quarantine(
     reviewed: bool = Query(default=False),
     limit: int = Query(default=100, ge=1, le=500),
@@ -663,7 +688,11 @@ async def list_quarantine(
     }
 
 
-@router.post("/quarantine/{qid}/review", summary="علامت‌گذاری رکورد قرنطینه به‌عنوان بازبینی‌شده")
+@router.post(
+    "/quarantine/{qid}/review",
+    summary="علامت‌گذاری رکورد قرنطینه به‌عنوان بازبینی‌شده",
+    dependencies=[Depends(require_roles("admin"))],
+)
 async def review_quarantine(
     qid: int,
     service: FundReadThroughService = Depends(_get_service),

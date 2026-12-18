@@ -69,8 +69,8 @@ async def test_scoped_refresh_deletes_only_the_filtered_slice(monkeypatch) -> No
     service = BrsApiSyncService(client=FakeClient(_records(1)), session=session)
     calls: dict[str, list] = {"delete": [], "truncate": [], "insert": []}
 
-    async def fake_delete(self, column, value):
-        calls["delete"].append((column, value))
+    async def fake_delete(self, filters):
+        calls["delete"].append(filters)
         return 1
 
     async def fake_truncate(self):
@@ -80,7 +80,7 @@ async def test_scoped_refresh_deletes_only_the_filtered_slice(monkeypatch) -> No
         calls["insert"].append(len(records))
         return len(records)
 
-    monkeypatch.setattr(sync_service_module.BulkUpsertRepository, "delete_where", fake_delete)
+    monkeypatch.setattr(sync_service_module.BulkUpsertRepository, "delete_where_all", fake_delete)
     monkeypatch.setattr(sync_service_module.BulkUpsertRepository, "truncate", fake_truncate)
     monkeypatch.setattr(sync_service_module.BulkUpsertRepository, "bulk_insert", fake_bulk)
 
@@ -94,18 +94,18 @@ async def test_scoped_refresh_deletes_only_the_filtered_slice(monkeypatch) -> No
     )
 
     assert report.success is True
-    assert calls["delete"] == [("symbol", "S0")]
+    assert calls["delete"] == [{"symbol": "S0"}]
     assert calls["truncate"] == []
     assert calls["insert"] == [1]
 
 
-async def test_multi_key_or_empty_replace_filter_never_truncates(monkeypatch) -> None:
+async def test_multi_key_replace_filter_is_an_and_scope_and_empty_never_truncates(monkeypatch) -> None:
     session = FakeSession()
     service = BrsApiSyncService(client=FakeClient(_records(1)), session=session)
     calls: list[tuple[str, object]] = []
 
-    async def fake_delete(self, column, value):
-        calls.append(("delete", (column, value)))
+    async def fake_delete(self, filters):
+        calls.append(("delete", filters))
         return 0
 
     async def fake_truncate(self):
@@ -115,21 +115,32 @@ async def test_multi_key_or_empty_replace_filter_never_truncates(monkeypatch) ->
         calls.append(("insert", len(records)))
         return len(records)
 
-    monkeypatch.setattr(sync_service_module.BulkUpsertRepository, "delete_where", fake_delete)
+    monkeypatch.setattr(sync_service_module.BulkUpsertRepository, "delete_where_all", fake_delete)
     monkeypatch.setattr(sync_service_module.BulkUpsertRepository, "truncate", fake_truncate)
     monkeypatch.setattr(sync_service_module.BulkUpsertRepository, "bulk_insert", fake_bulk)
 
-    for bad_filter in ({"symbol": "S0", "ins_id": "1"}, {}):
-        with pytest.raises(ValueError, match="replace_filter"):
-            await service.sync(
-                ENDPOINT,
-                parser=lambda data: data,
-                model_class=SymbolSnapshotModel,
-                truncate_first=True,
-                replace_filter=bad_filter,
-                session=session,
-            )
-    assert calls == []
+    await service.sync(
+        ENDPOINT,
+        parser=lambda data: data,
+        model_class=SymbolSnapshotModel,
+        truncate_first=True,
+        replace_filter={"symbol": "S0", "ins_id": "1"},
+        session=session,
+    )
+    assert calls == [
+        ("delete", {"symbol": "S0", "ins_id": "1"}),
+        ("insert", 1),
+    ]
+
+    with pytest.raises(ValueError, match="replace_filter"):
+        await service.sync(
+            ENDPOINT,
+            parser=lambda data: data,
+            model_class=SymbolSnapshotModel,
+            truncate_first=True,
+            replace_filter={},
+            session=session,
+        )
 
 
 async def test_snapshot_sync_invalidates_market_aggregate_cache(monkeypatch) -> None:
@@ -188,6 +199,36 @@ async def test_non_snapshot_sync_does_not_invalidate_market_cache(monkeypatch) -
     )
 
     assert calls == []
+
+
+async def test_non_snapshot_instrument_rows_attach_canonical_id(monkeypatch) -> None:
+    from brsapi.models.tsetmc import SymbolDetailModel
+
+    session = FakeSession()
+    service = BrsApiSyncService(
+        client=FakeClient([{"ins_id": "P-1", "symbol": "S"}]),
+        session=session,
+    )
+    attached: list[list[dict]] = []
+
+    async def fake_attach(_session, records):
+        attached.append(records)
+
+    async def fake_bulk(self, records, **kwargs):
+        return len(records)
+
+    monkeypatch.setattr(service, "_attach_existing_master_ids", fake_attach)
+    monkeypatch.setattr(sync_service_module.BulkUpsertRepository, "bulk_insert", fake_bulk)
+
+    report = await service.sync(
+        ENDPOINT,
+        parser=lambda data: data,
+        model_class=SymbolDetailModel,
+        session=session,
+    )
+
+    assert report.success is True
+    assert attached == [[{"ins_id": "P-1", "symbol": "S"}]]
 
 
 async def test_gold_pro_replaces_each_section_without_truncate(monkeypatch) -> None:

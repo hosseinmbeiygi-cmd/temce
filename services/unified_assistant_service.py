@@ -40,7 +40,7 @@ _INTENT_PATTERNS: dict[str, list[str]] = {
     ],
 
     # Reports — checked BEFORE compare so «گزارش بازار» doesn't match the
-    # compare pattern's standalone «با» inside «بازار».
+    # shorthand comparison pattern.
     "report": [
         r"(گزارش|report)\s*(بازار|روزانه|daily)",
         r"(daily|روزانه)\s*(report|گزارش)",
@@ -53,8 +53,8 @@ _INTENT_PATTERNS: dict[str, list[str]] = {
         r"(ارزش خرید|می‌ارزه|بخرم|بفروشم)\s*(\S+)?",
     ],
     "compare": [
-        r"مقایسه\s*(\S+)\s*(و|با)\s*(\S+)",
-        r"(\S+)\s*(مقایسه|با)\s*(\S+)",
+        r"\bمقایسه\s+(\S+)\s+(و|با)\s+(\S+)",
+        r"(\S+)\s+(مقایسه|با)\s+(\S+)",
         r"(کدوم\s*بهتره|تفاوت)\s*(\S+)\s*(\S+)",
     ],
 
@@ -250,6 +250,9 @@ _INTENT_PATTERNS: dict[str, list[str]] = {
 }
 
 
+_SCREENER_REQUEST_CUE = re.compile(r"(?<!\w)(?:غربالگر(?:ی)?|غربال|فیلتر|screener)(?!\w)")
+
+
 def detect_intent(text: str) -> tuple[str | None, dict[str, str]]:
     """Detect intent from natural Persian/English text.
 
@@ -275,6 +278,13 @@ def detect_intent(text: str) -> tuple[str | None, dict[str, str]]:
                         pass  # Will fall back to symbol extraction later
 
                 elif intent == "compare":
+                    # A standalone «با» can mean "with" in an explicit filter request.
+                    if (
+                        groups[1] == "با"
+                        and _SCREENER_REQUEST_CUE.search(text_lower)
+                        and not match.group().startswith("مقایسه")
+                    ):
+                        continue
                     params["symbol1"] = groups[0] or ""
                     params["symbol2"] = groups[2] if len(groups) > 2 else (groups[1] or "")
 
@@ -751,13 +761,20 @@ _SCREENER_SYNONYMS: dict[str, dict[str, Any]] = {
 }
 
 
+_PE_COMPARISON = re.compile(r"(?<!\w)(?:p\s*/\s*e|pe)\s*([<>]=?|=)\s*(\d+(?:\.\d+)?)")
+
+
 def _extract_screener_filters(text: str) -> list[dict[str, Any]]:
     """Extract filter criteria from Persian screener queries using synonym map."""
     filters: list[dict[str, Any]] = []
     text_lower = text.lower()
 
+    # A bare P/E mention may use the default; numeric P/E instructions supersede it.
+    explicit_pe = _PE_COMPARISON.search(text_lower) is not None
     # 1. Direct synonym matches
     for phrase, criterion in _SCREENER_SYNONYMS.items():
+        if phrase == "p/e" and explicit_pe:
+            continue
         if phrase in text_lower:
             filters.append(dict(criterion))
 
@@ -798,8 +815,7 @@ def _extract_screener_filters(text: str) -> list[dict[str, Any]]:
         (rf"risk\s*score\s*{_OP}\s*{_NUM}", "risk_score"),
         (rf"pattern\s*confidence\s*{_OP}\s*{_NUM}", "pattern_confidence"),
         # ── Fundamental numeric ──
-        (r"p\s*/\s*e\s*" + _OP + r"\s*" + _NUM, "pe_ratio"),
-        (rf"pe\s*{_OP}\s*{_NUM}", "pe_ratio"),
+        (_PE_COMPARISON, "pe_ratio"),
         (rf"roe\s*{_OP}\s*{_NUM}", "roe"),
         (rf"eps\s*{_OP}\s*{_NUM_NEG}", "eps"),
         (rf"market\s*cap\s*{_OP}\s*{_NUM}", "market_value"),
@@ -970,6 +986,8 @@ class UnifiedAssistantService:
         inference_service: Any = None,
         signal_service: Any = None,
         session: Any = None,
+        user_id: str | None = None,
+        tenant_id: str | None = None,
     ):
         self._brsapi = brsapi_service
         self._market = market_service
@@ -981,6 +999,8 @@ class UnifiedAssistantService:
         self._inference = inference_service
         self._signal = signal_service
         self._session = session
+        self._user_id = user_id
+        self._tenant_id = tenant_id
 
         # Lazy-loaded StockAssistantService for text-based features
         self._stock_assistant: Any = None
@@ -1031,6 +1051,12 @@ class UnifiedAssistantService:
 
     async def _route_intent(self, intent: str | None, params: dict[str, str], text: str) -> dict[str, Any]:
         """Route intent to appropriate handler."""
+        from services.single_symbol_report import build_single_symbol_report, explicit_analysis_symbol
+
+        explicit_symbol = explicit_analysis_symbol(text)
+        if explicit_symbol:
+            return await build_single_symbol_report(explicit_symbol)
+
         # A near-verbatim trading-playbook question («صف فروش شده، میانگین کم کنم؟») is
         # advice-seeking, not a command; the regex intents misread most of them as
         # analyze_symbol/compare, so a strong match is answered before routing.
@@ -1496,7 +1522,13 @@ class UnifiedAssistantService:
         if not symbol:
             symbol = await self._try_extract_symbol(text)
 
-        if symbol and threshold and self._alert:
+        if symbol and threshold and self._alert and not self._user_id:
+            return {
+                "text": "برای ثبت هشدار، هویت کاربر احراز‌شده لازم است.",
+                "type": "error",
+            }
+
+        if symbol and threshold and self._alert and self._user_id:
             try:
                 operator = "gte" if condition == "above" else "lte"
                 # Alert type must be one of the schema values (price_above,
@@ -1516,7 +1548,7 @@ class UnifiedAssistantService:
                     "cooldown_minutes": 30,
                 }
                 result = await self._alert.create_alert(
-                    user_id="assistant",
+                    user_id=self._user_id,
                     # instrument_id is a UUID resolved server-side when available
                     # — never store the ticker symbol there (matching happens by symbol).
                     instrument_id="",
@@ -1546,8 +1578,13 @@ class UnifiedAssistantService:
 
     async def _handle_alerts_list(self) -> dict[str, Any]:
         if self._alert:
+            if not self._user_id:
+                return {
+                    "text": "برای مشاهدهٔ هشدارها، هویت کاربر احراز‌شده لازم است.",
+                    "type": "error",
+                }
             try:
-                result = await self._alert.list_alerts(page=1, page_size=50)
+                result = await self._alert.list_alerts(page=1, page_size=50, user_id=self._user_id)
                 if result.success and result.value:
                     items = result.value.get("items", [])
                     if items:

@@ -585,20 +585,29 @@ class StrategyLifecycleTracker:
     """Tiny auditable state machine for multi-leg strategies."""
 
     def __init__(self) -> None:
-        self._state: dict[str, StrategyStatus] = {}
+        # ``scope_id`` keeps the in-memory fallback isolated when the API
+        # process is used for private dogfooding.  The default preserves the
+        # standalone domain API used by existing callers and tests.
+        self._state: dict[tuple[str, str], StrategyStatus] = {}
 
-    def status(self, strategy_id: str) -> StrategyStatus | None:
-        return self._state.get(strategy_id)
+    def status(self, strategy_id: str, *, scope_id: str = "default") -> StrategyStatus | None:
+        return self._state.get((scope_id, strategy_id))
 
-    def create(self, strategy_id: str) -> StrategyStatus:
-        self._state[strategy_id] = StrategyStatus.PROPOSED
+    def create(self, strategy_id: str, *, scope_id: str = "default") -> StrategyStatus:
+        self._state[(scope_id, strategy_id)] = StrategyStatus.PROPOSED
         return StrategyStatus.PROPOSED
 
-    def transition(self, strategy_id: str, to_status: StrategyStatus) -> StrategyStatus:
-        current = self._state.get(strategy_id)
+    def transition(
+        self,
+        strategy_id: str,
+        to_status: StrategyStatus,
+        *,
+        scope_id: str = "default",
+    ) -> StrategyStatus:
+        current = self._state.get((scope_id, strategy_id))
         if current is None:
             raise KeyError(f"استراتژی {strategy_id} ثبت نشده است")
         if to_status not in _ALLOWED_TRANSITIONS[current]:
             raise ValueError(f"گذار نامعتبر: {current.value} → {to_status.value}")
-        self._state[strategy_id] = to_status
+        self._state[(scope_id, strategy_id)] = to_status
         return to_status

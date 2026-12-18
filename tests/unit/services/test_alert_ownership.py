@@ -106,3 +106,16 @@ async def test_other_user_cannot_read_alert_history(session: AsyncSession) -> No
     allowed = await svc.get_alert_history(alert_id, user_id="user-1")
     assert allowed.success
     assert allowed.value["total"] == 1
+
+
+async def test_same_user_alerts_are_isolated_between_tenants(session: AsyncSession) -> None:
+    tenant_a = AlertService(session, tenant_id="tenant-a")
+    tenant_b = AlertService(session, tenant_id="tenant-b")
+    await _create(tenant_a, "same-user", "AAA")
+    await _create(tenant_b, "same-user", "BBB")
+
+    a_rows = await tenant_a.list_alerts(user_id="same-user")
+    b_rows = await tenant_b.list_alerts(user_id="same-user")
+
+    assert [item["symbol"] for item in a_rows.value["items"]] == ["AAA"]
+    assert [item["symbol"] for item in b_rows.value["items"]] == ["BBB"]

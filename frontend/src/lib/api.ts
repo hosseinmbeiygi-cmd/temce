@@ -75,13 +75,26 @@ export async function hydrateSession(): Promise<InMemoryAuth> {
  */
 function restoreSession(): Promise<string | null> {
   if (!_sessionRestore) {
+    const sinceFailure = Date.now() - _restoreFailedAt;
+    if (sinceFailure < RESTORE_RETRY_THROTTLE_MS) {
+      // A recent attempt already failed — don't stampede the rate-limited
+      // endpoint from every queued request; the next caller retries later.
+      return Promise.resolve(null);
+    }
     const nonceAtStart = _sessionNonce;
-    _sessionRestore = _silentRefresh().then((token) => {
-      // Only clear storage if the session hasn't been replaced since we started.
-      // A login (storeAuth) or logout (clearAuth) increments the nonce — in that
-      // case the caller already owns the storage and must not be wiped.
-      if (!token && _sessionNonce === nonceAtStart) clearStoredAuth();
-      return token;
+    _sessionRestore = _silentRefresh().then((result) => {
+      if (result.token) return result.token;
+      _restoreFailedAt = Date.now();
+      if (result.definitive) {
+        // The cookie is dead — no retry helps in this document until a login
+        // (storeAuth) or logout (clearAuth) resets the cached restore.
+        if (_sessionNonce === nonceAtStart) clearStoredAuth();
+      } else {
+        // Transient failure — the cookie is probably still alive, so let a
+        // later request try again (throttled by _restoreFailedAt).
+        _sessionRestore = null;
+      }
+      return null;
     });
   }
   return _sessionRestore;
@@ -89,7 +102,19 @@ function restoreSession(): Promise<string | null> {
 
 // ── Silent Token Refresh ────────────────────────────────────────
 
-let _refreshPromise: Promise<string | null> | null = null;
+export interface SilentRefreshResult {
+  /** New access token, or null when the refresh did not yield one. */
+  token: string | null;
+  /**
+   * true = the backend looked at the refresh cookie and definitively rejected
+   * it (invalid / revoked / missing) — the session is over and callers may
+   * terminate it. false = transient failure (network error, 429 rate limit,
+   * 5xx) — the cookie may still be alive, so the session must survive.
+   */
+  definitive: boolean;
+}
+
+let _refreshPromise: Promise<SilentRefreshResult> | null = null;
 // Per-document session restore (see restoreSession). Request paths await it
 // instead of firing a request with no token — those 401s are what used to
 // clear a healthy session.
@@ -98,9 +123,14 @@ let _sessionRestore: Promise<string | null> | null = null;
 // _silentRefresh that started before the session changed. Without this, a slow
 // refresh response arriving after re-login would overwrite the new token.
 let _sessionNonce = 0;
+// When the last restore attempt failed; retries are throttled so a burst of
+// queued requests cannot stampede the (rate-limited) refresh endpoint.
+const RESTORE_RETRY_THROTTLE_MS = 15_000;
+let _restoreFailedAt = 0;
 
-async function _silentRefresh(): Promise<string | null> {
-  // Deduplicate concurrent refresh attempts
+async function _silentRefresh(): Promise<SilentRefreshResult> {
+  // Deduplicate concurrent refresh attempts — one rotation per document at a
+  // time; everyone else awaits the same promise.
   if (_refreshPromise) return _refreshPromise;
 
   const nonce = _sessionNonce; // capture before the async fetch
@@ -115,7 +145,13 @@ async function _silentRefresh(): Promise<string | null> {
         credentials: "include",
       });
 
-      if (!res.ok) return null;
+      if (!res.ok) {
+        // 400/401/403 = the server evaluated the cookie and rejected it —
+        // definitively dead. 429/5xx = the endpoint could not evaluate the
+        // cookie right now (rate limit, restart) — transient.
+        const definitive = res.status === 400 || res.status === 401 || res.status === 403;
+        return { token: null, definitive };
+      }
 
       const json = await res.json();
       const data = json.data ?? json;
@@ -126,17 +162,31 @@ async function _silentRefresh(): Promise<string | null> {
       if (newAccessToken && _sessionNonce === nonce) {
         writeStoredAuth({ access_token: newAccessToken });
         if (data.user) _memoryAuth.user = data.user as Record<string, unknown>;
-        return newAccessToken;
+        return { token: newAccessToken, definitive: false };
       }
-      return null;
+      // A 2xx without a usable token (or superseded by a session change) is
+      // not a cookie rejection — never treat it as a definitive death.
+      return { token: null, definitive: false };
     } catch {
-      return null;
+      // Network failure / abort: the cookie was never evaluated — transient.
+      return { token: null, definitive: false };
     } finally {
       _refreshPromise = null;
     }
   })();
 
   return _refreshPromise;
+}
+
+/**
+ * Exchange the refresh cookie for a fresh access token — shared single-flight
+ * for every caller (401 recovery in ``apiRequest``, session restore, and the
+ * auth context's ``refreshAccessToken``). Two uncoordinated refresh calls
+ * rotate the cookie twice on the server and the loser gets 401, which used to
+ * log the user out mid-session.
+ */
+export function silentRefresh(): Promise<SilentRefreshResult> {
+  return _silentRefresh();
 }
 
 // ── 401 Handler ─────────────────────────────────────────────────
@@ -171,6 +221,9 @@ function _handle401() {
     const currentPath = window.location.pathname;
     if (!currentPath.startsWith("/auth/")) {
       // `reason` lets the login page explain why the user landed there.
+      // Intentional full-document navigation: the auth cookie is expired by
+      // the logout request above before the login page is loaded.
+      // eslint-disable-next-line @next/next/no-location-assign-relative-destination
       window.location.href =
         `/auth/login?redirect=${encodeURIComponent(currentPath)}&reason=session_expired`;
     }
@@ -231,12 +284,30 @@ async function fetchWithTimeout(url: string, options: RequestInit, timeoutMs: nu
 
 // ── Core API Functions ──────────────────────────────────────────
 
+/**
+ * One immediate retry for idempotent GETs whose transport answered 5xx.
+ *
+ * The Next.js dev rewrite proxy occasionally loses a keep-alive connection to
+ * uvicorn and answers the browser with HTTP 500 even though the backend is
+ * healthy (its own log never recorded a 5xx). Five alerts-panel widgets fire
+ * in parallel, so a single dropped socket used to reject the whole `Promise.all`
+ * and replace every widget with one generic server-error banner. React Query
+ * callers already retry 5xx once; these raw `apiGet` callers did not.
+ *
+ * Deliberately narrow: GET only (replaying a POST could double-write), 5xx or
+ * a bare network TypeError only (4xx means the request itself was rejected),
+ * and a single extra attempt (no loops/backoff). Timeouts and caller aborts
+ * keep their identity. A 404/error envelope still surfaces normally.
+ */
+const RETRYABLE_GET_STATUSES = new Set([500, 502, 503, 504]);
+
 async function apiRequest<T>(
   endpoint: string,
   init: RequestInit & { timeoutMs?: number },
   token?: string | null,
 ): Promise<T> {
   const headers: HeadersInit = { 'Content-Type': 'application/json', ...(init.headers as Record<string, string> | undefined) };
+  const isGet = !init.method || init.method.toUpperCase() === "GET";
   let authToken = token ?? getStoredAccessToken();
   // Auth endpoints never need a token; everything else may be reached on a
   // fresh document where the session is still being restored from the cookie.
@@ -255,19 +326,48 @@ async function apiRequest<T>(
    
   const { timeoutMs: _t, ...fetchInit } = init as RequestInit & { timeoutMs?: number };
 
-  let response = await fetchWithTimeout(`${API_BASE_URL}${endpoint}`, { ...fetchInit, headers }, timeoutMs);
-
-  // If the restore just failed there is no session to refresh — retrying the
-  // refresh would only burn a second rotation on a dead cookie.
-  if (response.status === 401 && !endpoint.includes('/auth/') && !(restoreAttempted && !authToken)) {
-    const newToken = await _silentRefresh();
-    if (newToken) {
-      (headers as Record<string, string>).Authorization = `Bearer ${newToken}`;
+  const canRetry = isGet && !endpoint.includes('/auth/');
+  let response: Response;
+  try {
+    response = await fetchWithTimeout(`${API_BASE_URL}${endpoint}`, { ...fetchInit, headers }, timeoutMs);
+  } catch (err) {
+    // A dropped proxy socket surfaces as TypeError ("Failed to fetch") with no
+    // status to inspect. Timeouts and caller cancellations keep their identity
+    // and are never replayed; only a bare network error on a GET is retried.
+    if (canRetry && err instanceof TypeError && !fetchInit.signal?.aborted) {
       response = await fetchWithTimeout(`${API_BASE_URL}${endpoint}`, { ...fetchInit, headers }, timeoutMs);
+    } else {
+      throw err;
     }
   }
 
-  if (response.status === 401) { _handle401(); }
+  // Transient proxy/backend hiccup: one immediate retry for read-only GETs.
+  // Must happen before the 401 branch so a rotated token (if any) is reused,
+  // and never for /auth/* (refresh/logout are not safe to replay).
+  if (canRetry && RETRYABLE_GET_STATUSES.has(response.status)) {
+    await response.arrayBuffer?.().catch(() => undefined); // release the socket
+    response = await fetchWithTimeout(`${API_BASE_URL}${endpoint}`, { ...fetchInit, headers }, timeoutMs);
+  }
+
+  // A 401 with a refreshable session: rotate once and retry. Only a
+  // *definitive* rejection terminates the session — a transient refresh
+  // failure (rate limit, network hiccup, backend restart) must not log the
+  // user out while the cookie is still alive. /auth/* endpoints and a request
+  // whose in-document restore just failed have no refreshable session here:
+  // the page-level auth guard owns that redirect, and firing _handle401 would
+  // expire a possibly-still-alive cookie after a transient restore failure.
+  if (response.status === 401 && !endpoint.includes('/auth/') && !(restoreAttempted && !authToken)) {
+    const refreshed = await _silentRefresh();
+    if (refreshed.token) {
+      (headers as Record<string, string>).Authorization = `Bearer ${refreshed.token}`;
+      response = await fetchWithTimeout(`${API_BASE_URL}${endpoint}`, { ...fetchInit, headers }, timeoutMs);
+      if (response.status === 401) _handle401(); // a freshly rotated token was also rejected
+    } else if (refreshed.definitive) {
+      _handle401();
+    }
+  } else if (response.status === 401) {
+    _handle401();
+  }
   if (!response.ok) {
     const errorText = await response.text();
     const message = `HTTP ${response.status}: ${errorText || response.statusText}`;
@@ -289,7 +389,7 @@ export async function apiGet<T>(endpoint: string, token?: string | null, signal?
 
 export async function apiPost<T>(
   endpoint: string,
-  data?: Record<string, unknown>,
+  data?: Record<string, unknown> | unknown[],
   token?: string | null,
   timeoutMs?: number
 ): Promise<T> {
@@ -348,7 +448,10 @@ export function storeAuth(data: { user: Record<string, unknown>; access_token: s
   setAccessToken(data.access_token);
   setAuthUser(data.user ?? _memoryAuth.user);
   _sessionTerminationStarted = false;
-  _sessionRestore = null;
+  // Serve the fresh token to any pending/later restore instead of letting it
+  // re-rotate the brand-new cookie (a needless second rotation that used to
+  // happen when a request fired between login and the next restore check).
+  _sessionRestore = Promise.resolve(data.access_token);
 }
 
 // ------ Array Extraction (اصلاح‌شده) ------------------------------------------------------------------------------------------------------

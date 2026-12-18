@@ -23,6 +23,7 @@ import contextlib
 import json
 import statistics
 import time
+from math import isfinite
 from typing import Any
 
 import jdatetime
@@ -35,6 +36,7 @@ from apps.api.error_handlers import safe_error_message
 from brsapi.constants import BRSAPI_ETF_SYMBOLS
 from brsapi.models.ime import ImeFundModel
 from brsapi.models.tsetmc import IntradayTradeModel, NavRecordModel, SymbolSnapshotModel
+from brsapi.nav_policy import fund_nav_symbol, fund_nav_symbols
 from brsapi.services.query_service import BrsApiQueryService
 from core.config import settings
 from core.currency import rial_to_toman_float
@@ -43,6 +45,7 @@ from core.time import utc_now_naive
 from models.fund import FundModel
 from schemas.common.responses import ApiResponse
 from services.fund_service import FundService
+from services.fund_taxonomy import infer_fund_type as _infer_fund_type
 
 logger = get_logger(__name__)
 router = APIRouter()
@@ -131,46 +134,6 @@ def get_fund_service(db_session: AsyncSession = Depends(get_db_session)) -> Fund
     return FundService(session=db_session)
 
 
-# ── Fund type inference (Persian names) ─────────────────────────────────────
-
-
-def _infer_fund_type(name: str | None, symbol: str | None = None) -> str:
-    """Infer fund type from its Persian name (rich taxonomy for the overview)."""
-    n = (name or "") + " " + (symbol or "")
-    # Order matters — most-specific keywords first.
-    if "نقره" in n:
-        return "نقره"
-    if any(k in n for k in ("طلا", "زر")):
-        return "طلا"
-    if "اهرم" in n:
-        return "اهرمی"
-    if "تضمین" in n:
-        return "تضمین سرمایه"
-    if any(k in n for k in ("درآمد", "ثابت", "بازده", "بانک", "اوراق")):
-        return "درآمد ثابت"
-    if any(k in n for k in ("املاک", "ملک")):
-        return "املاک"
-    if any(k in n for k in ("کالایی", "کالا")):
-        return "کالایی"
-    if any(k in n for k in ("فراصندوق", "فرا صندوق", "صندوق‌درصندوق")):
-        return "فراصندوق"
-    if "خصوصی" in n:
-        return "خصوصی"
-    if any(k in n for k in ("جسورانه", "خلاق", "خلق")):
-        return "جسورانه"
-    if any(k in n for k in ("شاخص", "هم‌وزن")):
-        return "سهامی شاخصی"
-    if any(k in n for k in ("سهام", "سهامی")):
-        return "سهامی عادی"
-    if any(k in n for k in ("مختلط", "متنوع")):
-        return "مختلط"
-    if "اختصاصی" in n:
-        return "اختصاصی"
-    if "بخشی" in n:
-        return "بخشی"
-    return "سهامی عادی"
-
-
 # ── Row → unified Fund dict ─────────────────────────────────────────────────
 
 
@@ -189,6 +152,14 @@ def _num(value: Any, digits: int | None = None) -> float | None:
     except (TypeError, ValueError):
         return None
     return round(num, digits) if digits is not None else num
+
+
+def _positive_nav(*values: Any) -> float | None:
+    for value in values:
+        number = _num(value)
+        if number is not None and number > 0 and isfinite(number):
+            return number
+    return None
 
 
 def _cnt(value: Any) -> int | None:
@@ -212,28 +183,28 @@ def _fund_extra(raw: str | dict | None) -> dict[str, Any]:
 
 def _ime_fund_to_dict(r: ImeFundModel) -> dict[str, Any]:
     """Convert a brsapi_ime_funds row to the unified Fund shape."""
-    nav = _num(r.price_close) or _num(r.price_last)
+    market_price = _num(r.price_close) or _num(r.price_last)
     prev = _num(r.price_yesterday)
     change_pct = _num(
         r.price_close_change_pct if r.price_close_change_pct is not None else r.price_last_change_pct, 2
     )
     change = _num(r.price_close_change if r.price_close_change is not None else r.price_last_change)
-    if change_pct is None and prev and nav:
-        change_pct = round((nav - prev) / prev * 100, 2)
-    if change is None and prev and nav:
-        change = round(nav - prev, 4)
+    if change_pct is None and prev and market_price:
+        change_pct = round((market_price - prev) / prev * 100, 2)
+    if change is None and prev and market_price:
+        change = round(market_price - prev, 4)
     return {
         "symbol": r.symbol,
         "name": r.name or r.symbol,
         "isin": r.isin or "",
         "fund_type": _infer_fund_type(r.name, r.symbol),
         "market": "ime",
-        "nav": nav,
-        # The IME table has no NAV column at all — this is a closing price wearing the NAV
-        # label until ``nav_records`` overrides it. Say so instead of letting the page decide.
-        "nav_source": "price_proxy" if nav else None,
-        "nav_change": change,
-        "nav_change_pct": change_pct,
+        "nav": None,
+        "nav_source": None,
+        "nav_change": None,
+        "nav_change_pct": None,
+        "price_change": change,
+        "price_change_pct": change_pct,
         "price_last": _num(r.price_last),
         "price_close": _num(r.price_close),
         "price_yesterday": _num(r.price_yesterday),
@@ -263,28 +234,28 @@ def _ime_fund_to_dict(r: ImeFundModel) -> dict[str, Any]:
 
 def _snapshot_to_dict(r: SymbolSnapshotModel) -> dict[str, Any]:
     """Convert a ``brsapi_symbol_snapshots`` row (latest TSE ETF snapshot) to the unified Fund shape."""
-    nav = _num(r.price_close) or _num(r.price_last)
+    market_price = _num(r.price_close) or _num(r.price_last)
     prev = _num(r.price_yesterday)
     change_pct = _num(
         r.price_close_change_pct if r.price_close_change_pct is not None else r.price_last_change_pct, 2
     )
     change = _num(r.price_close_change if r.price_close_change is not None else r.price_last_change)
-    if change_pct is None and prev and nav:
-        change_pct = round((nav - prev) / prev * 100, 2)
-    if change is None and prev and nav:
-        change = round(nav - prev, 4)
+    if change_pct is None and prev and market_price:
+        change_pct = round((market_price - prev) / prev * 100, 2)
+    if change is None and prev and market_price:
+        change = round(market_price - prev, 4)
     return {
         "symbol": r.symbol,
         "name": r.name or r.symbol,
         "isin": r.isin or "",
         "fund_type": _infer_fund_type(r.name, r.symbol),
         "market": "tse",
-        "nav": nav,
-        # Same as the IME rows: an ETF snapshot has no NAV column, so this is a traded price
-        # until a ``nav_records`` row replaces it and relabels the source.
-        "nav_source": "price_proxy" if nav else None,
-        "nav_change": change,
-        "nav_change_pct": change_pct,
+        "nav": None,
+        "nav_source": None,
+        "nav_change": None,
+        "nav_change_pct": None,
+        "price_change": change,
+        "price_change_pct": change_pct,
         "price_last": _num(r.price_last),
         "price_close": _num(r.price_close),
         "price_yesterday": _num(r.price_yesterday),
@@ -327,10 +298,10 @@ def _fund_model_to_dict(r: FundModel) -> dict[str, Any]:
         "isin": r.isin or "",
         "fund_type": r.fund_type or _infer_fund_type(r.name, r.symbol),
         "market": "tse",
-        "nav": _num(r.nav),
-        "nav_source": basis,
-        "nav_change": _num(r.nav_change),
-        "nav_change_pct": _num(r.nav_change_pct, 2),
+        "nav": _positive_nav(r.nav) if basis == "fund_nav" else None,
+        "nav_source": "fund_nav" if basis == "fund_nav" and _positive_nav(r.nav) is not None else None,
+        "nav_change": _num(r.nav_change) if basis == "fund_nav" and _positive_nav(r.nav) is not None else None,
+        "nav_change_pct": _num(r.nav_change_pct, 2) if basis == "fund_nav" and _positive_nav(r.nav) is not None else None,
         "price_last": _num(r.price_last),
         "price_close": _num(r.price_close),
         "price_yesterday": _num(r.price_yesterday),
@@ -352,7 +323,7 @@ def _fund_model_to_dict(r: FundModel) -> dict[str, Any]:
         "sell_legal_volume": _cnt(r.sell_legal_volume),
         "time": r.time or "",
         "data_source": r.data_source or "tsetmc",
-        "snapshot_date": r.snapshot_date or "",
+        "snapshot_date": r.snapshot_date or (r.gregorian_date.isoformat() if r.gregorian_date else ""),
         "updated_at": str(r.updated_at or r.created_at or ""),
     }
 
@@ -398,12 +369,7 @@ async def _load_merged_funds(session: AsyncSession) -> dict[str, dict[str, Any]]
     #    biggest source (~۴۷۰ صندوق بورس تهران) previously ignored by the API.
     try:
         etf_list = list(BRSAPI_ETF_SYMBOLS)
-        # Also pull any symbol that has a real NAV record — some fund symbols carry
-        # a different sector label and would otherwise never surface their NAV.
-        # nav_records unavailable — the plain ETF filter still applies
-        with contextlib.suppress(Exception):
-            nav_syms = (await session.execute(select(NavRecordModel.symbol).distinct())).scalars().all()
-            etf_list = list(dict.fromkeys([*etf_list, *[s for s in nav_syms if s]]))
+        # A historical NAV row is not evidence that its ticker is a fund.
         fund_sector = "صندوق سرمایه‌گذاری قابل معامله"
         snap_subq = (
             select(SymbolSnapshotModel.symbol, func.max(SymbolSnapshotModel.fetched_at).label("latest"))
@@ -427,7 +393,7 @@ async def _load_merged_funds(session: AsyncSession) -> dict[str, dict[str, Any]]
     #    record exists. Also recompute ``nav_change``/``nav_change_pct`` from the
     #    two most recent NAV points so the change reflects the real NAV move.
     try:
-        syms = list(merged.keys())
+        syms = await fund_nav_symbols(session, list(merged))
         if syms:
             rows = (
                 await session.execute(
@@ -443,7 +409,7 @@ async def _load_merged_funds(session: AsyncSession) -> dict[str, dict[str, Any]]
             for sym, d, nav_issue, nav_redemption in rows:
                 if not d:
                     continue
-                nav = nav_issue or nav_redemption or 0
+                nav = _positive_nav(nav_issue, nav_redemption)
                 if not nav:
                     continue
                 per_sym.setdefault(sym, []).append((str(d), float(nav)))
@@ -476,12 +442,10 @@ async def _load_merged_funds(session: AsyncSession) -> dict[str, dict[str, Any]]
 
 
 async def _load_nav_history(session: AsyncSession, symbol: str) -> list[dict[str, Any]]:
-    """NAV history for a fund.
+    """Genuine published NAV observations only, for confirmed fund symbols."""
+    if not await fund_nav_symbol(session, symbol):
+        return []
 
-    Sources (merged by date):
-      - ``brsapi_nav_records``   → NAV صدور/ابطال برای ETFها
-      - ``brsapi_ime_funds``     → اسنپ‌شات‌های روزانه قیمت صندوق‌های کالایی
-    """
     by_date: dict[str, dict[str, Any]] = {}
 
     try:
@@ -492,36 +456,12 @@ async def _load_nav_history(session: AsyncSession, symbol: str) -> list[dict[str
             d = r.date or ""
             if not d:
                 continue
-            nav = r.nav_issue or r.nav_redemption or 0
+            nav = _positive_nav(r.nav_issue, r.nav_redemption)
             if not nav:
                 continue
             by_date[d] = {"date": d, "nav": float(nav), "source": "nav_record"}
     except Exception as e:
         logger.debug("NAV records unavailable for %s: %s", symbol, e)
-
-    try:
-        # IME fund daily snapshots → one price_close per day
-        result = await session.execute(
-            select(
-                ImeFundModel.fetched_at,
-                func.max(ImeFundModel.price_close),
-            )
-            .where(
-                ImeFundModel.symbol == symbol,
-                ImeFundModel.price_close.is_not(None),
-                ImeFundModel.price_close > 0,
-            )
-            .group_by(ImeFundModel.fetched_at)
-            .order_by(ImeFundModel.fetched_at.asc())
-        )
-        for fetched_at, nav in result.all():
-            d = str(fetched_at)[:10] if fetched_at else ""
-            if not d or not nav:
-                continue
-            if d not in by_date:
-                by_date[d] = {"date": d, "nav": float(nav), "source": "ime_snapshot"}
-    except Exception as e:
-        logger.debug("IME fund NAV history unavailable for %s: %s", symbol, e)
 
     history = sorted(by_date.values(), key=lambda x: x["date"])
     # Cap at last 365 entries
@@ -1072,11 +1012,15 @@ async def get_funds_nav_history(
     که رکورد NAV ندارند، از اسنپ‌شات‌های روزانه ``brsapi_ime_funds`` استفاده
     می‌شود. خروجی: ``{"symbols": {نماد: [{date, nav, source}, ...]}}``
     """
-    sym_list = [s.strip() for s in symbols.split(",") if s.strip()][:200]
+    requested = list(dict.fromkeys(s.strip() for s in symbols.split(",") if s.strip()))[:200]
+    eligible = await fund_nav_symbols(session, requested) if requested else set()
+    sym_list = [symbol for symbol in requested if symbol in eligible]
+    status = {symbol: "missing" if symbol in eligible else "not_applicable" for symbol in requested}
     result: dict[str, list[dict[str, Any]]] = {}
     if not sym_list:
-        return {"symbols": result}
+        return {"symbols": result, "nav_status": status}
 
+    per_sym: dict[str, list[dict[str, Any]]] = {}
     try:
         rows = (
             await session.execute(
@@ -1090,43 +1034,15 @@ async def get_funds_nav_history(
                 .order_by(NavRecordModel.symbol, NavRecordModel.date.asc())
             )
         ).all()
-        per_sym: dict[str, list[dict[str, Any]]] = {}
         for sym, d, nav_issue, nav_redemption in rows:
             if not d:
                 continue
-            nav = nav_issue or nav_redemption or 0
+            nav = _positive_nav(nav_issue, nav_redemption)
             if not nav:
                 continue
             per_sym.setdefault(sym, []).append({"date": str(d), "nav": float(nav), "source": "nav_record"})
     except Exception as e:
         logger.debug("Bulk NAV records unavailable: %s", e)
-
-    # IME commodity-fund fallback: one price_close per fetched day.
-    try:
-        ime_rows = (
-            await session.execute(
-                select(
-                    ImeFundModel.symbol,
-                    ImeFundModel.fetched_at,
-                    func.max(ImeFundModel.price_close),
-                )
-                .where(
-                    ImeFundModel.symbol.in_(sym_list),
-                    ImeFundModel.price_close.is_not(None),
-                    ImeFundModel.price_close > 0,
-                )
-                .group_by(ImeFundModel.symbol, ImeFundModel.fetched_at)
-            )
-        ).all()
-        for sym, fetched_at, nav in ime_rows:
-            d = str(fetched_at)[:10] if fetched_at else ""
-            if not d or not nav:
-                continue
-            series = per_sym.setdefault(sym, [])
-            if all(p["date"] != d for p in series):
-                series.append({"date": d, "nav": float(nav), "source": "ime_snapshot"})
-    except Exception as e:
-        logger.debug("IME NAV history unavailable: %s", e)
 
     for sym, series in per_sym.items():
         # Deduplicate by date (keep one value per day) so intraday NAV updates
@@ -1139,7 +1055,8 @@ async def get_funds_nav_history(
                 by_date[p["date"]] = p
         ordered = sorted(by_date.values(), key=lambda p: p["date"])
         result[sym] = ordered[-limit:]
-    return {"symbols": result}
+    status.update({symbol: "available" for symbol, points in result.items() if points})
+    return {"symbols": result, "nav_status": status}
 
 
 @router.get("/intraday", summary="تیک‌های درون‌روز چند صندوق (از brsapi_intraday_trades)")
@@ -1531,9 +1448,11 @@ async def get_fund_nav(
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
     """تاریخچه NAV صندوق (صدور/ابطال + اسنپ‌شات‌های روزانه)."""
-    history = await _load_nav_history(session, symbol)
+    allowed = await fund_nav_symbol(session, symbol)
+    history = await _load_nav_history(session, symbol) if allowed else []
     return {
         "symbol": symbol,
+        "status": ("available" if history else "missing") if allowed else "not_applicable",
         "history": history,
         "points": len(history),
         "latest": history[-1] if history else None,
@@ -1552,9 +1471,14 @@ async def get_fund_nav_split(
     rule needs them separately, so this read-only endpoint exposes them.
     """
     try:
+        if not await fund_nav_symbol(session, symbol, raise_on_error=True):
+            return {"symbol": symbol, "status": "not_applicable", "found": False, "latest": None}
         result = await session.execute(
             select(NavRecordModel)
-            .where(NavRecordModel.symbol == symbol)
+            .where(
+                NavRecordModel.symbol == symbol,
+                (NavRecordModel.nav_issue > 0) | (NavRecordModel.nav_redemption > 0),
+            )
             .order_by(NavRecordModel.date.desc())
             .limit(1)
         )
@@ -1569,14 +1493,15 @@ async def get_fund_nav_split(
             },
         ) from exc
     if row is None:
-        return {"symbol": symbol, "found": False, "latest": None}
+        return {"symbol": symbol, "status": "missing", "found": False, "latest": None}
     return {
         "symbol": symbol,
         "found": True,
+        "status": "available",
         "latest": {
             "date": row.date,
-            "nav_issue": row.nav_issue,
-            "nav_redemption": row.nav_redemption,
+            "nav_issue": _positive_nav(row.nav_issue),
+            "nav_redemption": _positive_nav(row.nav_redemption),
         },
     }
 
@@ -1647,7 +1572,11 @@ async def sync_all_funds(
     }
 
 
-@router.post("/{symbol}/update", summary="به‌روزرسانی داده‌های یک صندوق از اسنپ‌شات‌های BrsApi")
+@router.post(
+    "/{symbol}/update",
+    summary="به‌روزرسانی داده‌های یک صندوق از اسنپ‌شات‌های BrsApi",
+    dependencies=[Depends(require_roles("admin"))],
+)
 async def update_fund_from_brsapi(
     symbol: str,
     fund_service: FundService = Depends(get_fund_service),

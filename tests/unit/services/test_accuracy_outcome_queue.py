@@ -14,6 +14,8 @@ Guards that:
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,7 +23,7 @@ from services.accuracy_outcome_queue import AccuracyOutcomeQueue, get_accuracy_o
 from services.signal_accuracy_tracker import SignalAccuracyTracker, SignalOutcome
 
 
-def _outcome(signal_id: str = "sig-1") -> SignalOutcome:
+def _outcome(signal_id: str = "sig-1", generated_at: datetime | None = None) -> SignalOutcome:
     return SignalOutcome(
         signal_id=signal_id,
         symbol="SYM",
@@ -43,10 +45,41 @@ def _outcome(signal_id: str = "sig-1") -> SignalOutcome:
         signal_confidence=0.7,
         ml_score=0.55,
         rule_score=0.6,
+        generated_at=generated_at,
     )
 
 
 class TestAccuracyOutcomeQueue:
+    async def test_flush_writes_original_generation_timestamp(self, monkeypatch) -> None:
+        generated_at = datetime(2026, 1, 15, 9, 0)
+        captured: dict[str, object] = {}
+
+        class FakeSession:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return None
+
+            async def execute(self, _statement, params):
+                captured.update(params)
+                return SimpleNamespace(rowcount=1)
+
+            async def commit(self):
+                return None
+
+        class FakeFactory:
+            def __call__(self):
+                return FakeSession()
+
+        monkeypatch.setattr("core.database.async_session_factory", FakeFactory())
+        queue = AccuracyOutcomeQueue()
+        queue.enqueue(_outcome(generated_at=generated_at))
+
+        assert await queue.flush() == 1
+        assert captured["generated_at"] == generated_at
+        assert captured["outcome_set_at"] != generated_at
+
     def test_enqueue_and_pending_count(self) -> None:
         queue = AccuracyOutcomeQueue()
         assert queue.enqueue(_outcome("a")) == 0
@@ -131,6 +164,26 @@ class TestAccuracyOutcomeQueue:
 
 
 class TestTrackerWiring:
+    async def test_evaluate_signal_preserves_generation_timestamp(self) -> None:
+        generated_at = datetime(2026, 1, 15, 9, 0, tzinfo=UTC)
+        tracker = SignalAccuracyTracker()
+
+        outcome = await tracker.evaluate_signal(
+            {
+                "id": "sig-with-lineage",
+                "symbol": "SYM",
+                "market": "option",
+                "source": "options-product-v1",
+                "direction": "buy",
+                "timeframe": "daily",
+                "generated_at": generated_at.isoformat(),
+            },
+            entry_price=100.0,
+            exit_price=102.0,
+        )
+
+        assert outcome.generated_at == generated_at.replace(tzinfo=None)
+
     async def test_record_outcome_enqueues_when_db_available(self, monkeypatch) -> None:
         fresh = AccuracyOutcomeQueue()
         monkeypatch.setattr("services.accuracy_outcome_queue.get_accuracy_outcome_queue", lambda: fresh)

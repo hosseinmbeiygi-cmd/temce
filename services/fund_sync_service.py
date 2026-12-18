@@ -34,6 +34,10 @@ MARKET_CLOSE = time(12, 30)  # 12:30 Tehran
 MAX_CONCURRENT = 5  # Max concurrent API calls to BrsApi (rate-limit safety)
 DELAY_BETWEEN_SYMBOLS = 1.5  # Seconds between each symbol to avoid rate-limit bursts
 
+# One cycle must fit inside the 15-minute cadence: 150 symbols × (fetch + the
+# 1.5s spacing) stays well under it while rotating through the whole table.
+MAX_SYMBOLS_PER_CYCLE = 150
+
 
 # â”€â”€ Data classes â”€â”€
 
@@ -106,7 +110,50 @@ class FundSyncService:
             ``SyncReport`` Ø¨Ø§ Ø¢Ù…Ø§Ø± Ú©Ø§Ù…Ù„.
         """
         async with self._lock:
-            return await self._sync_all(symbols or KNOWN_FUND_SYMBOLS, max_concurrent)
+            if symbols is None:
+                symbols = await self._symbols_due_for_sync()
+            return await self._sync_all(symbols, max_concurrent)
+
+    async def _symbols_due_for_sync(self) -> list[str]:
+        """Return the stalest funds that have a resolvable BrsApi symbol.
+
+        The static ``KNOWN_FUND_SYMBOLS`` catalog had drifted badly (47 of its
+        78 symbols no longer exist; only 31 live funds were being refreshed out
+        of the 633 in the table). Rotate through the platform's own fund table
+        instead — stalest first, capped per cycle — and require a symbol
+        snapshot so the enrichment lookup can actually resolve it.
+        """
+        session = getattr(self._fund_service, "_session", None)
+        if session is None:
+            return list(KNOWN_FUND_SYMBOLS)
+        try:
+            from core.database import text as sql_text
+
+            result = await session.execute(
+                sql_text(
+                    """
+                    SELECT f.symbol
+                      FROM funds f
+                     WHERE f.symbol IS NOT NULL AND f.symbol <> ''
+                       AND EXISTS (
+                           SELECT 1 FROM brsapi_symbol_snapshots s
+                            WHERE s.symbol = f.symbol
+                       )
+                     ORDER BY COALESCE(f.updated_at, f.created_at) ASC NULLS FIRST
+                     LIMIT :lim
+                    """
+                ),
+                {"lim": MAX_SYMBOLS_PER_CYCLE},
+            )
+            symbols = [str(row[0]) for row in result if row[0]]
+            if symbols:
+                return symbols
+        except Exception:  # noqa: BLE001 — fall back to the catalog on DB errors
+            logger.warning(
+                "Fund symbol rotation query failed; using the static catalog",
+                exc_info=True,
+            )
+        return list(KNOWN_FUND_SYMBOLS)
 
     async def sync_single_fund(self, symbol: str) -> SyncResult:
         """

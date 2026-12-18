@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import time
 from datetime import datetime
@@ -43,19 +42,18 @@ if str(_project_root) not in sys.path:
 
 from dotenv import load_dotenv
 
+from brsapi.legacy_guard import LegacyProviderDisabled, guarded_get, require_live_enabled
 from core.time import utc_now_naive
 
 load_dotenv()
 
 # ── constants ──
-BRSAPI_KEY = os.environ.get("BRSAPI_API_KEY", "")
 BRSAPI_BASE = "https://api.brsapi.ir/Market/Gold_Currency_Pro.php"
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     "Accept": "application/json, text/plain, */*",
 }
 OUTPUT_DIR = _project_root / "exchange_rate_data"
-OUTPUT_DIR.mkdir(exist_ok=True)
 
 # ── BrsApi currency symbols ──
 USD_SYMBOLS = ["USD", "usd", "دلار آمریکا", "Dollar"]
@@ -72,21 +70,27 @@ YAHOO_DXY = "DX-Y.NYB"  # US Dollar Index
 # ═══════════════════════════════════════════════════════════════
 
 
+def _brsapi_request(params: dict, *, timeout: float):
+    try:
+        response = guarded_get(BRSAPI_BASE, params=params, headers=HEADERS, timeout=timeout, allow_redirects=False)
+    except requests.RequestException as exc:
+        raise RuntimeError(f"BrsApi transport error: {type(exc).__name__}") from None
+    if response.status_code != 200:
+        raise RuntimeError(f"BrsApi returned HTTP {response.status_code}")
+    return response.json()
+
+
 def brsapi_get_currencies() -> list[dict]:
     """دریافت لیست ارزها از BrsApi."""
-    params = {"key": BRSAPI_KEY, "section": "currency"}
-    resp = requests.get(BRSAPI_BASE, params=params, headers=HEADERS, timeout=30)
-    resp.raise_for_status()
-    data = resp.json()
+    params = {"key": require_live_enabled().api_key, "section": "currency"}
+    data = _brsapi_request(params, timeout=30)
     return data.get("currency", [])
 
 
 def brsapi_get_gold_coins() -> list[dict]:
     """دریافت لیست سکه و طلا از BrsApi."""
-    params = {"key": BRSAPI_KEY, "section": "gold_coin"}
-    resp = requests.get(BRSAPI_BASE, params=params, headers=HEADERS, timeout=30)
-    resp.raise_for_status()
-    data = resp.json()
+    params = {"key": require_live_enabled().api_key, "section": "gold_coin"}
+    data = _brsapi_request(params, timeout=30)
     return data.get("gold_coin", [])
 
 
@@ -109,15 +113,13 @@ def brsapi_get_history(
     if date_end is None:
         date_end = utc_now_naive().strftime("%Y-%m-%d")
     params = {
-        "key": BRSAPI_KEY,
+        "key": require_live_enabled().api_key,
         "history": 2,
         "symbol": symbol,
         "date_start": date_start,
         "date_end": date_end,
     }
-    resp = requests.get(BRSAPI_BASE, params=params, headers=HEADERS, timeout=120)
-    resp.raise_for_status()
-    data = resp.json()
+    data = _brsapi_request(params, timeout=120)
     return data.get("history_daily") or data.get("result") or []
 
 
@@ -470,7 +472,7 @@ def main():
     global OUTPUT_DIR
     if args.output_dir:
         OUTPUT_DIR = Path(args.output_dir)
-        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
     print("=" * 70)
     print("  جمع‌آوری داده‌های نرخ ارز و متغیرهای کلان")
@@ -481,11 +483,14 @@ def main():
 
     start_time = time.time()
 
-    # ── Check API key ──
-    if not BRSAPI_KEY:
-        print("\n  ⚠ کلید BRSAPI_API_KEY تنظیم نشده!")
-        print("  لطفاً کلید را در فایل .env قرار دهید.")
-        print("  ادامه با داده‌های Yahoo Finance...\n")
+    only = args.only
+    use_brsapi = only in (None, "exchange", "gold", "all-currencies", "all-gold")
+    if use_brsapi:
+        try:
+            require_live_enabled()
+        except LegacyProviderDisabled as exc:
+            use_brsapi = False
+            print(f"  BrsApi skipped: {exc}")
 
     # ── Determine start date for Yahoo (Gregorian) ──
     # Rough conversion: start with Gregorian equivalent
@@ -499,9 +504,7 @@ def main():
     scoin_data = []
     macro_data = []
 
-    only = args.only
-
-    if only in (None, "exchange", "gold"):
+    if use_brsapi and only in (None, "exchange", "gold"):
         usd_data = fetch_usd_history(args.start)
         scoin_data = fetch_scoin_history(args.start)
         time.sleep(0.5)
@@ -518,12 +521,12 @@ def main():
         dxy_data = fetch_dollar_index(yahoo_start)
         time.sleep(0.5)
 
-    if only in (None, "all-currencies"):
+    if use_brsapi and only in (None, "all-currencies"):
         currencies = fetch_all_currencies_snapshot()
         if currencies:
             save_data(currencies, "all_currencies_snapshot", args.format)
 
-    if only in (None, "all-gold"):
+    if use_brsapi and only in (None, "all-gold"):
         gold_items = fetch_all_gold_snapshot()
         if gold_items:
             save_data(gold_items, "all_gold_snapshot", args.format)

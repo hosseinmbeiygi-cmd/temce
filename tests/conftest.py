@@ -28,6 +28,8 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from tests._database_guard import validate_isolated_test_database_url
+
 # ── UTF-8 reconfigure (Windows compat) ──────────────────────────
 # On Windows the default console encoding (cp1252) cannot handle Persian text or
 # emojis printed by some tests. Reconfigure stdout/stderr to UTF-8 so that
@@ -164,31 +166,31 @@ def validate_gold_test_db_url(
 
 
 _DB_AVAILABLE: bool | None = None  # lazy cache, set once per session
+_DB_GATE_ERROR: str | None = None
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Auto-skip ``@pytest.mark.needs_db`` tests when PostgreSQL is unreachable.
-
-    The connectivity check runs **at most once** per session; the result
-    is cached on ``config`` so that the same engine / ``asyncio.run``
-    call is not repeated for every collected item.
-    """
-    global _DB_AVAILABLE  # noqa: PLW0603  — module-level cache is intentional
+    """Skip DB tests unless the target is an explicitly isolated PostgreSQL DB."""
+    global _DB_AVAILABLE, _DB_GATE_ERROR  # noqa: PLW0603 — session cache is intentional
 
     if _DB_AVAILABLE is None:
-        _DB_AVAILABLE = _is_postgres_reachable()
+        gate = validate_isolated_test_database_url(_db_url(), environ=os.environ)
+        if gate is not True:
+            _DB_GATE_ERROR = gate
+            _DB_AVAILABLE = False
+        else:
+            _DB_AVAILABLE = _is_postgres_reachable()
 
     if _DB_AVAILABLE:
         return  # no need to skip anything
 
     for item in items:
         if item.get_closest_marker("needs_db"):
+            reason = _DB_GATE_ERROR or (
+                "PostgreSQL is not reachable at the configured isolated test database"
+            )
             item.add_marker(
                 pytest.mark.skip(
-                    reason=(
-                        "PostgreSQL is not reachable at "
-                        f"{_db_url().split('@')[-1] if '@' in _db_url() else _db_url()}; "
-                        "skipping test that requires a database"
-                    )
+                    reason=f"{reason}; skipping test that requires an isolated database"
                 )
             )

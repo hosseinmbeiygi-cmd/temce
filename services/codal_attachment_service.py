@@ -11,10 +11,11 @@ storage with metadata in the database.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import mimetypes
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -26,6 +27,7 @@ from core.exceptions import NotFoundError
 from core.logging import get_logger
 from core.paths import data_path, safe_resolve
 from core.result import Result
+from core.time import utc_now_naive
 
 logger = get_logger(__name__)
 
@@ -50,6 +52,19 @@ def _file_chunk_iterator(path: Path, chunk_size: int = DEFAULT_CHUNK_SIZE) -> It
                 yield chunk
 
     return _iter()
+
+
+def _attachment_from_row(row: Any) -> CodalAttachmentModel:
+    """Build the ORM object from a raw ``RETURNING *`` row.
+
+    The table carries audit columns added by migration (``gregorian_date``,
+    ``shamsi_date``) that the model deliberately does not map. Passing the raw
+    dict straight to the declarative constructor raised
+    ``TypeError: 'gregorian_date' is an invalid keyword argument`` and failed
+    every claim/download cycle. Keep only mapped attributes.
+    """
+    allowed = {attr.key for attr in CodalAttachmentModel.__mapper__.column_attrs}
+    return CodalAttachmentModel(**{k: v for k, v in dict(row).items() if k in allowed})
 
 
 def _async_file_chunk_iterator(path: Path, chunk_size: int = DEFAULT_CHUNK_SIZE) -> AsyncIterator[bytes]:
@@ -117,6 +132,11 @@ class CodalAttachmentDownloadService:
         self._http_client: httpx.AsyncClient | None = None
         self._s3_storage: Any | None = None
         self._semaphore = asyncio.Semaphore(concurrency)
+        # Set by download_all_pending when the provider looks unreachable; the
+        # remaining queued downloads then short-circuit instead of each waiting
+        # out its own 60s timeout (excel.codal.ir handshakes time out here).
+        self._abort_event: asyncio.Event | None = None
+        self._abort_after_consecutive_failures = 12
         bind = getattr(session, "bind", None)
         if isinstance(bind, AsyncEngine):
             self._session_factory: async_sessionmaker[AsyncSession] | None = async_sessionmaker(
@@ -131,7 +151,7 @@ class CodalAttachmentDownloadService:
         if self._http_client is None:
             self._http_client = httpx.AsyncClient(
                 timeout=self.timeout,
-                follow_redirects=True,
+                follow_redirects=False,
                 headers={
                     "User-Agent": (
                         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -173,8 +193,30 @@ class CodalAttachmentDownloadService:
         summary.total = len(pending)
         logger.info("Downloading %d Codal attachments (storage=%s)", len(pending), self.storage_type)
 
-        tasks = [self._download_one(row) for row in pending]
-        results = await asyncio.gather(*tasks)
+        abort = asyncio.Event()
+        self._abort_event = abort
+        failure_streak = 0
+
+        async def _guarded(row: CodalAttachmentModel) -> bool | None:
+            nonlocal failure_streak
+            result = await self._download_one(row)
+            if result is True:
+                failure_streak = 0
+            elif result is False:
+                failure_streak += 1
+                if failure_streak >= self._abort_after_consecutive_failures and not abort.is_set():
+                    logger.warning(
+                        "Codal attachment downloads aborted after %d consecutive failures — "
+                        "provider looks unreachable; remaining rows stay pending for the next run",
+                        failure_streak,
+                    )
+                    abort.set()
+            return result
+
+        try:
+            results = await asyncio.gather(*[_guarded(row) for row in pending])
+        finally:
+            self._abort_event = None
 
         for row, result in zip(pending, results, strict=True):
             if result is True:
@@ -296,7 +338,7 @@ class CodalAttachmentDownloadService:
         )
         try:
             result = await self.session.execute(lock_sql, {"limit": limit})
-            rows = [CodalAttachmentModel(**dict(r)) for r in result.mappings()]
+            rows = [_attachment_from_row(r) for r in result.mappings()]
             await self.session.commit()
             return rows
         except SQLAlchemyError as exc:
@@ -317,7 +359,7 @@ class CodalAttachmentDownloadService:
                 """
             )
             result = await self.session.execute(update_sql, {"limit": limit})
-            rows = [CodalAttachmentModel(**dict(r)) for r in result.mappings()]
+            rows = [_attachment_from_row(r) for r in result.mappings()]
             await self.session.commit()
             return rows
 
@@ -329,6 +371,10 @@ class CodalAttachmentDownloadService:
             return False
 
         async with self._semaphore:
+            if self._abort_event is not None and self._abort_event.is_set():
+                # The batch already gave up on this provider; leave the row
+                # pending for the next run instead of burning another timeout.
+                return None
             session_context = None
             session = self.session
             if self._session_factory is not None:
@@ -365,7 +411,7 @@ class CodalAttachmentDownloadService:
                 row.file_size = len(content)
                 row.mime_type = mime
                 row.storage_path = storage_path
-                row.downloaded_at = datetime.now(UTC)
+                row.downloaded_at = utc_now_naive()
                 if self.storage_type == "database":
                     row.content = content
                 await session.commit()
@@ -430,7 +476,7 @@ class CodalAttachmentDownloadService:
         if self.storage_type == "database":
             return None
 
-        key = self._make_key(row, mime)
+        key = self._make_key(row, mime, content)
         if self.storage_type == "local":
             await self._write_local(key, content)
             return key
@@ -445,8 +491,16 @@ class CodalAttachmentDownloadService:
 
         raise ValueError(f"Unsupported storage_type: {self.storage_type}")
 
-    def _make_key(self, row: CodalAttachmentModel, mime: str) -> str:
+    def _make_key(self, row: CodalAttachmentModel, mime: str, content: bytes | None = None) -> str:
         ext = self._extension_for(row.attachment_type, mime)
+        if content is not None:
+            prefix = content[:128].lstrip().lower()
+            if prefix.startswith((b"<html", b"<!doctype html")):
+                ext = ".html"
+            elif prefix.startswith(b"%pdf-"):
+                ext = ".pdf"
+            digest = hashlib.sha256(content).hexdigest()
+            return f"codal/archive_v2/{int(row.announcement_id)}/{digest}{ext}"
         symbol = (row.symbol or "unknown").replace("/", "_")
         code = (row.code or str(row.announcement_id)).replace("/", "_")
         return f"codal/{symbol}/{code}_{row.attachment_type}{ext}"
@@ -455,7 +509,12 @@ class CodalAttachmentDownloadService:
         base = data_path("codal_attachments")
         path = safe_resolve(base, key)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(content)
+        try:
+            with path.open("xb") as file:
+                file.write(content)
+        except FileExistsError:
+            if await asyncio.to_thread(path.read_bytes) != content:
+                raise RuntimeError("Stored archive key has different bytes; refusing to overwrite")
         return path
 
     @staticmethod
@@ -482,15 +541,10 @@ class CodalAttachmentDownloadService:
 
     @staticmethod
     def _normalize_url(url: str) -> str:
-        """Return an absolute URL, handling relative Codal links."""
-        url = url.strip()
-        if not url:
-            return ""
-        if url.startswith("http://") or url.startswith("https://"):
-            return url
-        if url.startswith("/"):
-            return f"https://api.brsapi.ir{url}"
-        return f"https://{url}"
+        """Resolve trusted official Codal URLs only."""
+        from services.codal_symbol_analysis import official_url
+
+        return official_url(url) or ""
 
     async def get_attachment_content(self, row: CodalAttachmentModel) -> bytes:
         """Return the attachment bytes, reading from the configured backend."""
@@ -503,6 +557,8 @@ class CodalAttachmentDownloadService:
                 return b""
             base = data_path("codal_attachments")
             path = safe_resolve(base, row.storage_path)
+            if row.file_size is not None and path.stat().st_size != row.file_size:
+                raise NotFoundError(entity="CodalAttachment bytes do not match stored length", identifier=row.storage_path)
             return path.read_bytes()
 
         if storage_type == "s3":
@@ -577,6 +633,8 @@ class CodalAttachmentDownloadService:
                     entity="CodalAttachment file",
                     identifier=row.storage_path,
                 )
+            if row.file_size is not None and path.stat().st_size != row.file_size:
+                raise NotFoundError(entity="CodalAttachment bytes do not match stored length", identifier=row.storage_path)
             return _async_file_chunk_iterator(path)
 
         if storage_type == "s3":

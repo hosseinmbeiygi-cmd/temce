@@ -1,8 +1,8 @@
 """Resumable full-archive Codal backfill that respects BrsApi quota.
 
-BrsApi quota (AIO package):
-    - max 500 requests per 5-minute window
-    - max 10,000 requests per calendar day (Tehran time)
+BrsApi quota (current free-tier safety policy):
+    - max 300 requests per 5-minute window
+    - max 1,500 requests per calendar day (Tehran time)
 
 The RateLimiter (brsapi/rate_limiter.py) enforces BOTH limits globally for
 every request that goes through BrsApiClient.fetch(). When the daily quota is
@@ -83,7 +83,7 @@ async def main() -> None:
     svc = BrsApiSyncService(client=client)
 
     # sync_codal(start_page=..., backfill=True) walks page-by-page; the client
-    # RateLimiter enforces the 500/5min + 10k/day quota (blocking on exhaustion).
+    # The shared client RateLimiter enforces the 300/5min + 1,500/day policy.
     # on_page_processed persists a checkpoint after every page so a crash/reboot
     # resumes from the last processed page instead of page 1.
     async with db.async_session_factory() as session:

@@ -7,13 +7,21 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1
 
 COPY requirements.lock ./
-RUN pip install --no-cache-dir --no-deps -r requirements.lock
+RUN for attempt in 1 2 3; do \
+      python -m pip install --no-cache-dir --retries 10 --timeout 120 --no-deps -r requirements.lock && exit 0; \
+      echo "pip install attempt ${attempt} failed; retrying"; \
+      sleep $((attempt * 5)); \
+    done; \
+    exit 1
 
 RUN addgroup --system app && adduser --system --ingroup app --home /app --disabled-password app
 
 COPY pyproject.toml alembic.ini ./
 COPY json/*.json ./json/
 COPY apps/ ./apps/
+# apps/ and services/ import product_platform at module scope; it was missing from
+# this image too.
+COPY product_platform/ ./product_platform/
 COPY backtesting/ ./backtesting/
 COPY brsapi/ ./brsapi/
 COPY config/ ./config/

@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import DateTime, Float, String, Text
+from sqlalchemy import DateTime, Float, Index, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from models.base import Base, TimestampMixin
@@ -20,3 +20,5 @@ class JobRunModel(TimestampMixin, Base):
     result: Mapped[str | None] = mapped_column(Text)
     params: Mapped[str | None] = mapped_column(Text)
     triggered_by: Mapped[str | None] = mapped_column(String(50), server_default="scheduler")
+    owner_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)

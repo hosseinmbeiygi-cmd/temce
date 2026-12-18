@@ -244,6 +244,10 @@ class FundDiscoveryService:
         fund_type = record.get("fund_type_hint") or record.get("fund_type") or "سهامی"
         name = record.get("name") or symbol
         is_etf = market == "tse"
+        # The canonical link is provider-backed and exact.  A ticker match is
+        # intentionally not sufficient because the mixed type-1 universe can
+        # reuse/alter labels across instruments.
+        instrument_id = matches.get("instrument_id")
 
         if decision.action == "new" and not decision.fund_id:
             fund_id = derive_fund_id(
@@ -256,13 +260,14 @@ class FundDiscoveryService:
                     text(
                         """
                         INSERT INTO funds
-                            (id, symbol, name, isin, national_id, fund_type, manager_name,
+                            (id, instrument_id, symbol, name, isin, national_id, fund_type, manager_name,
                              custodian_name, is_etf, trading_status, discovered_at,
                              last_synced_at, created_at, updated_at)
                         VALUES
-                            (:id, :sym, :name, :isin, :nid, :ftype, :mgr, :cst,
+                            (:id, :instrument_id, :sym, :name, :isin, :nid, :ftype, :mgr, :cst,
                              :etf, 'active', :now, :now, :now, :now)
                         ON CONFLICT (symbol) DO UPDATE SET
+                            instrument_id = COALESCE(EXCLUDED.instrument_id, funds.instrument_id),
                             name = EXCLUDED.name,
                             last_synced_at = EXCLUDED.last_synced_at,
                             updated_at = EXCLUDED.updated_at
@@ -271,6 +276,7 @@ class FundDiscoveryService:
                     ),
                     {
                         "id": fund_id,
+                        "instrument_id": instrument_id,
                         "sym": symbol,
                         "name": name,
                         "isin": normalize_isin(isin),
@@ -313,6 +319,7 @@ class FundDiscoveryService:
                     text(
                         """
                         UPDATE funds SET symbol = :sym, name = :name,
+                            instrument_id = COALESCE(:instrument_id, instrument_id),
                             isin = COALESCE(:isin, isin), national_id = COALESCE(:nid, national_id),
                             fund_type = COALESCE(NULLIF(:ftype, ''), fund_type),
                             is_etf = :etf, last_synced_at = :now, updated_at = :now
@@ -321,6 +328,7 @@ class FundDiscoveryService:
                     ),
                     {
                         "sym": symbol,
+                        "instrument_id": instrument_id,
                         "name": name,
                         "isin": normalize_isin(isin),
                         "nid": national_id,
@@ -335,6 +343,7 @@ class FundDiscoveryService:
                     text(
                         """
                         UPDATE funds SET
+                            instrument_id = COALESCE(:instrument_id, instrument_id),
                             name = :name,
                             isin = COALESCE(:isin, isin),
                             national_id = COALESCE(:nid, national_id),
@@ -347,6 +356,7 @@ class FundDiscoveryService:
                     ),
                     {
                         "name": name,
+                        "instrument_id": instrument_id,
                         "isin": normalize_isin(isin),
                         "nid": national_id,
                         "ftype": fund_type,
@@ -452,9 +462,31 @@ class FundDiscoveryService:
                 logger.debug("detection source unavailable (%s): %s", sql.split()[0], exc)
                 return set()
 
+        from brsapi.nav_policy import fund_nav_symbols
+
+        nav_symbols = await _set("""
+            SELECT DISTINCT symbol FROM brsapi_nav_records
+            WHERE date IS NOT NULL AND (nav_issue > 0 AND nav_issue <= 500000000
+                   OR nav_redemption > 0 AND nav_redemption <= 500000000)
+              AND (nav_issue IS NULL OR nav_issue > 0 AND nav_issue <= 500000000)
+              AND (nav_redemption IS NULL OR nav_redemption > 0 AND nav_redemption <= 500000000)
+        """)
+        nav_funds = await _set("""
+            SELECT DISTINCT fund_id FROM fund_nav_history
+            WHERE (nav_issue > 0 AND nav_issue <= 500000000
+                   OR nav_redemption > 0 AND nav_redemption <= 500000000
+                   OR nav_statistical > 0 AND nav_statistical <= 500000000)
+        """)
+        try:
+            async with self.session.begin_nested():
+                eligible = await fund_nav_symbols(
+                    self.session, nav_symbols | {fid.split(":", 1)[-1] for fid in nav_funds}
+                )
+        except SQLAlchemyError:
+            eligible = set()
         return {
-            "nav_symbols": await _set("SELECT DISTINCT symbol FROM brsapi_nav_records"),
-            "nav_funds": await _set("SELECT DISTINCT fund_id FROM fund_nav_history"),
+            "nav_symbols": nav_symbols & eligible,
+            "nav_funds": {fid for fid in nav_funds if fid.split(":", 1)[-1] in eligible},
             "quote_symbols": await _set("SELECT DISTINCT symbol FROM brsapi_symbol_snapshots"),
             "quote_funds": await _set("SELECT DISTINCT fund_id FROM fund_market_quotes_cache"),
             "codal_symbols": await _set("SELECT DISTINCT symbol FROM brsapi_codal_announcements"),
@@ -481,7 +513,7 @@ class FundDiscoveryService:
     async def compute_coverage(self, *, limit: int = 500, include_missing: bool = True) -> list[dict[str, Any]]:
         """KPIهای پوشش هر صندوق از نمای ``fund_universe`` (بدون محاسبه سنگین)."""
         cutoff = date.today() - timedelta(days=NAV_WINDOW_DAYS)
-        nav_counts: dict[str, int] = {}
+        nav_counts: dict[str, tuple[int, int, date | None]] = {}
         try:
             # SAVEPOINT: شکست این کوئری اختیاری نباید تراکنش را آلوده کند
             async with self.session.begin_nested():
@@ -489,15 +521,19 @@ class FundDiscoveryService:
                     await self.session.execute(
                         text(
                             """
-                            SELECT fund_id, COUNT(*) FROM fund_nav_history
-                            WHERE nav_date >= :cutoff
+                            SELECT fund_id, COUNT(*),
+                                   COUNT(*) FILTER (WHERE nav_date >= :cutoff), MAX(nav_date)
+                            FROM fund_nav_history
+                            WHERE (nav_issue > 0 AND nav_issue <= 500000000
+                                   OR nav_redemption > 0 AND nav_redemption <= 500000000
+                                   OR nav_statistical > 0 AND nav_statistical <= 500000000)
                             GROUP BY fund_id
                             """
                         ),
                         {"cutoff": cutoff},
                     )
                 ).fetchall()
-                nav_counts = {r[0]: int(r[1]) for r in rows}
+                nav_counts = {r[0]: (int(r[1]), int(r[2]), r[3]) for r in rows}
         except (SQLAlchemyError, ValueError, TypeError, KeyError) as exc:
             logger.debug("fund NAV coverage query failed: %s", exc)
             nav_counts = {}
@@ -536,13 +572,21 @@ class FundDiscoveryService:
             )
         ).fetchall()
 
+        from brsapi.nav_policy import fund_nav_symbols
+
+        try:
+            async with self.session.begin_nested():
+                eligible = await fund_nav_symbols(self.session, [r[1] for r in universe if r[1]])
+        except SQLAlchemyError:
+            eligible = set()
         today = date.today()
         out: list[dict[str, Any]] = []
         for r in universe:
             fund_id, symbol, name, ftype, tstatus = r[0], r[1], r[2], r[3], r[4]
-            is_etf, has_nav, has_portfolio, has_quotes, has_codal = r[5], r[6], r[7], r[8], r[9]
-            aliases, nav_points, last_nav, last_port = r[10], r[11], r[12], r[13]
-            window_points = nav_counts.get(fund_id, 0)
+            is_etf, has_portfolio, has_quotes, has_codal = r[5], r[7], r[8], r[9]
+            aliases, last_port = r[10], r[13]
+            applicable = symbol in eligible
+            nav_points, window_points, last_nav = nav_counts.get(fund_id, (0, 0, None)) if applicable else (0, 0, None)
             nav_cov = min(100.0, window_points / max(1.0, NAV_WINDOW_DAYS * 0.7) * 100.0)
             qage = quote_ages.get(fund_id)
             status = coverage_status(nav_cov, bool(has_portfolio), qage)
@@ -556,7 +600,9 @@ class FundDiscoveryService:
                     "fund_type": ftype,
                     "trading_status": tstatus,
                     "is_etf": bool(is_etf),
-                    "has_nav": bool(has_nav),
+                    "has_nav": nav_points > 0,
+                    "nav_applicable": applicable,
+                    "nav_status": "available" if nav_points else ("missing" if applicable else "not_applicable"),
                     "has_portfolio": bool(has_portfolio),
                     "has_market_quotes": bool(has_quotes),
                     "has_codal_reports": bool(has_codal),

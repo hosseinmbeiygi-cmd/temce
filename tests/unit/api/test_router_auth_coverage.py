@@ -147,3 +147,140 @@ def test_precompute_websocket_refuses_a_tokenless_handshake(app) -> None:
         pass
 
     assert denied.value.code == 1008
+
+
+def test_precompute_start_requires_admin_on_adapter_route(app, monkeypatch) -> None:
+    """The adapter must preserve the canonical admin-only worker boundary."""
+    from fastapi.testclient import TestClient
+
+    from apps.api.endpoints import precompute as precompute_endpoint
+    from core.security.tokens import create_access_token
+    from schemas.common.responses import ApiResponse
+
+    async def fake_start() -> ApiResponse[dict[str, object]]:
+        return ApiResponse(success=True, data={"stub": True})
+
+    monkeypatch.setattr(precompute_endpoint, "start_precompute_canonical", fake_start)
+    token = create_access_token({"sub": "regular-user", "roles": ["user"], "type": "access"})
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/precompute/start",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    assert response.status_code == 403, response.text
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/v1/funds/v2/nav/tse:%D8%A2%DA%AF%D8%A7%D8%B3/latest",
+        "/api/v1/funds/v2/ledger/tse:%D8%A2%DA%AF%D8%A7%D8%B3/trial-balance",
+        "/api/v1/funds/v2/compliance/tse:%D8%A2%DA%AF%D8%A7%D8%B3/aml/alerts",
+    ],
+)
+def test_fund_operator_surfaces_require_admin_on_app_mount(app, path) -> None:
+    """Operational fund v2 surfaces must not expose global data to users."""
+    from fastapi.testclient import TestClient
+
+    from core.security.tokens import create_access_token
+
+    token = create_access_token({"sub": "regular-user", "roles": ["user"], "type": "access"})
+    with TestClient(app) as client:
+        response = client.get(path, headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 403, response.text
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/api/v1/funds/v2/monitoring"),
+        ("POST", "/api/v1/funds/v2/discover"),
+        ("GET", "/api/v1/funds/v2/quarantine"),
+        ("POST", "/api/v1/funds/v2/quarantine/1/review"),
+    ],
+)
+def test_fund_data_operations_require_admin_on_app_mount(app, method, path) -> None:
+    """Fund discovery/quality operations must not be user-accessible."""
+    from fastapi.testclient import TestClient
+
+    from core.security.tokens import create_access_token
+
+    token = create_access_token({"sub": "regular-user", "roles": ["user"], "type": "access"})
+    with TestClient(app) as client:
+        response = client.request(
+            method,
+            path,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    assert response.status_code == 403, response.text
+
+
+def test_signal_insights_retrain_requires_admin_on_app_mount(app, monkeypatch) -> None:
+    """Global model retraining must not be available to analyst-only tokens."""
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from core.security.tokens import create_access_token
+    from services import auto_retrain_pipeline
+
+    class _FakePipeline:
+        async def retrain_all_markets(self, *, force: bool = False):
+            return SimpleNamespace(success=True, value=[])
+
+    monkeypatch.setattr(auto_retrain_pipeline, "AutoRetrainPipeline", _FakePipeline)
+    token = create_access_token({"sub": "analyst-user", "roles": ["analyst"], "type": "access"})
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/signal-insights/retrain",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    assert response.status_code == 403, response.text
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/api/v1/ingestion/status"),
+        ("POST", "/api/v1/ingestion/brsapi/sync"),
+        ("POST", "/api/v1/ingestion/codal/sync"),
+        ("GET", "/api/v1/ingestion/dead-letter/summary"),
+    ],
+)
+def test_ingestion_operations_require_admin_on_app_mount(app, monkeypatch, method, path) -> None:
+    """Ingestion and operational dead-letter controls must be admin-only."""
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from apps.api.endpoints import ingestion as ingestion_endpoint
+    from core.security.tokens import create_access_token
+
+    class _FakeIngestionService:
+        async def status(self):
+            return {}
+
+        async def ingest_brsapi(self, symbols=None):
+            return SimpleNamespace(success=True, symbols=symbols)
+
+        async def ingest_codal(self, days=1):
+            return SimpleNamespace(success=True, days=days)
+
+    monkeypatch.setattr(ingestion_endpoint, "get_ingestion_service", lambda: _FakeIngestionService())
+    monkeypatch.setattr("core.cache.get_cache", lambda: SimpleNamespace(client=None))
+    token = create_access_token({"sub": "regular-user", "roles": ["user"], "type": "access"})
+
+    with TestClient(app) as client:
+        response = client.request(
+            method,
+            path,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    assert response.status_code == 403, response.text

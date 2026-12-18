@@ -29,7 +29,9 @@ vi.mock("@/lib/api", () => ({
 }));
 
 import {
+  useGlobalMarkets,
   useIndices,
+  useMarketOverview,
   useNewsItems,
   useQuoteCards,
   useTopStocks,
@@ -45,6 +47,21 @@ beforeEach(() => {
 });
 
 describe("useMarketData — no silent mock fallback contract", () => {
+  it("loads breadth from the overview without fetching the aggregate dashboard", async () => {
+    const dataAsOf = "2026-10-28T09:00:00Z";
+    apiGetMock.mockResolvedValue({ success: true, data: { gainers: 7 }, data_as_of: dataAsOf });
+    renderHook(() => useMarketOverview());
+    expect(await lastQueryOpts.queryFn?.()).toMatchObject({ value: { breadth: { up: 7 } }, dataAsOf });
+    expect(apiGetMock).toHaveBeenCalledWith("/market/overview");
+  });
+
+  it("requests current commodity quotes for the global markets card", async () => {
+    apiGetMock.mockResolvedValue({ success: true, data: [] });
+    renderHook(() => useGlobalMarkets());
+    await lastQueryOpts.queryFn?.();
+    expect(apiGetMock).toHaveBeenCalledWith("/brsapi/commodities?latest_only=true");
+  });
+
   it("useIndices: empty feed → empty data + isLive=false (no INDICES mock leak)", () => {
     queryState = { data: { rows: [], dataAsOf: null }, isError: false, isLoading: false };
     const { result } = renderHook(() => useIndices());

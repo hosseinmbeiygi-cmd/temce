@@ -37,6 +37,7 @@ class OptionContractModel(TimestampMixin, Base):
     __tablename__ = "option_contracts"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbol: Mapped[str] = mapped_column(String(50), unique=True, index=True)
     underlying_symbol: Mapped[str] = mapped_column(String(50), index=True)
     underlying_isin: Mapped[str | None] = mapped_column(String(20))
@@ -63,6 +64,7 @@ class OptionSnapshotModel(TimestampMixin, Base):
     __tablename__ = "option_snapshots"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     contract_id: Mapped[int] = mapped_column(ForeignKey("option_contracts.id"), index=True)
     date: Mapped[date] = mapped_column(Date, index=True)
     open_price: Mapped[float] = mapped_column(Float, default=0)
@@ -98,6 +100,7 @@ class OptionTradeModel(TimestampMixin, Base):
     __tablename__ = "option_trades"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     contract_id: Mapped[int] = mapped_column(ForeignKey("option_contracts.id"), index=True)
     date: Mapped[date] = mapped_column(Date, index=True)
     time: Mapped[str | None] = mapped_column(String(10))
@@ -114,6 +117,7 @@ class OpenInterestHistoryModel(Base):
     __tablename__ = "open_interest_history"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     contract_id: Mapped[int] = mapped_column(ForeignKey("option_contracts.id"), index=True)
     date: Mapped[date] = mapped_column(Date, index=True)
     open_interest: Mapped[int] = mapped_column(Integer)
@@ -130,6 +134,7 @@ class VolatilitySurfaceModel(Base):
     __tablename__ = "volatility_surface"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     underlying_symbol: Mapped[str] = mapped_column(String(50), index=True)
     date: Mapped[date] = mapped_column(Date, index=True)
     strike: Mapped[float] = mapped_column(Float)
@@ -150,6 +155,7 @@ class CorporateActionModel(Base):
     __tablename__ = "corporate_actions"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbol: Mapped[str] = mapped_column(String(50), index=True)
     action_type: Mapped[str] = mapped_column(String(30))  # dividend, bonus, rights, split
     ex_date: Mapped[date] = mapped_column(Date, index=True)

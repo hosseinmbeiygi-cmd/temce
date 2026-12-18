@@ -36,6 +36,7 @@ from typing import Any
 
 from core.logging import get_logger
 from services.decision_gate import GateOverride, SmartDecisionGate
+from services.signal_lifecycle import is_definitive_signal
 
 # ── Cross-market regime cache ───────────────────────────────────────────────
 # Populated lazily by _detect_regime() when real data is available
@@ -211,7 +212,12 @@ class SignalCandidate:
     best_class_probability: float = 0.0
     second_class_probability: float = 0.0
     source: str = ""
-    market_open: bool = True  # SIG-04: wired from is_tehran_market_open() by caller
+    market_open: bool | None = None  # SIG-04: None means execution status is unknown
+    # A directional decision is never releasable without an explicit,
+    # timezone-aware closed-bar timestamp from the producer.
+    bar_confirmed: bool = False
+    bar_close_at: str | None = None
+    execution_status: str | None = None
 
 
 # ── Policy / Config ──────────────────────────────────────────────────────────
@@ -1008,16 +1014,70 @@ class SignalDecisionEngine:
         """Gate 10: Execution — can the signal be executed in the current market?"""
         cfg = self._policy.get_gate_config("execution", market)
         min_spread = cfg.get("min_spread_pct", 0.005)
-        require_open = cfg.get("require_market_open", True)
+        require_open = bool(cfg.get("require_market_open", True)) and market.lower() in {
+            "stock",
+            "tse",
+            "tse_stock",
+        }
 
-        # SIG-04: enforce market-hours gate when policy requires it
-        if require_open and not candidate.market_open:
+        # Lifecycle is enforced inside the decision engine as well as at the
+        # API/persistence boundaries. Otherwise an in-progress candle could
+        # receive an internal ``release`` verdict even though the public API
+        # later downgrades it to pending.
+        if (
+            candidate.direction in {"buy", "sell"}
+            and not is_definitive_signal(
+                candidate.direction,
+                candidate.bar_confirmed,
+                candidate.bar_close_at,
+            )
+        ):
             return GateResult(
                 gate_name="execution",
                 verdict=GateVerdict.BLOCK,
                 score=0.0,
-                reason="بازار بسته است؛ اجرای سیگنال مجاز نیست",
-                details={"require_market_open": True, "market_open": False},
+                reason="کندل سیگنال بسته و تأیید نشده است؛ انتشار سیگنال مجاز نیست",
+                details={
+                    "bar_confirmed": candidate.bar_confirmed,
+                    "bar_close_at": candidate.bar_close_at,
+                },
+            )
+
+        if candidate.execution_status in {
+            "halted",
+            "locked_buy_queue",
+            "locked_sell_queue",
+        }:
+            return GateResult(
+                gate_name="execution",
+                verdict=GateVerdict.BLOCK,
+                score=0.0,
+                reason="نماد متوقف یا در صف قفل است؛ اجرای سیگنال مجاز نیست",
+                details={"execution_status": candidate.execution_status},
+            )
+
+        if (
+            candidate.direction in {"buy", "sell"}
+            and market.lower() in {"stock", "tse", "tse_stock"}
+            and candidate.execution_status != "tradable"
+        ):
+            return GateResult(
+                gate_name="execution",
+                verdict=GateVerdict.BLOCK,
+                score=0.0,
+                reason="وضعیت قابلیت معامله نماد تأیید نشده است؛ اجرای سیگنال مجاز نیست",
+                details={"execution_status": candidate.execution_status},
+            )
+
+        # SIG-04 / DE-03: TSE execution must fail closed on both closed and
+        # unknown status. Other markets are not evaluated against Tehran time.
+        if require_open and candidate.market_open is not True:
+            return GateResult(
+                gate_name="execution",
+                verdict=GateVerdict.BLOCK,
+                score=0.0,
+                reason="وضعیت بازار تهران نامشخص یا بازار بسته است؛ اجرای سیگنال مجاز نیست",
+                details={"require_market_open": True, "market_open": candidate.market_open},
             )
 
         if candidate.spread_pct > min_spread > 0:

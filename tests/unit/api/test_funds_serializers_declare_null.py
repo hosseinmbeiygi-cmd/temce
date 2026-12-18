@@ -117,10 +117,11 @@ class TestFundModelSerializer:
         assert item["base_volume"] == 0
         assert item["nav_source"] == "fund_nav"
 
-    def test_the_price_substitute_for_nav_is_labelled(self) -> None:
+    def test_the_price_substitute_is_not_nav(self) -> None:
         row = _fund_row(nav=15_400, extra=json.dumps({"nav_basis": "price_last"}))
 
-        assert _fund_model_to_dict(row)["nav_source"] == "price_proxy"
+        item = _fund_model_to_dict(row)
+        assert item["nav"] is None and item["nav_source"] is None
 
     def test_an_unlabelled_nav_reports_no_basis(self) -> None:
         """Rows written before nav_basis existed must not imply a verified valuation."""
@@ -138,17 +139,18 @@ class TestSnapshotSerializer:
         assert item["nav_change_pct"] is None
         assert item["price_last"] is None
 
-    def test_nav_is_labelled_as_a_price_proxy_when_no_nav_record_exists(self) -> None:
+    def test_close_price_does_not_replace_missing_nav(self) -> None:
         item = _snapshot_to_dict(_snapshot_row(price_close=15_400))
 
-        assert item["nav"] == 15_400.0
-        assert item["nav_source"] == "price_proxy"
+        assert item["price_close"] == 15_400.0
+        assert item["nav"] is None and item["nav_source"] is None
 
     def test_day_change_is_derived_only_from_two_real_prices(self) -> None:
         item = _snapshot_to_dict(_snapshot_row(price_close=110, price_yesterday=100))
 
-        assert item["nav_change"] == 10
-        assert item["nav_change_pct"] == 10.0
+        assert item["price_change"] == 10
+        assert item["price_change_pct"] == 10.0
+        assert item["nav_change"] is None and item["nav_change_pct"] is None
 
     def test_derived_change_stays_absent_without_a_previous_close(self) -> None:
         item = _snapshot_to_dict(_snapshot_row(price_close=110))
@@ -193,7 +195,7 @@ class TestFundServiceDict:
         assert item["price_last"] is None
         assert item["trade_volume"] is None
         assert item["base_volume"] is None
-        assert item["nav"] == 15_400
+        assert item["nav"] is None  # legacy value has no verified NAV basis
 
 
 class TestNavBasisSurvivesPersistence:

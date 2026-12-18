@@ -442,3 +442,80 @@ class TestConcurrencyAndFaultTolerance:
         assert "error" not in out
         assert out["n_windows"] == 3
         assert out["best_params"]["fast_period"] == 10  # the healthy combo wins
+
+
+
+@pytest.mark.asyncio
+async def test_anchored_train_expands_while_each_oos_timestamp_is_tested_once(monkeypatch):
+    data = _series(603)
+    training_slices = []
+    _patch_is_eval_recording(monkeypatch, training_slices)
+    sim = _RecordingSimulator()
+    opt = WalkForwardOptimizer(windows=4, train_ratio=0.65, anchored=True)
+    out = await opt.optimize(
+        "moving_average_cross", {"fast_period": [5], "slow_period": [20]}, data, 1000, sim
+    )
+
+    assert out["n_windows"] == 4
+    assert all(training[0] == data[0] for training in training_slices)
+    assert [len(training) for training in training_slices] == sorted(
+        {len(training) for training in training_slices}
+    )
+    timestamps = [row["timestamp"] for fold in sim.slices for row in fold]
+    assert timestamps == sorted(set(timestamps))
+    assert sim.slices[-1][-1] == data[-1]
+    for fold, training, testing in zip(out["oos_results"], training_slices, sim.slices, strict=True):
+        assert fold["train_end_index_exclusive"] == len(training)
+        assert fold["test_start_index"] - len(training) == out["embargo_bars"] + out["purged_bars"]
+        assert data[fold["test_start_index"]:fold["test_end_index_exclusive"]] == testing
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("latest_oos_succeeds", [True, False])
+async def test_candidate_uses_latest_training_only_even_when_latest_oos_is_worse_or_fails(
+    monkeypatch, latest_oos_succeeds
+):
+    data = _series(603)
+    fast_periods = iter([5, 6, 7])
+
+    async def fake_optimize(self, cls, all_combos, keys, train_data, capital, simulator):
+        return {"fast_period": next(fast_periods), "slow_period": 20}, 1.0, 0.1
+
+    monkeypatch.setattr(WalkForwardOptimizer, "_optimize_window", fake_optimize)
+
+    class TestPerformanceSimulator:
+        def run(self, strategy, *, initial_capital, data):
+            if strategy.fast_period == 7 and not latest_oos_succeeds:
+                return _Run(False, None)
+            performance = 50 if strategy.fast_period == 5 else -5
+            return _Run(True, _Val([_EP(100), _EP(100 + performance)], [_Trade(performance)]))
+
+    opt = WalkForwardOptimizer(windows=3)
+    out = await opt.optimize("moving_average_cross", {}, data, 1000, TestPerformanceSimulator())
+
+    assert out["candidate_params"] == out["best_params"] == {"fast_period": 7, "slow_period": 20}
+    assert out["candidate_window"] == 3
+    assert out["candidate_selection"] == "latest_successful_training_fold"
+    assert out["independent_holdout_evaluated"] is False
+    assert out["n_windows"] == (3 if latest_oos_succeeds else 2)
+    assert out["n_windows_requested"] == 3
+    assert out["oos_results"][0]["return_pct"] > out["oos_results"][-1]["return_pct"]
+    assert "oos_selection_scores" not in out
+    assert "not an independent holdout" in out["recommendation"]
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timestamps", ["duplicate", "out_of_order"])
+async def test_walk_forward_rejects_bad_chronology_before_simulation(timestamps):
+    data = _series(603)
+    if timestamps == "duplicate":
+        data[301]["timestamp"] = data[300]["timestamp"].isoformat()
+    else:
+        data[300], data[301] = data[301], data[300]
+    sim = _RecordingSimulator()
+    out = await WalkForwardOptimizer(windows=3).optimize(
+        "moving_average_cross", {"fast_period": [5], "slow_period": [20]}, data, 1000, sim
+    )
+    assert out == {"error": "Walk-forward requires valid, unique timestamps in increasing order"}
+    assert sim.slices == []

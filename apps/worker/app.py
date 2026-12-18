@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 
 from apps.worker.consumer import WorkerConsumer
+from core.config import settings
 from core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -11,6 +12,9 @@ logger = get_logger(__name__)
 class WorkerApp:
     def __init__(self) -> None:
         self._running = False
+        self._stop_requested = asyncio.Event()
+        self._finished = asyncio.Event()
+        self._startup_task: asyncio.Task[None] | None = None
         self.consumer = WorkerConsumer()
 
     def _register_jobs(self) -> None:
@@ -33,27 +37,68 @@ class WorkerApp:
             len(brsapi_registry.all),
         )
 
+    @staticmethod
+    async def _wait_before_retry(delay: float) -> None:
+        await asyncio.sleep(delay)
+
+    async def _start_consumer_with_retry(self) -> None:
+        from core.cache import get_cache
+
+        delay = 1.0
+        while not self._stop_requested.is_set():
+            try:
+                await get_cache().initialize()
+            except Exception as exc:  # noqa: BLE001 - a temporary outage must not strand the worker
+                logger.warning("Worker Redis initialization failed (%s)", type(exc).__name__)
+
+            if self._stop_requested.is_set():
+                return
+            # Cache initialization can return normally with no usable client.
+            if self.consumer.consumer.is_available:
+                await self.consumer.start()
+                return
+
+            logger.warning("Worker waiting %.0fs before retrying Redis startup", delay)
+            await self._wait_before_retry(delay)
+            delay = min(delay * 2, 30.0)
+
     async def start(self) -> None:
+        if self._running:
+            return
         self._running = True
+        self._stop_requested.clear()
+        self._finished.clear()
         logger.info("Worker started")
 
-        self._register_jobs()
-
-        # Connect Redis in the background so JobQueueConsumer + JobLocking
-        # use the distributed backend. Non-blocking: until the connection is
-        # ready the consumer idles and the scheduler falls back to in-process.
         try:
-            from core.cache import get_cache
+            self._register_jobs()
+            if settings.job_queue_enabled:
+                self._startup_task = asyncio.create_task(
+                    self._start_consumer_with_retry(), name="temce-worker-queue-startup"
+                )
+                try:
+                    await self._startup_task
+                except asyncio.CancelledError:
+                    if not self._stop_requested.is_set():
+                        raise
+            else:
+                logger.info("Job queue mode disabled; worker idle")
 
-            await get_cache().initialize()
-        except Exception:
-            logger.warning("Redis cache init failed; worker falls back to idle mode")
-
-        await self.consumer.start()
-        while self._running:
-            await asyncio.sleep(1)
+            await self._stop_requested.wait()
+        finally:
+            try:
+                await self.consumer.stop()
+            finally:
+                self._startup_task = None
+                self._running = False
+                self._finished.set()
+                logger.info("Worker stopped")
 
     async def stop(self) -> None:
-        self._running = False
-        await self.consumer.stop()
-        logger.info("Worker stopped")
+        if not self._running:
+            return
+        if not self._stop_requested.is_set():
+            self._stop_requested.set()
+            if self._startup_task is not None and not self._startup_task.done():
+                self._startup_task.cancel()
+        await self._finished.wait()

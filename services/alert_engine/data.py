@@ -18,9 +18,7 @@ import json
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession
-
+from core.database import AsyncSession, text
 from core.logging import get_logger
 from services.alert_engine import analytics
 from services.alert_engine.settings import FreshnessPolicy
@@ -290,7 +288,7 @@ async def resolve_identity(session: AsyncSession, symbol: str, now: datetime | N
     support = SUPPORT_MATRIX[category]
     limitations.extend(support["limitations"])
 
-    trading_state = None
+    trading_state: str | None = None
     details_at = _aware(details.get("fetched_at")) if details else None
     if details and details_at and now - details_at <= timedelta(days=4):
         trading_state = (details.get("state") or "").strip() or None
@@ -298,6 +296,7 @@ async def resolve_identity(session: AsyncSession, symbol: str, now: datetime | N
         limitations.append("وضعیت معاملاتی نماد (مجاز/متوقف) تازه نیست یا در دسترس نیست.")
 
     market = (base.get("market") or "").strip() if details else None
+    fee_market: str | None = None
     if category == "equity":
         fee_market = "ifb_equity" if market and "فرابورس" in market else "tse_equity"
         if not market:
@@ -338,6 +337,9 @@ async def load_snapshot(session: AsyncSession, identity: dict[str, Any]) -> dict
     snap["low_limit"] = analytics._num(raw.get("tmin")) or None
     snap["high_limit"] = analytics._num(raw.get("tmax")) or None
     snap["fetched_at"] = _aware(snap.get("fetched_at"))
+    snap["temce_provider"] = "tsetmc" if (
+        raw.get("temce_provider") == "tsetmc" and raw.get("insCode") == snap.get("ins_id")
+    ) else "brsapi"
     return snap
 
 
@@ -359,10 +361,20 @@ async def load_closes(session: AsyncSession, symbol: str, limit: int = 260) -> t
 
 
 async def load_official_nav(session: AsyncSession, symbol: str) -> dict[str, Any] | None:
+    from brsapi.nav_policy import fund_nav_symbol
+
+    if not await fund_nav_symbol(session, symbol):
+        return None
+
     rows = await _rows_by_symbol(session, """
         SELECT nav_issue, nav_redemption, date, time, fetched_at FROM brsapi_nav_records
-        WHERE symbol = :sym ORDER BY date DESC, fetched_at DESC LIMIT 1
-    """, symbol)
+        WHERE symbol = :sym AND date IS NOT NULL
+          AND (nav_issue > 0 AND nav_issue <= :max_nav
+               OR nav_redemption > 0 AND nav_redemption <= :max_nav)
+          AND (nav_issue IS NULL OR nav_issue > 0 AND nav_issue <= :max_nav)
+          AND (nav_redemption IS NULL OR nav_redemption > 0 AND nav_redemption <= :max_nav)
+        ORDER BY date DESC, fetched_at DESC LIMIT 1
+    """, symbol, {"max_nav": 500_000_000})
     if not rows:
         return None
     r = max(rows, key=lambda x: (str(x["date"] or ""), str(x["fetched_at"] or "")))
@@ -470,6 +482,35 @@ async def load_marks(session: AsyncSession, symbols: list[str], policy: Freshnes
     return out
 
 
+async def load_data_gap_state(session: AsyncSession, symbol: str) -> dict[str, Any]:
+    """Read the latest persisted gap state for ``symbol``.
+
+    A failed read is ``unknown`` rather than ``clear`` so the caller can keep
+    signal generation suspended while the data-health state is unavailable.
+    Only active or unresolved states are selected; healed rows therefore do
+    not keep blocking the instrument.
+    """
+    rows = await _rows_by_symbol(session, """
+        SELECT id, status, reason, last_valid_at, resumed_at, healed_through
+        FROM data_gaps
+        WHERE symbol = :sym AND status IN ('open', 'healing', 'unknown')
+        ORDER BY id DESC LIMIT 1
+    """, symbol)
+    if rows is None:
+        return {"status": "unknown", "reason": "data-gap state unavailable",
+                "last_valid_at": None, "resumed_at": None, "healed_through": None}
+    if not rows:
+        return {"status": "clear", "reason": None, "last_valid_at": None,
+                "resumed_at": None, "healed_through": None}
+    row = max(rows, key=lambda item: int(item.get("id") or 0))
+    status = str(row.get("status") or "unknown")
+    if status not in {"open", "healing", "unknown"}:
+        status = "unknown"
+    return {"status": status, "reason": row.get("reason") or "data gap unresolved",
+            "last_valid_at": row.get("last_valid_at"), "resumed_at": row.get("resumed_at"),
+            "healed_through": row.get("healed_through")}
+
+
 # ── assembled view for one instrument ──────────────────────────────────────────────────
 
 async def collect(session: AsyncSession, identity: dict[str, Any], policy: FreshnessPolicy, now: datetime,
@@ -477,7 +518,8 @@ async def collect(session: AsyncSession, identity: dict[str, Any], policy: Fresh
     """All inputs for one instrument + the coverage matrix describing their quality."""
     cov: dict[str, dict[str, Any]] = {}
     out: dict[str, Any] = {"coverage": cov, "snapshot": None, "closes": [], "nav": None, "options_rows": None,
-                           "options_stamp": None, "disclosures": None}
+                           "options_stamp": None, "disclosures": None,
+                           "data_gap": await load_data_gap_state(session, identity["symbol"])}
 
     snap = await load_snapshot(session, identity)
     if snap is None:
@@ -489,6 +531,9 @@ async def collect(session: AsyncSession, identity: dict[str, Any], policy: Fresh
         if problems:
             status = "invalid"
         cov["quote"] = coverage_item(status, SRC_SNAPSHOT, snap["fetched_at"], "; ".join(problems), now)
+        cov["quote"]["provider"] = snap.get("temce_provider")
+        if snap.get("temce_provider") == "tsetmc":
+            cov["quote"]["source"] = "TSETMC official closing price"
         cov["quote"]["exchange_time"] = snap.get("time")
         cov["quote"]["unit"] = "IRR (unadjusted)"
         out["snapshot"] = snap
@@ -517,7 +562,9 @@ async def collect(session: AsyncSession, identity: dict[str, Any], policy: Fresh
         cov["history"] = coverage_item("valid" if ok else "stale" if len(closes) >= 21 else "invalid",
                                        SRC_HISTORY, last_day, detail if ok else detail + " — too old or too short")
 
-    if "official_nav" in identity["modules"]:
+    from brsapi.nav_policy import fund_nav_symbol
+
+    if "official_nav" in identity["modules"] and await fund_nav_symbol(session, identity["symbol"]):
         nav = await load_official_nav(session, identity["symbol"])
         if nav is None or not nav.get("nav_redemption") or not nav.get("date"):
             cov["official_nav"] = coverage_item("missing", SRC_NAV, detail="no published NAV stored for this fund")
@@ -548,9 +595,17 @@ async def collect(session: AsyncSession, identity: dict[str, Any], policy: Fresh
 
     disclosures = await load_disclosures(session, identity["symbol"])
     out["disclosures"] = disclosures
-    cov["disclosures"] = coverage_item(
-        "unavailable" if disclosures is None else "valid" if disclosures else "missing", SRC_CODAL,
-        detail="" if disclosures else "no announcement stored for this symbol")
+    # Notice publication time is not the archive's last successful check. Keep
+    # stored notices visible, but without a checkpoint we cannot say the feed
+    # is current or infer that no more recent notices exist.
+    if disclosures is None:
+        cov["disclosures"] = coverage_item("unavailable", SRC_CODAL, detail="stored notices could not be read")
+    elif not disclosures:
+        cov["disclosures"] = coverage_item("missing", SRC_CODAL, detail="no announcement stored for this symbol")
+    else:
+        cov["disclosures"] = coverage_item(
+            "unverified", SRC_CODAL, detail="stored announcements only; source freshness is not verified"
+        )
     cov["fundamentals"] = coverage_item("unavailable", "codal financial statements",
                                         detail="not integrated into the alert workflow yet")
     cov["news"] = coverage_item("unavailable", "news_articles", detail="instrument-level news relevance is not integrated yet")

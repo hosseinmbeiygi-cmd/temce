@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import pathlib
+from datetime import date
 
 import pytest
 
@@ -194,11 +195,15 @@ class TestEndpointQueriesBindValues:
         # The client value travels as a bind parameter, never in the SQL text.
         assert "فولاد" not in page_sql
         assert page_params["symbol"] == "فولاد'"
-        assert page_params["date_start"] == "2024-01-01"
+        assert page_params["date_start"] == date(2024, 1, 1)
         # Paging is bound too: page 3 of 20 is expressed as params, not literals.
         assert ":limit" in page_sql and ":offset" in page_sql
         assert page_params["limit"] == 20
         assert page_params["offset"] == 40
         assert "LIMIT 20" not in page_sql
         # The count query receives only the filter params it references.
-        assert count_params == {"symbol": "فولاد'", "date_start": "2024-01-01", "date_end": "2024-12-31"}
+        assert count_params == {
+            "symbol": "فولاد'",
+            "date_start": date(2024, 1, 1),
+            "date_end": date(2024, 12, 31),
+        }

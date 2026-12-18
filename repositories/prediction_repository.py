@@ -4,7 +4,7 @@ import contextlib
 import json
 from typing import Any
 
-from sqlalchemy import Integer, cast, not_, select
+from sqlalchemy import Integer, and_, cast, not_, select
 from sqlalchemy import func as sa_func
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,8 +17,23 @@ from models.ml import MlPredictionModel
 class PredictionRepository:
     """Repository for persisting ML prediction results to the database."""
 
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        owner_id: str | None = None,
+        tenant_id: str | None = None,
+    ) -> None:
         self.session = session
+        self.owner_id = owner_id
+        self.tenant_id = tenant_id
+
+    def _owner_scope(self):
+        if self.owner_id is None:
+            return None
+        scope = MlPredictionModel.user_id == self.owner_id
+        if self.tenant_id is not None:
+            scope = and_(scope, MlPredictionModel.tenant_id == self.tenant_id)
+        return scope
 
     async def save_batch(self, predictions: list[dict[str, Any]]) -> Result[int]:
         """Save a list of prediction results to the database.
@@ -32,6 +47,8 @@ class PredictionRepository:
             rows.append(
                 MlPredictionModel(
                     id=new_id("mlpred"),
+                    user_id=self.owner_id,
+                    tenant_id=self.tenant_id,
                     batch_id=pred.get("batch_id", ""),
                     symbol=pred.get("symbol", ""),
                     model_type=pred.get("model_type", ""),
@@ -62,6 +79,9 @@ class PredictionRepository:
             .where(MlPredictionModel.batch_id == batch_id)
             .order_by(MlPredictionModel.symbol)
         )
+        scope = self._owner_scope()
+        if scope is not None:
+            stmt = stmt.where(scope)
         result = await self.session.execute(stmt)
         rows = result.scalars().all()
         return Result.ok([self._to_dict(r) for r in rows])
@@ -71,6 +91,9 @@ class PredictionRepository:
     ) -> Result[list[dict[str, Any]]]:
         """Retrieve the most recent predictions, optionally filtered by symbol."""
         stmt = select(MlPredictionModel)
+        scope = self._owner_scope()
+        if scope is not None:
+            stmt = stmt.where(scope)
         if symbol:
             stmt = stmt.where(MlPredictionModel.symbol.ilike(f"%{symbol}%"))
         stmt = stmt.order_by(MlPredictionModel.executed_at.desc()).limit(limit)
@@ -82,9 +105,11 @@ class PredictionRepository:
         self, page: int = 1, page_size: int = 50
     ) -> Result[PaginatedResult[dict[str, Any]]]:
         """List distinct batch IDs with their execution times."""
-        count_stmt = select(sa_func.count()).select_from(
-            select(MlPredictionModel.batch_id).distinct().subquery()
-        )
+        batch_ids = select(MlPredictionModel.batch_id)
+        scope = self._owner_scope()
+        if scope is not None:
+            batch_ids = batch_ids.where(scope)
+        count_stmt = select(sa_func.count()).select_from(batch_ids.distinct().subquery())
         total_result = await self.session.execute(count_stmt)
         total = total_result.scalar() or 0
 
@@ -100,6 +125,8 @@ class PredictionRepository:
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
+        if scope is not None:
+            stmt = stmt.where(scope)
         result = await self.session.execute(stmt)
         batches = [
             {

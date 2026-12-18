@@ -23,8 +23,8 @@ def edit(path: str, pairs: list[tuple[str, str]]) -> None:
 # finish DP-007 edits on storage (corrected anchors)
 edit("ingestion/storage/__init__.py", [
 (
-"            INSERT INTO market_snapshots (\n                instrument_id, last_price, close_price, first_price,\n                high_price, low_price, volume, value, trade_count,\n                yesterday_close, eps, base_volume, fetched_at\n            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())",
-"            INSERT INTO market_snapshots (\n                instrument_id, last_price, close_price, first_price,\n                high_price, low_price, volume, value, trade_count,\n                yesterday_close, eps, base_volume, source_timestamp, fetched_at\n            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())",
+"            INSERT INTO ingestion_market_snapshots (\n                instrument_id, last_price, close_price, first_price,\n                high_price, low_price, volume, value, trade_count,\n                yesterday_close, eps, base_volume, fetched_at\n            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())",
+"            INSERT INTO ingestion_market_snapshots (\n                instrument_id, last_price, close_price, first_price,\n                high_price, low_price, volume, value, trade_count,\n                yesterday_close, eps, base_volume, source_timestamp, fetched_at\n            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())",
 ),
 (
 "            data.get(\"base_volume\", 0),\n        )",

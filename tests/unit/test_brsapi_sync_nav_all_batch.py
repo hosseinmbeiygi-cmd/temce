@@ -46,6 +46,14 @@ def _fake_session(done_symbols: tuple[str, ...] = ()) -> MagicMock:
     return session
 
 
+@pytest.fixture(autouse=True)
+def _assume_catalog_membership_for_existing_batch_control_fixtures(monkeypatch):
+    async def eligible(_session, symbols):
+        return set(symbols)
+
+    monkeypatch.setattr("brsapi.nav_policy.fund_nav_symbols", eligible)
+
+
 @pytest.mark.asyncio
 async def test_batch_separates_stored_no_data_skipped_and_failed() -> None:
     """Each "nothing was written" outcome lands in its own bucket."""
@@ -89,6 +97,29 @@ async def test_all_symbols_have_today_nav_marks_skipped() -> None:
     assert report.skipped_symbols == ["A", "B"]
     assert report.no_data_symbols == []
     fake_sync_nav.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_force_refresh_fetches_alerted_fund_even_when_today_exists() -> None:
+    """Alerted funds are stored as fresh NAV snapshots every two-minute pass."""
+    session = _fake_session(done_symbols=("A",))
+    calls: list[tuple[str, bool]] = []
+
+    async def fake_sync_nav(_session: object, symbol: str, *, force_refresh: bool = False) -> SyncReport:
+        calls.append((symbol, force_refresh))
+        return _nav_report(items_count=1)
+
+    with patch.object(BrsApiSyncService, "sync_nav", AsyncMock(side_effect=fake_sync_nav)):
+        svc = BrsApiSyncService(client=MagicMock())
+        report = await svc.sync_nav_all(
+            session,
+            symbols=["A"],
+            sleep_seconds=0,
+            force_refresh=True,
+        )
+
+    assert report.items_count == 1
+    assert calls == [("A", True)]
 
 
 @pytest.mark.asyncio

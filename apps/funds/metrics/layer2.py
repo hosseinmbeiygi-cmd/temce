@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from core.trading_constants import TRADING_DAYS_PER_YEAR_GLOBAL
+
 from .helpers import (
     beta_to_market,
     calmar_ratio,

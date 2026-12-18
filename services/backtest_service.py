@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Sequence
 from datetime import date
 from typing import Any
@@ -76,18 +77,58 @@ def _compute_metrics(result: BacktestResult, risk_free_rate: float | None = None
     return {k: round(v, 4) if isinstance(v, float) else v for k, v in all_metrics.items()}
 
 
+def _benchmark_returns_for_equity(
+    equity_curve: list[Any],
+    benchmark_bars: list[dict[str, Any]],
+) -> tuple[list[int], list[float], list[float]]:
+    """Align benchmark close returns to the strategy's timestamped NAV points."""
+    prices = {
+        str(bar.get("timestamp")): float(bar.get("close", 0) or 0)
+        for bar in benchmark_bars
+        if float(bar.get("close", 0) or 0) > 0
+    }
+    indexes: list[int] = []
+    strategy_returns: list[float] = []
+    benchmark_returns: list[float] = []
+    for index in range(1, len(equity_curve)):
+        previous = prices.get(str(equity_curve[index - 1].timestamp))
+        current = prices.get(str(equity_curve[index].timestamp))
+        previous_nav = float(equity_curve[index - 1].nav)
+        current_nav = float(equity_curve[index].nav)
+        if previous and current and previous_nav > 0:
+            indexes.append(index)
+            strategy_returns.append(current_nav / previous_nav - 1.0)
+            benchmark_returns.append(current / previous - 1.0)
+    return indexes, strategy_returns, benchmark_returns
+
+
 class BacktestService:
     def __init__(
         self,
         simulator: BacktestSimulator | None = None,
         repository: BacktestRepository | None = None,
+        owner_id: str | None = None,
+        tenant_id: str | None = None,
     ) -> None:
         self.simulator = simulator or BacktestSimulator()
-        self._repo = repository or BacktestRepository()
+        self._repo = repository or BacktestRepository(owner_id=owner_id, tenant_id=tenant_id)
+        self.owner_id = owner_id
+        self.tenant_id = tenant_id
         self._runs: dict[str, dict[str, Any]] = {}  # fallback in-memory cache
-        self._cancel_events: dict[str, asyncio.Event] = {}
+        # The simulator runs in a worker thread, so cancellation must use a
+        # thread-safe event rather than an asyncio-only primitive.
+        self._cancel_events: dict[str, threading.Event] = {}
         # Serializes CPU-bound simulation off-loads (see run_backtest).
         self._run_lock = asyncio.Lock()
+
+    def _run_is_owned(self, run: dict[str, Any] | None) -> bool:
+        """Apply the same owner/tenant boundary to the in-memory fallback."""
+        if run is None:
+            return False
+        return not (
+            (self.owner_id is not None and run.get("owner_id") != self.owner_id)
+            or (self.tenant_id is not None and run.get("tenant_id") != self.tenant_id)
+        )
 
     async def run(
         self, strategy: BaseStrategy, capital: float | None = None, data: list[dict[str, Any]] | None = None
@@ -95,6 +136,58 @@ class BacktestService:
         capital = capital or settings.backtest_default_capital
         # run() is synchronous (deterministic); no await needed
         return self.simulator.run(strategy, initial_capital=capital, data=data)
+
+    async def optimize(
+        self,
+        *,
+        strategy_name: str,
+        param_grid: dict[str, list[Any]],
+        symbol: str,
+        start_date: date | None = None,
+        end_date: date | None = None,
+        capital: float = 1_000_000_000,
+        data_source: str = "auto",
+        windows: int = 5,
+        train_ratio: float = 0.7,
+    ) -> Result[dict[str, Any]]:
+        """Run the real walk-forward optimizer on persisted historical data.
+
+        This is an orchestration wrapper for scheduled jobs.  It deliberately
+        fails closed when data or parameters are missing; it never fabricates
+        a result or silently falls back to generated prices.
+        """
+        if not symbol:
+            return Result.fail("symbol is required")
+        if not param_grid or any(not values for values in param_grid.values()):
+            return Result.fail("param_grid must contain non-empty parameter values")
+        if windows < 2:
+            return Result.fail("windows must be at least 2")
+        if not 0 < train_ratio < 1:
+            return Result.fail("train_ratio must be between 0 and 1")
+
+        today = date.today()
+        start = start_date or date(today.year - 3, 1, 1)
+        end = end_date or today
+        if start >= end:
+            return Result.fail("start_date must be before end_date")
+
+        data = await self._load_historical_data(symbol, start, end, source=data_source)
+        if not data:
+            return Result.fail(f"No historical data found for {symbol} in the specified date range")
+
+        from backtesting.optimization.walk_forward import WalkForwardOptimizer
+
+        optimizer = WalkForwardOptimizer(windows=windows, train_ratio=train_ratio)
+        optimization = await optimizer.optimize(
+            strategy_name=strategy_name,
+            param_grid=param_grid,
+            data=data,
+            capital=capital,
+            simulator=self.simulator,
+        )
+        if "error" in optimization:
+            return Result.fail(str(optimization["error"]))
+        return Result.ok(optimization)
 
     async def run_backtest(
         self,
@@ -154,6 +247,13 @@ class BacktestService:
             if not data:
                 return Result.fail(f"No historical data found for {symbols[0]} in the specified date range")
 
+            if len(data) < 2:
+                return Result.fail("Not enough dated sessions for a backtest; no return was calculated")
+            if all("execution_status" in bar for bar in data) and not any(
+                bar.get("execution_status") == "tradable" for bar in data
+            ):
+                return Result.fail("Historical prices were found but tradable execution was not verified; no return was calculated")
+
             # ── Pre-warm per-symbol ADV (audit F5) ──
             # The sync simulator reads ADV from the resolver cache to model
             # volume-based slippage with the symbol's real liquidity instead of
@@ -167,10 +267,25 @@ class BacktestService:
 
             # ── ML-based strategy: pre-compute predictions ──
             if strategy_type == "ml_signal":
-                await self._inject_ml_predictions(data, symbols[0], strategy_params)
+                return Result.fail(
+                    "ML backtest requires dated out-of-sample forecasts; applying a current model to historical bars is disabled."
+                )
 
-            # Track whether data is synthetic (always False since we fail if no real data found)
-            is_synthetic = False
+            sources = sorted({str(bar.get("data_provenance") or "unspecified") for bar in data})
+            executions_known = sum(bar.get("execution_status") == "tradable" for bar in data)
+            dates = [str(bar["timestamp"])[:10] for bar in data]
+            data_evidence = {
+                "sources": sources,
+                "available_sessions": len(data),
+                "execution_verified_sessions": executions_known,
+                "first_session": min(dates),
+                "last_session": max(dates),
+                "coverage_verified": False,
+            }
+            if "verified_tsetmc_ticks" in sources:
+                data_warning = "Source: verified TSETMC trades. Order-queue fill, adjustments and calendar coverage are not guaranteed."
+            else:
+                data_warning = "Historical bars only. Missing execution evidence is not treated as an executable fill."
 
             # BUG FIX #7: Data quality validation
             data_quality_report = None
@@ -224,7 +339,7 @@ class BacktestService:
                     setattr(simulator, "_take_profit", TakeProfit(pct=take_profit_pct))  # noqa: B010
 
             # Create cancel event for this run
-            cancel_event = asyncio.Event()
+            cancel_event = threading.Event()
             self._cancel_events[run_id] = cancel_event
 
             # Offload the CPU-bound simulation to a worker thread: awaiting
@@ -232,13 +347,15 @@ class BacktestService:
             # endpoint freezes for the duration of the backtest).
             # The simulator is shared state (SL/TP wired above), so runs are
             # still serialized per service instance.
-            async with self._run_lock:
-                result = await asyncio.to_thread(
-                    simulator.run, strategy, capital, data
-                )
-
-            # Clean up cancel event
-            self._cancel_events.pop(run_id, None)
+            try:
+                async with self._run_lock:
+                    result = await asyncio.to_thread(
+                        simulator.run, strategy, capital, data, cancel_event=cancel_event
+                    )
+            finally:
+                # Always release the control handle, including worker errors or
+                # cancellation of the awaiting coroutine.
+                self._cancel_events.pop(run_id, None)
             if not result.success:
                 return Result.fail(result.error or "Backtest simulation failed")
 
@@ -246,6 +363,37 @@ class BacktestService:
             if bt_result is None:
                 return Result.fail(result.error or "Backtest simulation returned no result")
             metrics = _compute_metrics(bt_result)
+            benchmark_metrics: dict[str, float] = {}
+            if benchmark_symbol:
+                benchmark_data = await self._load_historical_data(
+                    benchmark_symbol, start, end, source=data_source
+                )
+                indexes, strategy_returns, benchmark_returns = _benchmark_returns_for_equity(
+                    bt_result.equity_curve, benchmark_data
+                )
+                if len(strategy_returns) >= 2:
+                    from backtesting.metrics.benchmark_metrics import BenchmarkMetrics
+
+                    aligned_points = [
+                        bt_result.equity_curve[index]
+                        for index in indexes
+                    ]
+                    benchmark_result = BacktestResult(
+                        equity_curve=[
+                            bt_result.equity_curve[indexes[0] - 1],
+                            *aligned_points,
+                        ]
+                    )
+                    benchmark_metrics = BenchmarkMetrics.compute(
+                        benchmark_result, benchmark_returns
+                    )
+                benchmark_metrics["benchmark_available"] = float(bool(benchmark_data))
+                benchmark_metrics["benchmark_observations"] = float(
+                    len(benchmark_returns)
+                )
+                metrics.update(
+                    {f"benchmark_{key}": value for key, value in benchmark_metrics.items()}
+                )
 
             equity_curve = [
                 {"timestamp": str(ep.timestamp), "nav": ep.nav, "cash": ep.cash, "positions_value": ep.positions_value}
@@ -257,40 +405,57 @@ class BacktestService:
                     "side": str(getattr(t, "side", "")),
                     "quantity": getattr(t, "quantity", 0),
                     "price": getattr(t, "price", 0.0),
-                    "pnl": getattr(t, "pnl", 0.0),
+                    "pnl": getattr(t, "net_pnl", getattr(t, "pnl", 0.0)),
                 }
                 for t in bt_result.trades
             ]
 
+            metadata = getattr(bt_result, "metadata", {})
+            cancelled_by_simulator = isinstance(metadata, dict) and bool(metadata.get("cancelled"))
+            run_status = "cancelled" if (cancel_event.is_set() or cancelled_by_simulator) else "completed"
             response = BacktestResultResponse(
                 id=run_id,
                 name=name,
-                status="completed",
+                status=run_status,
                 total_return_pct=metrics["total_return_pct"],
                 annualized_return_pct=metrics["annualized_return_pct"],
                 sharpe_ratio=metrics["sharpe_ratio"],
                 max_drawdown_pct=metrics["max_drawdown_pct"],
                 win_rate=metrics["win_rate"],
                 total_trades=len(bt_result.trades),
-                winning_trades=len([t for t in bt_result.trades if float(getattr(t, "pnl", 0.0) or 0.0) > 0]),
-                losing_trades=len([t for t in bt_result.trades if float(getattr(t, "pnl", 0.0) or 0.0) <= 0]),
+                winning_trades=len([
+                    t for t in bt_result.trades
+                    if float(getattr(t, "net_pnl", getattr(t, "pnl", 0.0)) or 0.0) > 0
+                ]),
+                losing_trades=len([
+                    t for t in bt_result.trades
+                    if float(getattr(t, "net_pnl", getattr(t, "pnl", 0.0)) or 0.0) <= 0
+                ]),
                 initial_capital=capital,
                 final_value=bt_result.final_capital,
                 equity_curve=equity_curve,
                 trades=trades_list,
                 metrics=metrics,
+                alpha=metrics.get("benchmark_alpha"),
+                beta=metrics.get("benchmark_beta"),
+                tracking_error=metrics.get("benchmark_tracking_error"),
+                information_ratio=metrics.get("benchmark_information_ratio"),
                 completed_at=utc_now_naive().isoformat(),
-                data_quality=data_quality_report,
-                data_source_warning="SYNTHETIC DATA USED — Results are UNRELIABLE. No real historical data available for this symbol." if is_synthetic else None,
+                data_quality={**(data_quality_report or {}), **data_evidence},
+                data_source_warning=data_warning,
             )
 
-            self._runs[run_id] = response.model_dump()
+            self._runs[run_id] = {
+                **response.model_dump(),
+                "owner_id": self.owner_id or "system",
+                "tenant_id": self.tenant_id,
+            }
 
             # Persist to database
             try:
                 from domain.backtest.entities import BacktestRun as BacktestRunEntity
                 from domain.backtest.trades import BacktestTrade as _BacktestTradeEntity
-                from domain.common.enum_types import OrderSide as _OS
+                from domain.common.enum_types import OrderSide
 
                 run_entity = BacktestRunEntity(
                     id=run_id,
@@ -302,22 +467,27 @@ class BacktestService:
                     initial_capital=capital,
                     current_capital=bt_result.final_capital,
                     total_return_pct=metrics.get("total_return_pct", 0.0),
-                    status="completed",
+                    status=run_status,
                     parameters=strategy_params,
-                    extra=metrics,
+                    extra={**metrics, "equity_curve": equity_curve, "trades": trades_list},
+                    created_by=self.owner_id or "system",
                 )
                 run_entity.start()
-                run_entity.complete()
+                if run_status == "completed":
+                    run_entity.complete()
+                else:
+                    run_entity.status = "cancelled"
+                    run_entity.mark_updated()
                 await self._repo.save(run_entity)
                 for fill in bt_result.trades:
-                    is_buy = getattr(fill, "side", None) == _OS.BUY
+                    is_buy = getattr(fill, "side", None) == OrderSide.BUY
                     fill_ts = getattr(fill, "timestamp", None)
                     fill_date = fill_ts.isoformat() if fill_ts else ""
                     trade_entity = _BacktestTradeEntity(
                         id=new_id(),
                         backtest_run_id=run_id,
                         instrument_id=getattr(fill, "instrument_id", ""),
-                        side=getattr(fill, "side", _OS.BUY),
+                        side=getattr(fill, "side", OrderSide.BUY),
                         symbol=getattr(fill, "instrument_id", ""),
                         entry_price=getattr(fill, "price", 0.0) if is_buy else 0.0,
                         exit_price=getattr(fill, "price", 0.0) if not is_buy else 0.0,
@@ -334,7 +504,13 @@ class BacktestService:
             except Exception as save_err:
                 logger.warning("Failed to persist backtest result: %s", save_err)
 
-            return Result.ok(BacktestResponse(id=run_id, name=name, status="completed", progress_pct=100.0, message="Backtest completed successfully"))
+            return Result.ok(BacktestResponse(
+                id=run_id,
+                name=name,
+                status=run_status,
+                progress_pct=100.0,
+                message=("Backtest cancelled" if run_status == "cancelled" else "Backtest completed successfully"),
+            ))
 
         except Exception as e:
             logger.exception("Backtest failed")
@@ -398,9 +574,9 @@ class BacktestService:
         """Convert a DB row (date, open, high, low, close, volume, value) to OHLCV dict."""
         return {
             "timestamp": str(row[0]) + "T09:00:00",
-            "open": float(row[1] or row[4] or 0),
-            "high": float(row[2] or row[4] or 0),
-            "low": float(row[3] or row[4] or 0),
+            "open": float(row[1]) if row[1] is not None else None,
+            "high": float(row[2]) if row[2] is not None else None,
+            "low": float(row[3]) if row[3] is not None else None,
             "close": float(row[4] or 0),
             "volume": int(row[5] or 0),
             "value": float(row[6] or 0),
@@ -413,10 +589,11 @@ class BacktestService:
         Load OHLCV data from database.
 
         Sources:
-        - "auto": try adjusted_price_reader (adjusted) -> quotes -> generated
+        - "auto": try adjusted historical prices, quotes, then stored intraday; never generate data
         - "historical": adjusted_price_reader only (multi-year daily, corporate-action adjusted)
         - "quotes": quotes table only (imported from CSV/JSON)
-        - "intraday": aggregate brsapi_intraday_trades to daily OHLCV
+        - "intraday": aggregate stored intraday trades; identity must be unambiguous
+        - "offline_tsetmc": reconciled official ticks, pure database read without BRSAPI
         """
         try:
             import jdatetime
@@ -436,78 +613,124 @@ class BacktestService:
             jalali_end = jdatetime.date.fromgregorian(date=end).strftime("%Y-%m-%d")
 
             async with _db.async_session_factory() as session:
+                if source == "official_daily":
+                    result = await session.execute(text("""
+                        SELECT trade_date,price_open,price_high,price_low,price_close,
+                               trade_volume,trade_value,ins_code,trade_count,payload_sha256
+                        FROM public.temce_tsetmc_daily_archive
+                        WHERE (ins_code = :symbol OR symbol = :symbol)
+                          AND trade_date BETWEEN :start AND :end
+                        ORDER BY trade_date
+                    """), {"symbol": symbol, "start": start, "end": end})
+                    rows = result.fetchall()
+                    if len({r[7] for r in rows}) > 1:
+                        return []
+                    return [dict(self._row_to_ohlcv(row), instrument_id=symbol, official_ins_code=row[7],
+                                 observed_trades=row[8], data_provenance="official_tsetmc_daily",
+                                 source_sha256=str(row[9]).strip(), execution_status="unknown")
+                            for row in rows]
+
+                if source == "offline_tsetmc":
+                    result = await session.execute(text("""
+                        SELECT gregorian_date,price_open,price_high,price_low,price_close,
+                               volume,turnover,ins_code,trade_count,raw_sha256
+                        FROM public.temce_offline_daily_bars
+                        WHERE (ins_code = :symbol OR symbol = :symbol)
+                          AND gregorian_date BETWEEN :start AND :end
+                        ORDER BY gregorian_date
+                    """), {"symbol": symbol, "start": start, "end": end})
+                    rows = result.fetchall()
+                    if len({r[7] for r in rows}) > 1:
+                        logger.warning("Offline backtest needs an official instrument code for an ambiguous name")
+                        return []
+                    bars = []
+                    for row in rows:
+                        b = self._row_to_ohlcv(row)
+                        b.update(instrument_id=symbol, official_ins_code=row[7], observed_trades=row[8],
+                                 data_provenance="verified_tsetmc_ticks", source_sha256=str(row[9]).strip(),
+                                 execution_status="tradable")
+                        bars.append(b)
+                    return bars
+
                 # Source: historical daily - USE ADJUSTED PRICE READER
                 if source in ("auto", "historical"):
                     from services.adjusted_price_reader import load_daily_candles_range
 
                     bars = await load_daily_candles_range(
-                        session, symbol, greg_start, greg_end, adjusted=True
+                        session, symbol, greg_start, greg_end, adjusted=True, require_complete_ohlc=True
                     )
                     if bars:
                         logger.info("Loaded %d adjusted bars from adjusted_price_reader for %s", len(bars), symbol)
                         for b in bars:
                             b["instrument_id"] = symbol
                             b["timestamp"] = b["date"] + "T09:00:00"
+                            b["data_provenance"] = "adjusted_historical"
+                            b["execution_status"] = "unknown"
                         return bars
 
                 # Source: quotes table
                 if source in ("auto", "quotes"):
                     result = await session.execute(
                         text("""
-                            SELECT date, price_first, price_high, price_min, price_close,
-                                   volume, value
-                            FROM quotes
-                            WHERE symbol = :symbol
-                              AND date >= :start AND date <= :end
-                              AND price_close IS NOT NULL AND price_close > 0
-                            ORDER BY date ASC
+                            WITH dated AS (
+                                SELECT q.*, COALESCE(q.gregorian_date, CASE
+                                    WHEN q.date BETWEEN :greg_start AND :greg_end
+                                     AND q.date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' THEN CAST(q.date AS date)
+                                    WHEN q.date BETWEEN :jal_start AND :jal_end
+                                     AND q.date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' THEN jalali_to_gregorian(q.date)
+                                    ELSE NULL END) AS session_day
+                                FROM quotes q WHERE q.symbol = :symbol
+                                  AND COALESCE(q.timeframe, '1d') = '1d'
+                                  AND q.price_close > 0
+                            )
+                            SELECT DISTINCT session_day, COALESCE(price_open,price_first), price_high,
+                                   COALESCE(price_low,price_min), price_close, volume, value,
+                                   instrument_id, COALESCE(to_jsonb(dated)->>'execution_status','unknown')
+                            FROM dated WHERE session_day BETWEEN :start AND :end ORDER BY session_day
                         """),
-                        {"symbol": symbol, "start": jalali_start, "end": jalali_end},
+                        {"symbol": symbol, "start": start, "end": end,
+                         "greg_start": greg_start, "greg_end": greg_end,
+                         "jal_start": jalali_start, "jal_end": jalali_end},
                     )
                     rows = result.fetchall()
                     if rows:
                         logger.info("Loaded %d bars from quotes for %s", len(rows), symbol)
-                        bars = [self._row_to_ohlcv(r) for r in rows]
-                        for b in bars:
-                            b["instrument_id"] = symbol
+                        if len({r[0] for r in rows}) != len(rows) or len({r[7] for r in rows}) > 1:
+                            logger.warning("Conflicting dated quotes for %s; refusing to merge instruments", symbol)
+                            return []
+                        bars = []
+                        for row in rows:
+                            b = self._row_to_ohlcv(row)
+                            b.update(instrument_id=symbol, data_provenance="stored_quotes", execution_status=row[8])
+                            bars.append(b)
                         return bars
 
                 # Source: intraday trades aggregated to daily
                 if source in ("auto", "intraday"):
                     result = await session.execute(
                         text("""
-                            SELECT trade_date,
-                                   (ARRAY_AGG(price ORDER BY time ASC))[1] as open_price,
-                                   MAX(price) as high_price,
-                                   MIN(price) as low_price,
-                                   (ARRAY_AGG(price ORDER BY time DESC))[1] as close_price,
-                                   SUM(volume) as total_volume,
-                                   SUM(price * volume) as total_value
+                            SELECT gregorian_date,
+                                   (ARRAY_AGG(price ORDER BY time ASC, "row" ASC, source_key ASC))[1],
+                                   MAX(price), MIN(price),
+                                   (ARRAY_AGG(price ORDER BY time DESC, "row" DESC, source_key DESC))[1],
+                                   SUM(volume), SUM(price * volume), ins_id
                             FROM brsapi_intraday_trades
-                            WHERE symbol = :symbol
-                              AND trade_date >= :start AND trade_date <= :end
-                              AND price > 0 AND volume > 0
-                            GROUP BY trade_date
-                            ORDER BY trade_date ASC
+                            WHERE symbol = :symbol AND gregorian_date BETWEEN :start AND :end
+                              AND price > 0 AND volume > 0 AND canceled IS FALSE
+                              AND ins_id IS NOT NULL AND ins_id <> ''
+                            GROUP BY gregorian_date, ins_id
+                            ORDER BY gregorian_date
                         """),
-                        {"symbol": symbol, "start": jalali_start, "end": jalali_end},
+                        {"symbol": symbol, "start": start, "end": end},
                     )
                     rows = result.fetchall()
                     if rows:
                         logger.info("Loaded %d daily bars from intraday trades for %s", len(rows), symbol)
-                        return [
-                            {
-                                "timestamp": str(row[0]) + "T09:00:00",
-                                "open": float(row[1] or row[4] or 0),
-                                "high": float(row[2] or row[4] or 0),
-                                "low": float(row[3] or row[4] or 0),
-                                "close": float(row[4] or 0),
-                                "volume": int(row[5] or 0),
-                                "value": float(row[6] or 0),
-                                "instrument_id": symbol,
-                            }
-                            for row in rows
-                        ]
+                        if len({r[7] for r in rows}) > 1:
+                            return []
+                        return [dict(self._row_to_ohlcv(row), instrument_id=symbol, official_ins_code=row[7],
+                                     execution_status="unknown", data_provenance="stored_intraday_unverified")
+                                for row in rows]
 
                 return []
         except Exception as e:
@@ -632,7 +855,13 @@ class BacktestService:
                 return Result.ok(items)
         except Exception as e:
             logger.warning("Failed to list from DB: %s", e)
-        return Result.ok(list(self._runs.values()))
+        return Result.ok(
+            [
+                run
+                for run in self._runs.values()
+                if self._run_is_owned(run)
+            ]
+        )
 
     async def get_run(self, run_id: str) -> Result[dict[str, Any] | None]:
         # Try DB first, fallback to in-memory
@@ -654,7 +883,10 @@ class BacktestService:
                 })
         except Exception as e:
             logger.warning("Failed to get run from DB: %s", e)
-        return Result.ok(self._runs.get(run_id))
+        run = self._runs.get(run_id)
+        if run is not None and not self._run_is_owned(run):
+            run = None
+        return Result.ok(run)
 
     async def get_result(self, run_id: str) -> Result[dict[str, Any] | None]:
         # Try DB first (has full metrics in extra), then fallback to in-memory
@@ -662,6 +894,7 @@ class BacktestService:
             db_result = await self._repo.get(run_id)
             if db_result.success and db_result.value:
                 r = db_result.value
+                stored_metrics = dict(r.extra or {})
                 return Result.ok({
                     "id": r.id,
                     "name": r.name,
@@ -669,23 +902,30 @@ class BacktestService:
                     "total_return_pct": r.total_return_pct,
                     "initial_capital": r.initial_capital,
                     "final_value": r.current_capital,
-                    "metrics": r.extra or {},
+                    **stored_metrics,
+                    "metrics": stored_metrics,
                 })
         except Exception as e:
             logger.warning("Failed to get result from DB: %s", e)
         if run_id in self._runs:
-            return Result.ok(self._runs.get(run_id))
+            run = self._runs[run_id]
+            if self._run_is_owned(run):
+                return Result.ok(run)
         return Result.ok(None)
 
     async def cancel_run(self, run_id: str) -> Result[bool]:
         # Signal cancellation to running simulator
         cancel_event = self._cancel_events.get(run_id)
+        memory_run = self._runs.get(run_id)
+        in_scope = cancel_event is not None or self._run_is_owned(memory_run)
+        if not in_scope:
+            return Result.fail("Run not found")
         if cancel_event is not None:
             cancel_event.set()
             logger.info("Cancellation signaled for run %s", run_id)
 
         # Update status in memory cache
-        if run_id in self._runs:
+        if memory_run is not None and self._run_is_owned(memory_run):
             self._runs[run_id]["status"] = "cancelled"
 
         # Update status in DB
@@ -698,7 +938,7 @@ class BacktestService:
         except Exception as e:
             logger.warning("Failed to update cancel status in DB: %s", e)
 
-        if run_id in self._runs or cancel_event is not None:
+        if in_scope:
             return Result.ok(True)
         return Result.fail("Run not found")
 

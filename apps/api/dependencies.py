@@ -1,17 +1,24 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Callable
+from datetime import UTC, datetime
 from typing import Any, TypeVar
 
 from fastapi import Depends, Header, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.cache import get_cache
+from core.config import settings
 from core.logging import get_logger
 from core.security.tokens import (
     decode_access_token,
     is_token_revoked,
     is_user_session_revoked,
 )
+from product_platform.entitlements.catalog import Capability
+from product_platform.entitlements.persistence import snapshot_from_records
+from product_platform.entitlements.service import EntitlementDecision, EntitlementService
+from product_platform.tenancy.context import TenantContext
 
 logger = get_logger(__name__)
 
@@ -39,17 +46,24 @@ async def _reject_if_revoked(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
-    from core.database import get_session
+    """Request-scoped primary session (commit on success, rollback on error).
 
-    async for session in get_session():
+    Uses ``session_scope`` directly: forwarding an inner async generator with
+    ``async for`` would bypass its rollback branch, because closing an async
+    generator sends ``GeneratorExit`` to the outer frame rather than throwing
+    the handler exception into the inner one.
+    """
+    from core.database import session_scope
+
+    async with session_scope() as session:
         yield session
 
 
 async def get_replica_session() -> AsyncGenerator[AsyncSession, None]:
     """Q2 P1: replica for read-only endpoints (falls back to primary)."""
-    from core.database import get_replica_session as _get_replica
+    from core.database import session_scope
 
-    async for session in _get_replica():
+    async with session_scope(readonly=True) as session:
         yield session
 
 
@@ -162,12 +176,6 @@ def get_analytics_service(session: AsyncSession = Depends(get_db_session)) -> An
     return AnalyticsService(session=session)
 
 
-def get_signal_service(session: AsyncSession = Depends(get_db_session)) -> Any:
-    from services.signal_service import SignalService
-
-    return SignalService(session=session)
-
-
 def get_recommendation_service(session: AsyncSession = Depends(get_db_session)) -> Any:
     from services.recommendation_service import RecommendationService
 
@@ -198,28 +206,17 @@ def get_news_service(session: AsyncSession = Depends(get_db_session)) -> Any:
     return NewsService(session=session)
 
 
-def get_backtest_service(session: AsyncSession = Depends(get_db_session)) -> Any:
-    from repositories.backtest_repository import BacktestRepository
-    from services.backtest_service import BacktestService
-
-    return BacktestService(repository=BacktestRepository(session=session))
-
-
-def get_inference_service(session: AsyncSession = Depends(get_db_session)) -> Any:
-    from repositories.ml_repository import MlRepository
-    from repositories.quote_repository import QuoteRepository
-    from services.inference_service import InferenceService
-
-    return InferenceService(
-        quote_repo=QuoteRepository(session=session),
-        model_repo=MlRepository(session=session),
-    )
-
-
 def get_smart_money_service(session: AsyncSession = Depends(get_db_session)) -> Any:
     from services.smart_money_service import SmartMoneyService
 
     return SmartMoneyService(session=session)
+
+
+def get_market_calculation_service(session: AsyncSession = Depends(get_db_session)) -> Any:
+    from repositories.market_calculation_repository import SqlAlchemyMarketCalculationRepository
+    from services.market_calculations.service import MarketCalculationService
+
+    return MarketCalculationService(SqlAlchemyMarketCalculationRepository(session))
 
 
 def get_trade_service(
@@ -248,12 +245,6 @@ def get_macro_service(
     from services.macro_service import MacroService
 
     return MacroService(brsapi_query_service=brsapi, brsapi_client=client)
-
-
-def get_report_service(session: AsyncSession = Depends(get_db_session)) -> Any:
-    from services.report_service import ReportService
-
-    return ReportService(session=session)
 
 
 async def get_current_user(authorization: str = Header("")) -> dict[str, Any]:
@@ -320,6 +311,299 @@ def current_user_id(current_user: dict[str, Any]) -> str:
     if not uid:
         raise HTTPException(status_code=403, detail="Missing user identity in token")
     return uid
+
+
+def build_tenant_context(current_user: dict[str, Any], membership_role: str | None) -> TenantContext:
+    """Build trusted tenant identity from validated claims and membership role.
+
+    A tenant id is deliberately mandatory. Falling back to a user id would make
+    private mode convenient but would hide missing membership data when the
+    application becomes multi-tenant.
+    """
+    tenant_id = str(current_user.get("tenant_id") or "").strip()
+    if not tenant_id or not membership_role:
+        raise HTTPException(status_code=403, detail="Tenant context required")
+    roles_value = current_user.get("roles", [])
+    if isinstance(roles_value, str):
+        roles = {role.strip() for role in roles_value.split(",") if role.strip()}
+    elif isinstance(roles_value, (list, tuple, set, frozenset)):
+        roles = {str(role).strip() for role in roles_value if str(role).strip()}
+    else:
+        roles = set()
+    roles.add(membership_role)
+    return TenantContext(tenant_id=tenant_id, subject_id=current_user_id(current_user), roles=frozenset(roles))
+
+
+async def get_tenant_context(
+    current_user: dict[str, Any] = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> TenantContext:
+    """Resolve an active tenant membership for a validated access token."""
+    from sqlalchemy import select
+
+    from models.product_platform import TenantMembershipModel
+
+    tenant_id = str(current_user.get("tenant_id") or "").strip()
+    subject_id = current_user_id(current_user)
+    if not tenant_id:
+        raise HTTPException(status_code=403, detail="Tenant context required")
+    result = await session.execute(
+        select(TenantMembershipModel).where(
+            TenantMembershipModel.tenant_id == tenant_id,
+            TenantMembershipModel.user_id == subject_id,
+            TenantMembershipModel.status == "active",
+        )
+    )
+    membership = result.scalar_one_or_none()
+    if membership is None:
+        raise HTTPException(status_code=403, detail="Active tenant membership required")
+    return build_tenant_context(current_user, membership.role)
+
+
+def get_report_service(
+    session: AsyncSession = Depends(get_db_session),
+    current_user: dict[str, Any] = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
+) -> Any:
+    from services.report_service import ReportService
+
+    return ReportService(
+        session=session,
+        owner_id=current_user_id(current_user),
+        tenant_id=context.tenant_id,
+    )
+
+
+def get_inference_service(
+    session: AsyncSession = Depends(get_db_session),
+    user: dict[str, Any] = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
+) -> Any:
+    from repositories.ml_repository import MlRepository
+    from repositories.quote_repository import QuoteRepository
+    from services.inference_service import InferenceService
+
+    return InferenceService(
+        quote_repo=QuoteRepository(session=session),
+        model_repo=MlRepository(
+            session=session,
+            owner_id=context.subject_id,
+            tenant_id=context.tenant_id,
+        ),
+        owner_id=context.subject_id,
+        tenant_id=context.tenant_id,
+    )
+
+
+def get_signal_service(
+    session: AsyncSession = Depends(get_db_session),
+    current_user: dict[str, Any] = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
+) -> Any:
+    from services.signal_service import SignalService
+
+    return SignalService(
+        session=session,
+        owner_id=current_user_id(current_user),
+        tenant_id=context.tenant_id,
+    )
+
+
+def get_backtest_service(
+    session: AsyncSession = Depends(get_db_session),
+    context: TenantContext = Depends(get_tenant_context),
+) -> Any:
+    """Build a backtest service from the validated tenant membership."""
+    from repositories.backtest_repository import BacktestRepository
+    from services.backtest_service import BacktestService
+
+    return BacktestService(
+        repository=BacktestRepository(
+            session=session,
+            owner_id=context.subject_id,
+            tenant_id=context.tenant_id,
+        ),
+        owner_id=context.subject_id,
+        tenant_id=context.tenant_id,
+    )
+
+
+async def get_entitlement_snapshot(
+    context: TenantContext = Depends(get_tenant_context),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Load active plan/add-on state for the trusted tenant context."""
+    if settings.private_mode:
+        # Private-first mode still has a trusted tenant context, but must not
+        # depend on commercial plan/subscription tables. Read only active
+        # explicit denies so compliance/incident controls remain effective.
+        from sqlalchemy import or_, select
+
+        from models.product_platform import EntitlementGrantModel
+
+        now = datetime.now(UTC).replace(tzinfo=None)
+        deny_rows = await session.execute(
+            select(EntitlementGrantModel).where(
+                EntitlementGrantModel.tenant_id == context.tenant_id,
+                or_(EntitlementGrantModel.user_id.is_(None), EntitlementGrantModel.user_id == context.subject_id),
+                EntitlementGrantModel.effect == "deny",
+                or_(EntitlementGrantModel.starts_at.is_(None), EntitlementGrantModel.starts_at <= now),
+                or_(EntitlementGrantModel.ends_at.is_(None), EntitlementGrantModel.ends_at > now),
+            )
+        )
+        denies = [
+            {
+                "capability": row.capability,
+                "effect": row.effect,
+                "source": row.source,
+                "user_id": row.user_id,
+                "starts_at": row.starts_at,
+                "ends_at": row.ends_at,
+                "quota_limit": row.quota_limit,
+            }
+            for row in deny_rows.scalars().all()
+        ]
+        return snapshot_from_records(context.tenant_id, (), denies, ())
+
+    from sqlalchemy import or_, select
+
+    from models.product_platform import (
+        EntitlementGrantModel,
+        PlanEntitlementModel,
+        SubscriptionItemModel,
+        SubscriptionModel,
+    )
+
+    now = datetime.now(UTC).replace(tzinfo=None)
+    plan_rows = await session.execute(
+        select(SubscriptionItemModel.plan_id)
+        .join(SubscriptionModel, SubscriptionModel.id == SubscriptionItemModel.subscription_id)
+        .where(
+            SubscriptionModel.tenant_id == context.tenant_id,
+            SubscriptionModel.status == "active",
+            SubscriptionItemModel.status == "active",
+            SubscriptionItemModel.plan_id.is_not(None),
+        )
+    )
+    plan_ids = [plan_id for plan_id in plan_rows.scalars().all() if plan_id]
+
+    quota_rows = await session.execute(
+        select(PlanEntitlementModel.capability, PlanEntitlementModel.quota_limit).where(
+            PlanEntitlementModel.plan_id.in_(plan_ids or ["__none__"]),
+        )
+    )
+    plan_entitlements = [
+        {"capability": capability, "quota_limit": quota_limit}
+        for capability, quota_limit in quota_rows.all()
+    ]
+
+    grant_rows = await session.execute(
+        select(EntitlementGrantModel).where(
+            EntitlementGrantModel.tenant_id == context.tenant_id,
+            or_(EntitlementGrantModel.user_id.is_(None), EntitlementGrantModel.user_id == context.subject_id),
+            or_(EntitlementGrantModel.starts_at.is_(None), EntitlementGrantModel.starts_at <= now),
+            or_(EntitlementGrantModel.ends_at.is_(None), EntitlementGrantModel.ends_at > now),
+        )
+    )
+    grants = [
+        {
+            "capability": row.capability,
+            "effect": row.effect,
+            "source": row.source,
+            "user_id": row.user_id,
+            "starts_at": row.starts_at,
+            "ends_at": row.ends_at,
+            "quota_limit": row.quota_limit,
+        }
+        for row in grant_rows.scalars().all()
+    ]
+    return snapshot_from_records(context.tenant_id, plan_ids, grants, plan_entitlements)
+
+
+def require_capability(capability: Capability) -> Callable[..., Any]:
+    """FastAPI dependency enforcing one product capability."""
+
+    async def _check(
+        context: TenantContext = Depends(get_tenant_context),
+        snapshot: Any = Depends(get_entitlement_snapshot),
+    ) -> Any:
+        # Always run the pure decision engine first, even in private mode. It
+        # validates tenant/snapshot identity and preserves explicit compliance
+        # denies; private mode bypasses commercial entitlement only.
+        decision = EntitlementService().check(context, snapshot, capability)
+        if settings.private_mode:
+            if not decision.allowed and decision.reason.startswith("deny:"):
+                raise HTTPException(status_code=403, detail=f"Capability denied: {capability.value}")
+            return EntitlementDecision(capability, True, "mode:private")
+        if not decision.allowed:
+            raise HTTPException(status_code=403, detail=f"Capability required: {capability.value}")
+        return decision
+
+    _check.__name__ = "require_capability"
+    _check.__auth_guard__ = True  # type: ignore[attr-defined]
+    return _check
+
+
+async def consume_quota(
+    capability: Capability,
+    *,
+    request: Request,
+    context: TenantContext,
+    snapshot: Any,
+    amount: int = 1,
+) -> Any:
+    """Atomically charge a tenant's plan quota before an expensive operation.
+
+    Routes opt in with ``Depends(lambda ...: consume_quota(...))`` or by
+    wrapping this function in a small capability-specific dependency. Missing
+    Redis is a service-unavailable condition, never permission to bypass a
+    paid/free limit.
+    """
+    from product_platform.usage.redis_store import RedisUsageStore
+    from product_platform.usage.store import UsageLimit, UsageLimitExceeded
+
+    if settings.private_mode:
+        return None
+
+    maximum = snapshot.quota_for(capability)
+    if maximum is None:
+        return None
+    cache = get_cache()
+    client = getattr(cache, "client", None) if cache is not None else None
+    if client is None:
+        raise HTTPException(status_code=503, detail="Usage service unavailable")
+
+    period = datetime.now(UTC).strftime("%Y-%m")
+    operation_id = request.headers.get("Idempotency-Key")
+    try:
+        return await RedisUsageStore(client).consume(
+            UsageLimit(context.tenant_id, capability, period, maximum),
+            amount=amount,
+            operation_id=operation_id,
+        )
+    except UsageLimitExceeded as exc:
+        raise HTTPException(status_code=429, detail="Usage quota exceeded") from exc
+
+
+def require_quota(capability: Capability, *, amount: int = 1) -> Callable[..., Any]:
+    """Create an opt-in FastAPI dependency for metered capability usage."""
+
+    async def _check_quota(
+        request: Request,
+        context: TenantContext = Depends(get_tenant_context),
+        snapshot: Any = Depends(get_entitlement_snapshot),
+    ) -> Any:
+        return await consume_quota(
+            capability,
+            request=request,
+            context=context,
+            snapshot=snapshot,
+            amount=amount,
+        )
+
+    _check_quota.__name__ = "require_quota"
+    _check_quota.__auth_guard__ = True  # type: ignore[attr-defined]
+    return _check_quota
 
 
 def owned_scope(current_user: dict[str, Any]) -> str | None:
@@ -391,10 +675,17 @@ def get_portfolio_service(session: AsyncSession = Depends(get_db_session)) -> An
 def get_watchlist_service(
     session: AsyncSession = Depends(get_db_session),
     brsapi: Any = Depends(get_brsapi_query_service),
+    current_user: dict[str, Any] = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> Any:
     from services.watchlist_service import WatchlistService
 
-    return WatchlistService(session=session, brsapi=brsapi)
+    return WatchlistService(
+        session=session,
+        brsapi=brsapi,
+        user_id=current_user_id(current_user),
+        tenant_id=context.tenant_id,
+    )
 
 
 def get_multi_market_signal_service(session: AsyncSession = Depends(get_db_session)) -> Any:
@@ -480,10 +771,17 @@ def get_gold_live_service(
     return GoldLiveService(brsapi=brsapi)
 
 
-def get_gold_position_service(session: AsyncSession = Depends(get_db_session)) -> Any:
+def get_gold_position_service(
+    session: AsyncSession = Depends(get_db_session),
+    context: TenantContext = Depends(get_tenant_context),
+) -> Any:
     from services.gold.position_service import GoldFuturesPositionService
 
-    return GoldFuturesPositionService(session=session)
+    return GoldFuturesPositionService(
+        session=session,
+        owner_id=context.subject_id,
+        tenant_id=context.tenant_id,
+    )
 
 
 def get_domestic_gold_provider() -> Any:

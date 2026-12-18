@@ -8,10 +8,10 @@ Table: ``funds``
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
-from sqlalchemy import BigInteger, DateTime, Float, Integer, String, Text
+from sqlalchemy import BigInteger, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from models.base import Base, TimestampMixin
@@ -30,6 +30,16 @@ class FundModel(TimestampMixin, Base):
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True,
                                    comment="شناسه یکتای داخلی (مثلاً fund_abc123)")
+    # Optional until an exact provider-backed match is available.  A fund
+    # domain id or a ticker alone is not sufficient evidence for a canonical
+    # market instrument, so legacy rows are intentionally left unresolved.
+    instrument_id: Mapped[str | None] = mapped_column(
+        String(50),
+        ForeignKey("instrument_master.id"),
+        nullable=True,
+        index=True,
+        comment="شناسه مرجع instrument_master؛ فقط با تطبیق دقیق BrsApi",
+    )
     symbol: Mapped[str] = mapped_column(String(20), nullable=False, unique=True, index=True,
                                         comment="نماد صندوق (مثلاً آگاس)")
     name: Mapped[str] = mapped_column(String(200), nullable=False,
@@ -92,6 +102,13 @@ class FundModel(TimestampMixin, Base):
                                                     comment="منبع داده (tsetmc, brsapi, fundbase)")
     snapshot_date: Mapped[str | None] = mapped_column(String(10), nullable=True, index=True,
                                                       comment="تاریخ اسنپ‌شات (YYYY-MM-DD)")
+    # Discovery/dual-date migrations add these columns to the same table.  Keep
+    # them mapped so readers can use the authoritative source date when an old
+    # row has no value in the legacy ``snapshot_date`` text column.
+    gregorian_date: Mapped[date | None] = mapped_column(nullable=True, index=True)
+    shamsi_date: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    discovered_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     # NOTE: stored as a JSON **string** in the TEXT column (never a raw dict).
     # The repository serializes/deserializes it; keep the annotation honest
     # so SQLAlchemy does not try to bind a dict to a Text column.

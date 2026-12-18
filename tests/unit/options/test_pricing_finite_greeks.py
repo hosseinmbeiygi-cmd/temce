@@ -14,6 +14,7 @@ import math
 
 import pytest
 
+from domain.options.higher_order_greeks import charm, color, speed, ultima, vanna, vomma
 from domain.options.pricing import (
     black_scholes_call,
     black_scholes_price,
@@ -55,6 +56,12 @@ def test_underflowing_vol_sqrt_t_does_not_divide_by_zero() -> None:
     """Regression: positive sigma and T whose product underflows to 0.0."""
     assert black_scholes_call(100.0, 100.0, 1e-300, 0.2, 1e-300) == 0.0
     assert black_scholes_put(100.0, 100.0, 1e-300, 0.2, 1e-300) == 0.0
+
+
+@pytest.mark.parametrize("greek", [speed, charm, vanna, vomma, color, ultima])
+def test_higher_order_greeks_are_finite_when_volatility_time_underflows(greek) -> None:
+    value = greek(100.0, 100.0, 1e-300, 0.2, 1e-300)
+    assert math.isfinite(value)
 
 
 @pytest.mark.parametrize(

@@ -165,12 +165,12 @@ class ScreenerAIReportService:
         r = await session.execute(
             text(
                 """
-                SELECT dh.trade_date, dh.price_close, dh.price_max, dh.price_min,
+                SELECT jalali_to_gregorian(dh.date) AS trade_date,
+                       dh.price_close, dh.price_max, dh.price_min,
                        dh.trade_volume, dh.trade_value, dh.price_last_change_pct
-                FROM daily_history dh
-                JOIN symbols s ON s.id = dh.symbol_id
-                WHERE s.symbol = :sym
-                ORDER BY dh.trade_date DESC LIMIT 60
+                FROM brsapi_historical_daily dh
+                WHERE dh.symbol = :sym AND jalali_to_gregorian(dh.date) IS NOT NULL
+                ORDER BY dh.date DESC LIMIT 60
                 """
             ),
             {"sym": symbol},

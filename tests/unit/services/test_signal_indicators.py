@@ -27,7 +27,7 @@ def _reference_rsi(closes: list[float], period: int = PERIOD) -> float | None:
     losses = [max(-d, 0.0) for d in deltas]
     avg_gain = sum(gains[:period]) / period
     avg_loss = sum(losses[:period]) / period
-    for g, loss in zip(gains[period:], losses[period:]):
+    for g, loss in zip(gains[period:], losses[period:], strict=True):
         avg_gain = (avg_gain * (period - 1) + g) / period
         avg_loss = (avg_loss * (period - 1) + loss) / period
     if avg_loss < 1e-10:

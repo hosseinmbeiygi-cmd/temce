@@ -18,13 +18,19 @@ Sentiment = Literal["BULLISH", "BEARISH", "NEUTRAL"]
 
 @dataclass(frozen=True)
 class RatePair:
-    """Bid/ask pair with daily move and computed spread."""
+    """Bid/ask pair with daily move and computed spread.
+
+    ``is_live`` is False when the price came from the fixture baseline rather than
+    a live venue response, so downstream consumers can tell a degraded number from
+    a real one instead of treating every snapshot as equally trustworthy.
+    """
 
     name: str
     source: str
     buy_price: int
     sell_price: int
     daily_change_pct: float
+    is_live: bool = True
 
     @property
     def mid_price(self) -> float:
@@ -33,13 +39,18 @@ class RatePair:
 
 @dataclass(frozen=True)
 class RateSnapshot:
-    """One full market snapshot across all venues."""
+    """One full market snapshot across all venues.
+
+    ``degraded_venues`` names the fields whose value is a fixture baseline rather
+    than a live observation (for example ``("nima", "official_cbi")``).
+    """
 
     timestamp: datetime
     free: RatePair
     usdt: RatePair
     nima: RatePair
     official_cbi: int  # single rate, no bid/ask
+    degraded_venues: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

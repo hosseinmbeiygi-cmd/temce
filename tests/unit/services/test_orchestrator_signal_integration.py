@@ -126,6 +126,21 @@ def _mock_decision_engine_evaluate(
 
 class TestApplySignalDecision:
     @pytest.mark.asyncio
+    async def test_tehran_market_status_is_carried_into_candidate(self):
+        orchestrator = QuantSignalOrchestrator()
+        sig = _make_enriched_signal()
+        mock_engine = _mock_decision_engine_evaluate(verdict="release", grade="A")
+        with patch(
+            "services.signal_decision_engine.SignalDecisionEngine",
+            return_value=mock_engine,
+        ):
+            await orchestrator._apply_signal_decision(
+                [sig], market_open_by_market={"stock": False}
+            )
+        candidate = mock_engine.evaluate.call_args.args[0]
+        assert candidate.market_open is False
+
+    @pytest.mark.asyncio
     async def test_release_signal_stores_decision(self):
         """A released signal should have decision_verdict='release' and a grade."""
         orchestrator = QuantSignalOrchestrator()

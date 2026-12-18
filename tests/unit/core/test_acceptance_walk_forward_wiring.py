@@ -227,6 +227,9 @@ def test_report_never_serialises_non_finite_numbers():
     row = next(r for r in report["thresholds"] if r["threshold"] == "min_profit_factor")
 
     assert report["status"] == "PASS"  # winners-only clears the criterion
-    assert row["value"] is None  # ... without emitting Infinity
+    # BT-15: an infinite profit factor (no losing trades) is an honest "∞"
+    # marker — not null, which would contradict passed=True. Strings are
+    # JSON-safe under allow_nan=False.
+    assert row["value"] == "∞"
     assert row["passed"] is True
     json.dumps(report, allow_nan=False)  # raises if any non-finite float leaked

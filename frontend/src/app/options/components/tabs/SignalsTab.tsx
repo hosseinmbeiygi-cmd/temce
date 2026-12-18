@@ -18,6 +18,7 @@ import {
 import { useStaleGuard } from "@/lib/use-stale-guard";
 import { fmt } from "../helpers";
 import { CardSkeletonGrid } from "./Skeleton";
+import MarketSignalGate from "@/components/MarketSignalGate";
 
 type Market = "all" | "stock" | "commodity";
 
@@ -42,11 +43,13 @@ function dirIcon(bias: string) {
 }
 
 function Confidence({ score }: { score: number }) {
-  // 0..100 → colored chip
-  const tone = score >= 70 ? "text-emerald-400 border-emerald-600/40" : score >= 45 ? "text-amber-400 border-amber-600/40" : "text-slate-400 border-slate-700";
+  // The guarded strategy service emits a normalized 0..1 score. Keep support
+  // for legacy 0..100 payloads while always rendering a human percentage.
+  const percentage = Math.max(0, Math.min(100, score <= 1 ? score * 100 : score));
+  const tone = percentage >= 70 ? "text-emerald-400 border-emerald-600/40" : percentage >= 45 ? "text-amber-400 border-amber-600/40" : "text-slate-400 border-slate-700";
   return (
-    <span className={`px-2 py-0.5 rounded-full border font-bold font-mono text-[11px] ${tone}`} dir="ltr">
-      {score.toFixed(0)}%
+    <span className={`px-2 py-0.5 rounded-full border font-bold font-mono text-[11px] ${tone}`} dir="ltr" title="امتیاز داخلی است، نه دقت تاریخی">
+      امتیاز {percentage.toFixed(0)}%
     </span>
   );
 }
@@ -54,6 +57,7 @@ function Confidence({ score }: { score: number }) {
 export default function SignalsTab() {
   const [condition, setCondition] = useState("neutral");
   const [ivRank, setIvRank] = useState("50");
+  const [underlying, setUnderlying] = useState("");
   const [market, setMarket] = useState<Market>("all");
   const [payload, setPayload] = useState<SignalsResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -68,6 +72,7 @@ export default function SignalsTab() {
       const r = await fetchOptionsSignals({
         market_condition: condition,
         iv_rank: Number(ivRank) || 50,
+        underlying: underlying.trim() || undefined,
         guarded: true,
       });
       if (!isCurrent()) return;
@@ -89,7 +94,18 @@ export default function SignalsTab() {
 
   return (
     <div className="space-y-4">
+      <MarketSignalGate assetClass="option" />
       <div className="flex flex-wrap items-center gap-2">
+        <label className="flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-400">
+          <span>نماد پایه</span>
+          <input
+            aria-label="نماد پایه"
+            value={underlying}
+            onChange={(event) => setUnderlying(event.target.value)}
+            placeholder="مثلاً خودرو"
+            className="w-28 bg-transparent text-slate-100 outline-none"
+          />
+        </label>
         <div className="flex gap-1 bg-slate-900 border border-slate-800 rounded-xl p-1">
           {CONDITIONS.map((c) => (
             <button
@@ -139,11 +155,25 @@ export default function SignalsTab() {
         <div className="text-center text-rose-400 text-xs bg-rose-500/10 border border-rose-500/30 rounded-2xl py-3">{error}</div>
       )}
 
+      {payload?.status === "research_only" && payload.signals.length > 0 && (
+        <div
+          role="status"
+          className="rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-center text-xs leading-5 text-amber-200"
+        >
+          تحلیل تحقیقاتی است؛ ورود مجاز نیست. این امتیازها دقت تاریخی ۷۰٪ را
+          اثبات نمی‌کنند؛ فقط دروازهٔ محصولِ تأییدشده می‌تواند ورود را مجاز کند.
+        </div>
+      )}
+
       {loading && <CardSkeletonGrid />}
 
       {signals.length === 0 && !loading && !error && (
         <div className="text-center text-slate-500 text-sm py-12">
-          سیگنالی یافت نشد — شرایط بازار را انتخاب و دریافت بزنید. (فیلتر نقدشوندگی فعال است: نمادهای قفل‌شده حذف می‌شوند)
+          {payload?.reason === "market_chain_required"
+            ? "ورود مجاز نیست — ابتدا یک نماد پایه یا زنجیرهٔ معتبر بازار را از مسیر snapshot سرور بارگذاری کنید."
+            : payload?.reason === "no_liquid_chain"
+              ? "ورود مجاز نیست — در زنجیرهٔ دریافت‌شده نقدشوندگی کافی پیدا نشد."
+            : "سیگنالی یافت نشد — شرایط بازار را انتخاب و دریافت بزنید. (فیلتر نقدشوندگی فعال است: نمادهای قفل‌شده حذف می‌شوند)"}
         </div>
       )}
 
@@ -207,7 +237,12 @@ export default function SignalsTab() {
       </div>
 
       {payload && (
-        <div className="text-[10px] text-slate-600 text-center">{payload.legal_disclaimer}</div>
+        <div className="space-y-1 text-center text-[10px] text-slate-600">
+          {payload.status === "research_only" && (
+            <div className="text-amber-300">این خروجی تحلیل تحقیقاتی است؛ دقت تاریخی ۷۰٪ برای آن تأیید نشده و جایگزین دروازهٔ محصول نیست.</div>
+          )}
+          <div>{payload.legal_disclaimer}</div>
+        </div>
       )}
     </div>
   );

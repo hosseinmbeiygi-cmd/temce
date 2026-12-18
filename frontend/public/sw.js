@@ -1,4 +1,4 @@
-const CACHE_NAME = "iran-market-v1";
+const CACHE_NAME = "iran-market-v3";
 const STATIC_ASSETS = [
   "/",
   "/manifest.json",
@@ -28,6 +28,16 @@ function offlineJson() {
 }
 
 self.addEventListener("install", (event) => {
+  // Local dev must not stay controlled by a service worker: Turbopack changes
+  // chunk URLs on every recompile, so a cached app shell keeps reloading.
+  // Unregister on install so an SW left over from an older version removes
+  // itself even if the page's JS never gets a chance to run the cleanup.
+  const hostname = (self.location && self.location.hostname) || "";
+  const isLocalDev = ["localhost", "127.0.0.1", "[::1]"].includes(hostname);
+  if (isLocalDev) {
+    event.waitUntil(self.registration.unregister());
+    return;
+  }
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_ASSETS))
   );
@@ -59,7 +69,31 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Cache-first for static assets
+  // Navigations and hashed build chunks must never be cache-first: after a
+  // deploy the cached shell references chunks that no longer exist, Next
+  // reloads, the SW serves the stale shell again — an endless refresh loop.
+  // Network first, cache only as an offline fallback.
+  if (request.mode === "navigate") {
+    event.respondWith(
+      fetch(request)
+        .then((response) => {
+          if (response.ok) {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => undefined);
+          }
+          return response;
+        })
+        .catch(async () => (await caches.match(request)) || (await caches.match("/")) || offlineJson())
+    );
+    return;
+  }
+
+  if (url.pathname.startsWith("/_next/")) {
+    event.respondWith(fetch(request).catch(async () => (await caches.match(request)) || Response.error()));
+    return;
+  }
+
+  // Cache-first for genuinely static assets (icons, manifest, images).
   event.respondWith(
     caches.match(request).then((cached) => cached || fetch(request))
   );

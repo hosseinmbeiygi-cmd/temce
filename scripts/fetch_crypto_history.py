@@ -4,11 +4,11 @@ import os
 import sys
 import time
 
-import requests
-
 # Load API key from .env or environment
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from dotenv import load_dotenv
+
+from brsapi.legacy_guard import guarded_get, require_live_enabled
 
 load_dotenv()
 API_KEY = os.environ.get("BRSAPI_API_KEY", "")
@@ -22,7 +22,7 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 def fetch_crypto_symbols():
     params = {"key": API_KEY, "section": "cryptocurrency"}
-    resp = requests.get(BASE_URL, params=params, headers=HEADERS, timeout=60)
+    resp = guarded_get(BASE_URL, params=params, headers=HEADERS, timeout=60)
     data = resp.json()
     symbols = []
     if "cryptocurrency" in data:
@@ -33,7 +33,7 @@ def fetch_crypto_symbols():
 
 def fetch_history(symbol, date_start="1390-01-01", date_end="1405-05-01"):
     params = {"key": API_KEY, "history": 2, "symbol": symbol, "date_start": date_start, "date_end": date_end}
-    resp = requests.get(BASE_URL, params=params, headers=HEADERS, timeout=180)
+    resp = guarded_get(BASE_URL, params=params, headers=HEADERS, timeout=180)
     data = resp.json()
     return data.get("history_daily") or data.get("result")
 
@@ -44,6 +44,7 @@ def save_history(symbol, records):
     return len(records)
 
 def main():
+    require_live_enabled()
     symbols = fetch_crypto_symbols()
     print(f"Found {len(symbols)} crypto symbols")
     success = 0

@@ -71,7 +71,7 @@ def upgrade() -> None:
         elif "DOUBLE" in col_type:
             conn.execute(sa.text(f"ALTER TABLE screener_profiles ALTER COLUMN {col_name} TYPE DOUBLE PRECISION USING NULLIF({col_name}::text, '')::DOUBLE PRECISION"))
 
-    print("  ✅ Migration 0011 complete")
+    print("  OK Migration 0011 complete")
 
 
 def downgrade() -> None:
@@ -82,4 +82,4 @@ def downgrade() -> None:
     ]
     for col in cols:
         op.drop_column("screener_profiles", col)
-    print("  ✅ Downgrade 0011 complete")
+    print("  OK Downgrade 0011 complete")

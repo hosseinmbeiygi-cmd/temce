@@ -59,7 +59,7 @@ export default function CodalAuditPage() {
     queryFn: () => apiGet<{ data?: { items?: AuditRow[]; total?: number; total_pages?: number } }>("/codal-audit/summary?page=" + page + "&page_size=50&search=" + search + "&health=" + health + "&sort_by=" + sortBy + "&sort_dir=" + sortDir),
   });
 
-  const { data: stats, isLoading: stLoad } = useQuery({
+  const { data: stats } = useQuery({
     queryKey: ["ca-stats"],
     queryFn: () => apiGet<{ data?: AuditStatsData }>("/codal-audit/stats"),
   });

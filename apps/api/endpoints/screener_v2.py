@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 from contextlib import aclosing
-from typing import Any
+from decimal import Decimal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from apps.api.error_handlers import safe_error_message
 from core.config import settings
@@ -25,6 +27,7 @@ router = APIRouter()
 # ── Cache ──
 _CACHE: dict[str, tuple[float, Any]] = {}
 _CACHE_TTL = 60
+_UNIVERSE_LIMIT = 200
 
 
 def _cache_get(key: str) -> Any | None:
@@ -103,6 +106,26 @@ def _validate_sort_order(sort_order: str) -> str:
     return "asc" if isinstance(sort_order, str) and sort_order.lower() == "asc" else "desc"
 
 
+def _finite_json(value: Any) -> Any:
+    """Preserve real zeroes and serialize unavailable numeric readings as null."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, Decimal) and not value.is_finite():
+        return None
+    if isinstance(value, dict):
+        return {key: _finite_json(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_finite_json(item) for item in value]
+    return value
+
+
+def _toman(value: Any) -> float | None:
+    try:
+        return _finite_json(rial_to_toman_float(_finite_json(value), default=None))
+    except (TypeError, ValueError, ArithmeticError):
+        return None
+
+
 def _n(value: float | None, digits: int) -> float | None:
     """Round a measured value; pass an unmeasured one through as ``null``.
 
@@ -110,23 +133,24 @@ def _n(value: float | None, digits: int) -> float | None:
     client then drew as a real reading — RSI 0 is maximum oversold and %B 0 is a close on the
     lower band. Null is the only honest rendering of "no candles to compute on".
     """
+    value = _finite_json(value)
     return None if value is None else round(value, digits)
 
 
 def _item(r: Any) -> dict[str, Any]:
     """One screener row as the API returns it. Shared by GET and POST so the two never drift."""
-    return {
+    return _finite_json({
         "symbol": r.symbol,
         "name": r.name,
         "market": r.market,
         "industry": r.industry,
         "last_price": r.last_price,
         # User-facing unit. The raw fields above stay rial for existing consumers.
-        "last_price_toman": rial_to_toman_float(r.last_price, default=None),
+        "last_price_toman": _toman(r.last_price),
         "change_pct": r.change_pct,
         "volume": r.volume,
         "value": r.value,
-        "value_toman": rial_to_toman_float(r.value, default=None),
+        "value_toman": _toman(r.value),
         "currency": "TMN",
         "smc_score": _n(r.smc_score, 4),
         "phase": r.phase,
@@ -165,8 +189,8 @@ def _item(r: Any) -> dict[str, Any]:
         "pe_ratio": r.pe_ratio,
         "eps": r.eps,
         "market_value": r.market_value,
-        "market_value_toman": rial_to_toman_float(r.market_value, default=None),
-    }
+        "market_value_toman": _toman(r.market_value),
+    })
 
 
 async def _fetch_v2_market_data(
@@ -210,18 +234,97 @@ async def _fetch_v2_market_data(
 class ScreenerV2Request(BaseModel):
     """Request body for V2 screener filter."""
 
-    filters: list[dict[str, Any]] = Field(default_factory=list)
-    logic: str = Field("and")
-    sort_by: str = Field("composite_score")
-    sort_order: str = Field("desc")
+    filters: list[dict[str, Any]] = Field(default_factory=list, max_length=25)
+    logic: Literal["and", "or"] = "and"
+    sort_by: str = Field("composite_score", max_length=64)
+    sort_order: str = Field("desc", max_length=8)
     limit: int = Field(50, ge=1, le=200)
-    market: str | None = None
+    page: int = Field(1, ge=1)
+    page_size: int | None = Field(None, ge=1, le=200)
+    market: str | None = Field(None, max_length=40)
     min_score: float = Field(0.0, ge=-1.0, le=1.0)
     include_details: bool = Field(True)
-    # Advanced options
-    timeframe: str = Field("daily", description="daily, weekly, monthly")
-    risk_tolerance: str = Field("medium", description="low, medium, high")
-    signal_filter: str | None = Field(None, description="strong_buy, buy, neutral, sell, strong_sell")
+    timeframe: Literal["daily", "weekly", "monthly"] = "daily"
+    risk_tolerance: Literal["low", "medium", "high"] = "medium"
+    signal_filter: Literal["strong_buy", "buy", "neutral", "sell", "strong_sell"] | None = None
+
+    @field_validator("filters")
+    @classmethod
+    def validate_criteria(cls, criteria: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        valid_fields = VALID_SORT_COLUMNS | {
+            "symbol", "name", "market", "industry", "phase", "composite_signal", "trend_direction",
+            "volatility_regime", "volume_trend", "pattern_signal", "distance_to_support", "distance_to_resistance",
+        }
+        validated = []
+        for item in criteria:
+            field = item.get("field")
+            op = item.get("operator", "gte")
+            value = item.get("value")
+            if not isinstance(field, str) or field not in valid_fields:
+                raise ValueError("Unsupported screener filter field")
+            if not isinstance(op, str) or op not in {
+                "gte", "lte", "gt", "lt", "eq", "neq", "between", "contains", "in", "not_in"
+            }:
+                raise ValueError("Unsupported screener filter operator")
+            if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+                raise ValueError("Screener filter requires a numeric or text value")
+            if isinstance(value, str) and (not value.strip() or len(value) > 256):
+                raise ValueError("Screener filter requires a short, non-empty value")
+            condition = {"field": field, "operator": op, "value": value}
+            if op == "between":
+                upper = item.get("value_to")
+                if isinstance(upper, bool) or not isinstance(upper, (int, float, str)):
+                    raise ValueError("Screener filter requires an upper bound")
+                if isinstance(upper, str) and len(upper) > 256:
+                    raise ValueError("Screener filter requires a short upper bound")
+                condition["value_to"] = upper
+            validated.append(condition)
+            if op in {"gte", "lte", "gt", "lt", "between"}:
+                try:
+                    low = float(value)
+                    high = float(item["value_to"]) if op == "between" else low
+                    if not math.isfinite(low) or not math.isfinite(high) or high < low:
+                        raise ValueError
+                except (KeyError, ValueError, TypeError, OverflowError) as exc:
+                    raise ValueError("Screener filter requires finite, ordered bounds") from exc
+            else:
+                try:
+                    number = float(value)
+                except (TypeError, ValueError):
+                    continue
+                except OverflowError as exc:
+                    raise ValueError("Screener filter requires a finite value") from exc
+                if not math.isfinite(number):
+                    raise ValueError("Screener filter requires a finite value")
+        return validated
+
+
+def _paged_data(
+    results: list[Any],
+    stats: dict[str, Any],
+    *,
+    page: int,
+    size: int,
+    scanned: int,
+    include_details: bool = True,
+) -> dict[str, Any]:
+    total = len(results)
+    start = (page - 1) * size
+    items = [_item(row) for row in results[start:start + size]]
+    if not include_details:
+        for item in items:
+            for field in ("support_level", "resistance_level", "distance_to_support", "distance_to_resistance",
+                          "poc_price", "value_area_high", "value_area_low"):
+                item.pop(field, None)
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": size,
+        "total_pages": (total + size - 1) // size,
+        "stats": _finite_json(stats),
+        "universe": {"scope": "bounded_snapshot_sample", "scanned": scanned, "limit": _UNIVERSE_LIMIT},
+    }
 
 
 # ── Endpoints ──
@@ -261,7 +364,7 @@ async def screener_v2(
         return ApiResponse(success=True, data=cached)
 
     try:
-        instruments, market_watch, history_map = await _fetch_v2_market_data(limit=min(200, limit * 4))
+        instruments, market_watch, history_map = await _fetch_v2_market_data(limit=_UNIVERSE_LIMIT)
 
         if not instruments:
             return ApiResponse(
@@ -277,14 +380,12 @@ async def screener_v2(
             history_map=history_map,
             sort_by=sort_by,
             sort_order=sort_order,
-            limit=limit,
+            limit=len(instruments),
             min_score=min_score,
             market=market,
         )
 
-        items = [_item(r) for r in results]
-
-        data = {"items": items, "total": stats["total"], "stats": stats}
+        data = _paged_data(results, stats, page=page or 1, size=page_size or limit, scanned=len(instruments))
         _cache_set(cache_key, data)
         return ApiResponse(success=True, data=data)
 
@@ -311,9 +412,8 @@ async def screener_v2_filter(
     body.sort_by = _validate_sort_by(body.sort_by)
     body.sort_order = _validate_sort_order(body.sort_order)
 
-    filters_key = hashlib.md5(json.dumps(body.filters, default=str).encode(), usedforsecurity=False).hexdigest()
     cache_key = hashlib.md5(
-        f"v2f:{body.sort_by}:{body.sort_order}:{body.limit}:{body.min_score}:{body.market}:{filters_key}:{body.logic}".encode(),
+        ("v2f:" + json.dumps(body.model_dump(mode="json"), sort_keys=True, allow_nan=False)).encode(),
         usedforsecurity=False,
     ).hexdigest()
     cached = _cache_get(cache_key)
@@ -321,14 +421,14 @@ async def screener_v2_filter(
         return ApiResponse(success=True, data=cached)
 
     try:
-        instruments, market_watch, history_map = await _fetch_v2_market_data(limit=min(200, body.limit * 4))
+        instruments, market_watch, history_map = await _fetch_v2_market_data(limit=_UNIVERSE_LIMIT)
 
         if not instruments:
             return ApiResponse(
                 success=False, data={"items": [], "total": 0}, error={"message": "No market data available"}
             )
 
-        from services.smart_screener_v2 import ScreenerConfig, SmartScreenerV2, _RISK_CONFIGS
+        from services.smart_screener_v2 import _RISK_CONFIGS, ScreenerConfig, SmartScreenerV2
 
         risk_overrides = _RISK_CONFIGS.get(body.risk_tolerance, _RISK_CONFIGS["medium"])
         config = ScreenerConfig(
@@ -341,32 +441,29 @@ async def screener_v2_filter(
         )
         screener = SmartScreenerV2(config=config)
 
-        if body.signal_filter:
-            screener.config.min_pattern_confidence = 0.5
-
         results, stats = screener.batch_analyze(
             instruments=instruments,
             market_watch=market_watch,
             history_map=history_map,
             sort_by=body.sort_by,
             sort_order=body.sort_order,
-            limit=len(instruments),  # keep all; signal_filter applied after pagination
+            limit=len(instruments),  # paginate only after all filters
             min_score=body.min_score,
             market=body.market,
             filters=body.filters,
             filter_logic=body.logic,
         )
 
-        # Paginate after filtering
-        results = results[: body.limit]
-
-        # Apply signal filter
         if body.signal_filter:
             results = [r for r in results if r.composite_signal == body.signal_filter]
+            stats = screener._compute_stats(results, results)
 
-        items = [_item(r) for r in results]
-
-        data = {"items": items, "total": len(items), "stats": stats, "applied_filters": body.filters}
+        data = _paged_data(
+            results, stats, page=body.page, size=body.page_size or body.limit,
+            scanned=len(instruments), include_details=body.include_details,
+        )
+        data["applied_filters"] = body.filters
+        data["signal_filter"] = body.signal_filter
         _cache_set(cache_key, data)
         return ApiResponse(success=True, data=data)
 
@@ -382,7 +479,7 @@ async def screener_v2_filter(
 )
 async def compare_symbols(
     request: Request,
-    symbols: str = Query(..., description="Comma-separated symbol list"),
+    symbols: str = Query(..., max_length=640, description="Comma-separated symbol list"),
 ) -> ApiResponse[dict[str, Any]]:
     """Compare multiple symbols with detailed analytics."""
     client_ip = getattr(request, "client", None)
@@ -390,7 +487,7 @@ async def compare_symbols(
     if not _check_rate_limit(ip):
         return ApiResponse(success=False, data={"items": []}, error={"message": "Rate limit exceeded"})
 
-    symbol_list = [s.strip() for s in symbols.split(",") if s.strip()]
+    symbol_list = list(dict.fromkeys(s.strip() for s in symbols.split(",") if s.strip()))
     if len(symbol_list) < 2 or len(symbol_list) > 10:
         return ApiResponse(success=False, data={"items": []}, error={"message": "Provide 2-10 symbols"})
 
@@ -427,15 +524,27 @@ async def compare_symbols(
                     }
                     # Real candles per symbol. This endpoint used to pass an empty history, so
                     # every comparison it rendered was built from uncomputed indicators.
-                    rows = await svc.get_historical_daily(sym, limit=DAILY_HISTORY_DAYS)
-                    history = candles_from_daily_rows(rows)
+                    ins_code = str(s["ins_id"]) if s.get("ins_id") else None
+                    rows = await svc.get_historical_daily(sym, ins_id=ins_code, limit=DAILY_HISTORY_DAYS) if ins_code else []
+                    # The shared history query includes a symbol fallback, which
+                    # can mix securities after a symbol is reused or renamed.
+                    history = candles_from_daily_rows([row for row in rows if str(row.get("ins_id")) == ins_code])
                     result = screener.analyze_symbol(
                         sym, s.get("name", sym), s.get("market", ""), s.get("sector", ""), quote, history
                     )
                     item = _item(result)
+                    item["ins_code"] = ins_code
+                    item["snapshot_fetched_at"] = s.get("fetched_at")
                     results.append(item)
 
-                return ApiResponse(success=True, data={"items": results})
+                data = {
+                    "items": results,
+                    "unavailable_symbols": [sym for sym in symbol_list if sym not in snap_map],
+                    "snapshot_sample_limit": 500,
+                }
+                if not results:
+                    return ApiResponse(success=False, data=data, error={"message": "No requested symbols in the snapshot sample"})
+                return ApiResponse(success=True, data=data)
 
     except Exception as exc:
         logger.exception("Compare symbols failed: %s", exc)
@@ -446,6 +555,14 @@ async def compare_symbols(
         data={"items": []},
         error={"message": "No database session available"},
     )
+
+
+def _source_number(raw: Any) -> float | None:
+    try:
+        value = float(raw)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
 
 
 @router.get(
@@ -478,50 +595,47 @@ async def sector_analysis(
 
                 sector_data: dict[str, dict] = {}
                 for s in snapshots:
-                    sector = s.get("sector", "نامشخص")
-                    if not sector:
-                        sector = "نامشخص"
-                    if sector not in sector_data:
-                        sector_data[sector] = {
-                            "symbols": 0,
-                            "total_change": 0,
-                            "total_volume": 0,
-                            "up_count": 0,
-                            "total_market_value": 0,
-                        }
-                    sector_data[sector]["symbols"] += 1
-                    sector_data[sector]["total_change"] += float(s.get("price_last_change_pct", 0) or 0)
-                    sector_data[sector]["total_volume"] += int(s.get("trade_volume", 0) or 0)
-                    if float(s.get("price_last_change_pct", 0) or 0) > 0:
-                        sector_data[sector]["up_count"] += 1
-                    sector_data[sector]["total_market_value"] += float(s.get("market_value", 0) or 0)
+                    sector = s.get("sector") or "نامشخص"
+                    values = sector_data.setdefault(sector, {"symbols": 0, "change": [], "volume": [], "market_value": []})
+                    values["symbols"] += 1
+                    for source_key, output_key in (
+                        ("price_last_change_pct", "change"), ("trade_volume", "volume"), ("market_value", "market_value")
+                    ):
+                        measured = _source_number(s.get(source_key))
+                        if measured is not None:
+                            values[output_key].append(measured)
 
                 sectors = []
-                for name, data in sector_data.items():
-                    count = data["symbols"]
-                    avg_change = data["total_change"] / count if count else 0
-                    breadth = data["up_count"] / count if count else 0
-                    sectors.append(
-                        {
-                            "sector": name,
-                            "symbol_count": count,
-                            "avg_change_pct": round(avg_change, 2),
-                            "total_volume": data["total_volume"],
-                            "breadth": round(breadth, 4),
-                            "total_market_value": data["total_market_value"],
-                            "signal": "strong_buy"
-                            if avg_change > 3 and breadth > 0.7
-                            else "buy"
-                            if avg_change > 1 and breadth > 0.55
-                            else "sell"
-                            if avg_change < -3 and breadth < 0.3
-                            else "neutral",
-                        }
-                    )
+                for name, values in sector_data.items():
+                    changes = values["change"]
+                    avg_change = _finite_json(sum(changes) / len(changes)) if changes else None
+                    breadth = sum(change > 0 for change in changes) / len(changes) if changes else None
+                    signal = "not_measured"
+                    if avg_change is not None and breadth is not None:
+                        signal = (
+                            "strong_buy" if avg_change > 3 and breadth > 0.7
+                            else "buy" if avg_change > 1 and breadth > 0.55
+                            else "sell" if avg_change < -3 and breadth < 0.3
+                            else "neutral"
+                        )
+                    sectors.append({
+                        "sector": name,
+                        "symbol_count": values["symbols"],
+                        "change_measured_count": len(changes),
+                        "volume_measured_count": len(values["volume"]),
+                        "market_value_measured_count": len(values["market_value"]),
+                        "avg_change_pct": round(avg_change, 2) if avg_change is not None else None,
+                        "total_volume": _finite_json(sum(values["volume"])) if values["volume"] else None,
+                        "breadth": round(breadth, 4) if breadth is not None else None,
+                        "total_market_value": _finite_json(sum(values["market_value"])) if values["market_value"] else None,
+                        "signal": signal,
+                    })
 
-                sectors.sort(key=lambda x: x["avg_change_pct"], reverse=True)
-
-                data = {"sectors": sectors, "total_sectors": len(sectors)}
+                sectors.sort(key=lambda x: (x["avg_change_pct"] is not None, x["avg_change_pct"] or 0), reverse=True)
+                data = {
+                    "sectors": sectors, "total_sectors": len(sectors),
+                    "universe": {"scope": "bounded_snapshot_sample", "scanned": len(snapshots), "limit": 500},
+                }
                 _cache_set(cache_key, data)
                 return ApiResponse(success=True, data=data)
 

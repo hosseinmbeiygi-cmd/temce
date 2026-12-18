@@ -10,9 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.api.dependencies import get_db_session, get_news_service, require_roles
 from core.logging import get_logger
-from core.result import PaginatedResult
+from core.result import PaginatedResult, Result
 from domain.news.news_item import NewsItem
-from schemas.api.news import NewsRequest, NewsResponse, SymbolMatchMeta
+from schemas.api.news import NewsCreateRequest, NewsResponse, SymbolMatchMeta
 from schemas.common.responses import ApiResponse
 from services.news_service import NewsService
 
@@ -90,6 +90,14 @@ def parse_news_date_range(
 _refresh_status: dict[str, Any] = {"running": False, "last_run": None, "last_result": None}
 
 
+def _safe_refresh_error(exc: BaseException) -> dict[str, str]:
+    """Return refresh failure metadata without exposing provider/DB details."""
+    return {
+        "error_code": "refresh_failed",
+        "error_type": type(exc).__name__,
+    }
+
+
 def _item_to_response(item: NewsItem | dict[str, Any]) -> NewsResponse:
     """Convert a NewsItem domain object to a NewsResponse schema."""
     if isinstance(item, dict):
@@ -118,7 +126,9 @@ def _item_to_response(item: NewsItem | dict[str, Any]) -> NewsResponse:
     )
 
 
-async def _get_market_news(session: AsyncSession, limit: int = 50) -> list[NewsResponse]:
+async def _get_market_news(
+    session: AsyncSession, limit: int = 50
+) -> Result[list[NewsResponse]]:
     """
     Fallback: generate market news items from brsapi_symbol_snapshots
     when the news_articles table is empty.
@@ -153,10 +163,18 @@ async def _get_market_news(session: AsyncSession, limit: int = 50) -> list[NewsR
                 sentiment="positive" if change > 0 else "negative",
                 sentiment_score=change / 100 if change else 0,
             ))
-        return items
-    except Exception:
-        logger.exception("_get_market_news: failed to fetch snapshots")
-        return []
+        return Result.ok(items)
+    except Exception as exc:
+        # Do not include provider/DB exception text: a driver can echo a
+        # connection URL or other sensitive request details.
+        logger.error(
+            "_get_market_news: failed to fetch snapshots (error_type=%s)",
+            type(exc).__name__,
+        )
+        return Result.fail(
+            f"Market snapshot query failed: {exc}",
+            code="source_error",
+        )
 
 
 @router.get("")
@@ -184,7 +202,16 @@ async def list_news(
     result = await service.list_all(
         page, page_size, date_from=date_from, date_to=date_to, category=canonical_category
     )
-    if result.success and result.value and len(result.value.items) > 0:
+    if not result.success:
+        return ApiResponse[PaginatedResult[NewsResponse]](
+            success=False,
+            data=None,
+            error={
+                "message": result.error or "News query failed",
+                **({"code": result.error_code} if result.error_code else {}),
+            },
+        )
+    if result.value and len(result.value.items) > 0:
         paginated = result.value
         items = [_item_to_response(item) for item in paginated.items]
         # Defensive re-filter: the DB path already filters by category (so
@@ -214,7 +241,17 @@ async def list_news(
             success=True,
             data=PaginatedResult(items=[], total=0, page=page, page_size=page_size, total_pages=1),
         )
-    market_news = await _get_market_news(session, page_size)
+    market_result = await _get_market_news(session, page_size)
+    if not market_result.success:
+        return ApiResponse[PaginatedResult[NewsResponse]](
+            success=False,
+            data=None,
+            error={
+                "message": market_result.error or "Market snapshot query failed",
+                **({"code": market_result.error_code} if market_result.error_code else {}),
+            },
+        )
+    market_news = market_result.value or []
     if canonical_category and canonical_category != "market":
         market_news = [n for n in market_news if n.category == canonical_category]
     return ApiResponse[PaginatedResult[NewsResponse]](
@@ -234,7 +271,7 @@ async def list_news(
 # read — any self-registered account must not be able to inject it.
 @router.post("", dependencies=[Depends(require_roles("admin"))])
 async def create_news(
-    body: NewsRequest,
+    body: NewsCreateRequest,
     service: NewsService = Depends(get_news_service),
 ) -> ApiResponse[NewsResponse]:
     result = await service.create(**body.model_dump(exclude_none=True))
@@ -265,7 +302,16 @@ async def search_news(
         )
     date_from, date_to = date_range if date_range else (None, None)
     result = await service.search(q, page, page_size, date_from=date_from, date_to=date_to)
-    if result.success and result.value:
+    if not result.success:
+        return ApiResponse[PaginatedResult[NewsResponse]](
+            success=False,
+            data=None,
+            error={
+                "message": result.error or "News search failed",
+                **({"code": result.error_code} if result.error_code else {}),
+            },
+        )
+    if result.value:
         paginated = result.value
         return ApiResponse[PaginatedResult[NewsResponse]](
             success=True,
@@ -279,7 +325,7 @@ async def search_news(
         )
     return ApiResponse[PaginatedResult[NewsResponse]](
         success=True,
-        data=PaginatedResult(items=[], total=0, page=page, page_size=50, total_pages=1),
+        data=PaginatedResult(items=[], total=0, page=page, page_size=page_size, total_pages=1),
     )
 
 
@@ -319,6 +365,15 @@ async def news_by_symbol(
         )
     date_from, date_to = date_range if date_range else (None, None)
     result = await service.get_by_symbol(symbol, page, page_size, date_from=date_from, date_to=date_to)
+    if not result.success:
+        return ApiResponse[PaginatedResult[NewsResponse]](
+            success=False,
+            data=None,
+            error={
+                "message": result.error or "News symbol query failed",
+                **({"code": result.error_code} if result.error_code else {}),
+            },
+        )
     if result.success and result.value:
         paginated = result.value
         matched = sorted({s for item in paginated.items for s in (item.symbols or [])})
@@ -365,7 +420,25 @@ async def news_by_category(
         )
     date_from, date_to = date_range if date_range else (None, None)
     canonical = normalize_news_category(category)
-    result = await service.list_all(page, 50, date_from=date_from, date_to=date_to)
+    # Apply the category at the repository boundary. Filtering only the
+    # already-paged result could hide matching rows that fall after the first
+    # page and made the endpoint return inconsistent results for large feeds.
+    result = await service.list_all(
+        page,
+        50,
+        date_from=date_from,
+        date_to=date_to,
+        category=canonical,
+    )
+    if not result.success:
+        return ApiResponse[list[NewsResponse]](
+            success=False,
+            data=None,
+            error={
+                "message": result.error or "News category query failed",
+                **({"code": result.error_code} if result.error_code else {}),
+            },
+        )
     if result.success and result.value:
         paginated = result.value
         filtered = [i for i in paginated.items if (i.category if isinstance(i, NewsItem) else i.get("category", "")) == canonical]
@@ -379,20 +452,20 @@ async def news_by_category(
             success=True,
             data=[],
         )
-    market_news = [n for n in await _get_market_news(session, 50) if n.category == canonical]
-    if not market_news:
-        market_news = [NewsResponse(
-            id=f"category_{canonical}",
-            title=f"آخرین اخبار {canonical}",
-            summary=f"اخبار دسته {canonical}",
-            source="سامانه",
-            category=canonical,
-            symbols=[],
-            published_at="",
-            sentiment="neutral",
-            sentiment_score=0,
-            created_at="",
-        )]
+    market_result = await _get_market_news(session, 50)
+    if not market_result.success:
+        return ApiResponse[list[NewsResponse]](
+            success=False,
+            data=None,
+            error={
+                "message": market_result.error or "Market snapshot query failed",
+                **({"code": market_result.error_code} if market_result.error_code else {}),
+            },
+        )
+    market_news = [n for n in (market_result.value or []) if n.category == canonical]
+    # An empty category is a valid empty state. Never manufacture an article
+    # merely to make the UI non-empty; only persisted news or explicitly
+    # labelled market snapshots may be returned.
     return ApiResponse[list[NewsResponse]](
         success=True,
         data=market_news,
@@ -417,6 +490,15 @@ async def trending_news(
         )
     date_from, date_to = date_range if date_range else (None, None)
     result = await service.list_all(1, limit, date_from=date_from, date_to=date_to)
+    if not result.success:
+        return ApiResponse[list[NewsResponse]](
+            success=False,
+            data=None,
+            error={
+                "message": result.error or "Trending news query failed",
+                **({"code": result.error_code} if result.error_code else {}),
+            },
+        )
     if result.success and result.value:
         items = result.value.items
         if items:
@@ -425,7 +507,17 @@ async def trending_news(
                 data=[_item_to_response(item) for item in items[:limit]],
             )
     # Fallback to market news from symbol snapshots
-    market_news = await _get_market_news(session, limit)
+    market_result = await _get_market_news(session, limit)
+    if not market_result.success:
+        return ApiResponse[list[NewsResponse]](
+            success=False,
+            data=None,
+            error={
+                "message": market_result.error or "Market snapshot query failed",
+                **({"code": market_result.error_code} if market_result.error_code else {}),
+            },
+        )
+    market_news = market_result.value or []
     if market_news:
         return ApiResponse[list[NewsResponse]](success=True, data=market_news[:limit])
     # No trending data available — return empty list instead of placeholders
@@ -472,8 +564,11 @@ async def refresh_news() -> ApiResponse[dict[str, Any]]:
             }
             _refresh_status["last_run"] = datetime.now(UTC).isoformat()
         except Exception as e:
-            logger.exception("News refresh failed")
-            _refresh_status["last_result"] = {"error": str(e)}
+            logger.error(
+                "News refresh failed (error_type=%s)",
+                type(e).__name__,
+            )
+            _refresh_status["last_result"] = _safe_refresh_error(e)
         finally:
             _refresh_status["running"] = False
 
@@ -505,7 +600,7 @@ async def refresh_status() -> ApiResponse[dict[str, Any]]:
     )
 
 
-@router.get("/sources/health")
+@router.get("/sources/health", dependencies=[Depends(require_roles("admin"))])
 async def news_sources_health(
     notify: bool = Query(False, description="Also fire the Telegram alert (cooldown-gated)"),
     session: AsyncSession = Depends(get_db_session),

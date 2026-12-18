@@ -25,7 +25,7 @@ import asyncio
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from brsapi.client import get_client
@@ -96,7 +96,13 @@ BACKFILL_PHASES: dict[str, BackfillPhaseConfig] = {
 
 
 def _build_missing_symbols_query(phase: BackfillPhaseConfig) -> str:
-    """Return the SQL query used to find symbols needing backfill for a phase."""
+    """Return the SQL query used to find symbols needing backfill for a phase.
+
+    A symbol needs backfill when it has too few rows **or** when its stored
+    history has gone stale.  The old row-count-only test skipped symbols with
+    hundreds of old rows (e.g. 260 sessions ending 2026-11-11), so their feed
+    never refreshed while the rest of the market moved on.
+    """
     filter_clause = phase.count_filter
     if filter_clause:
         filter_clause = f" {filter_clause}"
@@ -104,14 +110,18 @@ def _build_missing_symbols_query(phase: BackfillPhaseConfig) -> str:
         SELECT i.symbol
         FROM instruments i
         LEFT JOIN (
-            SELECT symbol, COUNT({phase.count_column}) AS row_count
+            SELECT symbol,
+                   COUNT({phase.count_column}) AS row_count,
+                   MAX(created_at) AS last_write
             FROM {phase.table_name}{filter_clause}
             GROUP BY symbol
         ) t ON i.symbol = t.symbol
         WHERE i.symbol IS NOT NULL AND i.symbol != ''
           AND (i.status IS NULL OR i.status = 'active')
-          AND (t.row_count IS NULL OR t.row_count < :min_count)
-        ORDER BY t.row_count ASC NULLS FIRST, i.symbol ASC
+          AND (t.row_count IS NULL
+               OR t.row_count < :min_count
+               OR t.last_write < :stale_cut)
+        ORDER BY t.last_write ASC NULLS FIRST, i.symbol ASC
     """
 
 
@@ -121,6 +131,7 @@ async def get_symbols_needing_backfill(
     min_bars: int | None = None,
     phase: BackfillPhaseConfig | None = None,
     min_count: int | None = None,
+    stale_days: float = 2,
 ) -> list[str]:
     """
     Query the database for symbols that need backfill for the given phase.
@@ -129,14 +140,18 @@ async def get_symbols_needing_backfill(
     backward compatibility with callers that pass it as a keyword arg.
 
     Returns symbols from ``instruments`` that have fewer than ``min_count``
-    rows in the target backfill table.
+    rows in the target backfill table, or whose newest stored rows are older
+    than ``stale_days``.  Stale symbols are ordered first so a limited run
+    refreshes the oldest feeds before filling gaps.
     """
     if phase is None:
         phase = BACKFILL_PHASES["history"]
     threshold = min_count if min_count is not None else min_bars if min_bars is not None else phase.min_count
+    # Columns are `timestamp without time zone`; keep the bound parameter naive.
+    stale_cut = (datetime.now(UTC) - timedelta(days=stale_days)).replace(tzinfo=None)
     result = await session.execute(
         text(_build_missing_symbols_query(phase)),
-        {"min_count": threshold},
+        {"min_count": threshold, "stale_cut": stale_cut},
     )
     return [safe_row_str(row, idx=0) for row in result.fetchall()]
 

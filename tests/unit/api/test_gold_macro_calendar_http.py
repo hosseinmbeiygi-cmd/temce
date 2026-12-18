@@ -23,8 +23,14 @@ BASE = "/api/v1/gold/analytics"
 
 @pytest.fixture()
 def auth_headers() -> dict[str, str]:
-    """Writes under ``/api/v1/gold/`` are gated by SecurityMiddleware."""
-    token = create_access_token({"sub": "operator", "roles": ["user"], "type": "access"})
+    """Global calendar writes are restricted to the private operator/admin."""
+    token = create_access_token({"sub": "operator", "roles": ["admin"], "type": "access"})
+    return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture()
+def regular_auth_headers() -> dict[str, str]:
+    token = create_access_token({"sub": "regular-user", "roles": ["user"], "type": "access"})
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -171,6 +177,18 @@ class TestIranManualEvents:
 
         assert response.status_code == 401, response.text
         assert response.json()["code"] == "AUTH_REQUIRED"
+
+    def test_post_iran_event_requires_admin(self, client, regular_auth_headers) -> None:
+        response = client.post(
+            f"{BASE}/macro/iran-events",
+            json={
+                "event_id": "iran-fx-2026-10-20",
+                "event_date": "2026-10-20",
+            },
+            headers=regular_auth_headers,
+        )
+
+        assert response.status_code == 403, response.text
 
     def test_post_iran_event_validates_payload(self, client, auth_headers) -> None:
         response = client.post(

@@ -1,4 +1,4 @@
-"""Simulation tests for the crawler's hard 10,000-requests/day quota.
+"""Simulation tests for the crawler's hard 5,000-requests/day quota.
 
 No network and no PostgreSQL are involved: ``z.py`` is imported only for its
 quota ledger, with the state/journal paths redirected into ``tmp_path``.
@@ -22,6 +22,7 @@ os.environ.setdefault("DB_USER", "test-user")
 os.environ.setdefault("DB_PASSWORD", "test-pass")
 
 import z  # noqa: E402
+from brsapi import legacy_guard  # noqa: E402
 
 
 @pytest.fixture()
@@ -32,6 +33,10 @@ def quota(tmp_path, monkeypatch):
     monkeypatch.setattr(z, "MARKET_NO_DATA_FILE", str(tmp_path / "market_no_data.json"))
     monkeypatch.setattr(z, "DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(z, "MIN_DELAY_PER_REQ", 0.0)
+    # These tests exercise the offline parser/quota state machine with an
+    # injected fake session. The production legacy transport remains blocked
+    # and is covered by tests/unit/brsapi/test_legacy_direct_guards.py.
+    monkeypatch.setattr(legacy_guard, "require_governed_transport", lambda: None)
     z._HOLIDAYS.clear()
     z._NO_DATA.clear()
     yield tmp_path
@@ -85,9 +90,14 @@ def read_state():
         return json.load(f)
 
 
-def test_default_daily_limit_is_10000(quota):
-    assert z.DAILY_LIMIT == 10_000
-    assert make_limiter(z.DAILY_LIMIT).daily_limit == 10_000
+def test_default_daily_limit_is_provider_safe(quota):
+    assert z.DAILY_LIMIT == 5_000
+    assert make_limiter(z.DAILY_LIMIT).daily_limit == 5_000
+
+
+def test_daily_limit_cannot_be_raised_above_provider_safe_cap(quota):
+    with pytest.raises(ValueError, match="5000"):
+        make_limiter(z.DAILY_LIMIT + 1)
 
 
 def test_threads_cannot_exceed_cap(quota):
@@ -214,8 +224,8 @@ def test_clock_jump_forward_cannot_reset_cap(quota):
     assert limiter.acquire_slot() == (False, "ROLLING_LIMIT_EXCEEDED")
 
 
-def test_ten_thousand_requests_then_hard_stop(quota, monkeypatch):
-    """Full-scale simulation: exactly 10,000 grants, then the 10,001st is refused."""
+def test_provider_safe_daily_requests_then_hard_stop(quota, monkeypatch):
+    """Full-scale simulation: exactly 5,000 grants, then the next is refused."""
     monkeypatch.setattr(z.os, "fsync", lambda _fd: None)
     limiter = make_limiter(z.DAILY_LIMIT)
 
@@ -225,9 +235,9 @@ def test_ten_thousand_requests_then_hard_stop(quota, monkeypatch):
         assert allowed, f"refused early at {count}"
         granted += 1
 
-    assert granted == 10_000
+    assert granted == 5_000
     assert limiter.acquire_slot() == (False, "DAILY_LIMIT_EXCEEDED")
-    assert read_state()["requests_today"] == 10_000
+    assert read_state()["requests_today"] == 5_000
 
 
 def test_retries_consume_quota(quota, monkeypatch):

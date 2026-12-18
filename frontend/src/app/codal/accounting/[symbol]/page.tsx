@@ -8,7 +8,6 @@ import AppLayout from "@/components/layout/AppLayout";
 import Skeleton from "@/components/Skeleton";
 import { Card } from "@/components/ui/Card";
 import { apiGet } from "@/lib/api";
-import { formatDateShamsi } from "@/lib/dates";
 
 // ── Types ──────────────────────────────────────────────────────────
 
@@ -180,7 +179,7 @@ export default function CodalAccountingPage() {
   });
 
   // Fetch ratios
-  const { data: ratiosData, isLoading: ratiosLoading } = useQuery({
+  const { data: ratiosData } = useQuery({
     queryKey: ["codal-acct-ratios", decodedSymbol],
     queryFn: async () => {
       const res = await apiGet<{ success: boolean; data: RatiosResponse }>(

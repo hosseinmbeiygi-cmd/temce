@@ -38,3 +38,8 @@ class SignalModel(TimestampMixin, Base):
     actual_return_pct: Mapped[float | None] = mapped_column(Float)
     was_correct: Mapped[bool | None] = mapped_column(Boolean)
     checked_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # ``NULL`` means a system/reference-market signal visible to all
+    # authenticated users. Non-null values are private user-created signals;
+    # the API sets them from the authenticated principal, never from the body.
+    owner_id: Mapped[str | None] = mapped_column(String(50), index=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(50), index=True)

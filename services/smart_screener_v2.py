@@ -13,10 +13,11 @@ This module provides:
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 from core.logging import get_logger
+from services.screener_service import _number, _parse_numeric, build_real_quote_from_snapshot, screener_input_key
 from services.smart_money.advanced_analytics import AdvancedAnalysis, AdvancedAnalyticsEngine
 from services.smart_money.scoring_engine import ScoringEngine
 
@@ -27,12 +28,13 @@ logger = get_logger(__name__)
 NOT_MEASURED = "not_measured"
 
 
-def _as_sort_value(value: Any) -> Any:
-    """Numeric where it can be, otherwise a string — so one column never mixes types."""
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return str(value)
+def _as_sort_value(value: Any) -> tuple[int, float | str] | None:
+    number = _parse_numeric(value)
+    if number is not None:
+        return (0, number)
+    if isinstance(value, str) and value.strip() and value != NOT_MEASURED:
+        return (1, value.casefold())
+    return None
 
 
 # Composite-weight and risk-penalty presets keyed by risk_tolerance value.
@@ -62,6 +64,25 @@ _RISK_CONFIGS: dict[str, dict] = {
 
 # Resample factor: how many daily bars to collapse into one candle.
 _TIMEFRAME_RESAMPLE: dict[str, int] = {"daily": 1, "weekly": 5, "monthly": 20}
+
+# TSETMC/BrsApi uses Persian labels in some feeds and English labels in others.
+# A halted instrument must not enter a list that the UI presents as an entry
+# opportunity. Empty status is kept backward-compatible because older snapshots
+# did not carry a state field; a known non-tradable label fails closed.
+_NON_TRADABLE_STATE_TOKENS = (
+    "ممنوع",
+    "متوقف",
+    "تعلیق",
+    "suspend",
+    "halt",
+    "paused",
+    "closed",
+)
+
+
+def _is_tradeable_market_state(value: Any) -> bool:
+    normalized = str(value or "").strip().lower()
+    return not normalized or not any(token in normalized for token in _NON_TRADABLE_STATE_TOKENS)
 
 
 def _resample_history(history: list[dict[str, Any]], n: int) -> list[dict[str, Any]]:
@@ -266,10 +287,10 @@ class SmartScreenerV2:
     ) -> EnhancedScreenedSymbol:
         """Analyze a single symbol with full advanced analytics."""
         resample_n = _TIMEFRAME_RESAMPLE.get(self.config.timeframe, 1)
-        cache_key = f"analysis:{symbol}:{len(history)}:{self.config.timeframe}:{self.config.risk_multiplier}"
+        cache_key = screener_input_key(symbol, quote, history, sector_history, asdict(self.config))
         cached = self._get_cached(cache_key)
         if cached:
-            return cached
+            return replace(cached, name=name, market=market, industry=industry, details=cached.details.copy())
 
         # Resample daily bars to weekly/monthly if requested.
         analytics_history = _resample_history(history, resample_n) if resample_n > 1 else history
@@ -357,13 +378,17 @@ class SmartScreenerV2:
             value_area_high=advanced.volume_profile.value_area_high if measured else None,
             value_area_low=advanced.volume_profile.value_area_low if measured else None,
             volume_trend=advanced.volume_profile.volume_trend if measured else NOT_MEASURED,
-            pe_ratio=float(quote.get("pe_ratio", 0) or 0) or None,
-            eps=float(quote.get("eps", 0) or 0) or None,
-            market_value=float(quote.get("market_value", 0) or 0) or None,
+            pe_ratio=_parse_numeric(quote.get("pe_ratio")),
+            eps=_parse_numeric(quote.get("eps")),
+            market_value=_parse_numeric(quote.get("market_value")),
             advanced_analysis=advanced,
         )
+        if quote.get("snapshot_fetched_at"):
+            result.details["snapshot_fetched_at"] = quote["snapshot_fetched_at"]
+        if quote.get("time"):
+            result.details["provider_quote_time"] = str(quote["time"])
 
-        self._set_cached(cache_key, result)
+        self._set_cached(cache_key, replace(result, details=result.details.copy()))
         return result
 
     def _compute_technical_score(self, analysis: AdvancedAnalysis) -> float | None:
@@ -587,17 +612,27 @@ class SmartScreenerV2:
             w = watch_map.get(sym)
             if not w:
                 continue
+            if not _is_tradeable_market_state(w.get("state", w.get("status"))):
+                logger.info("Screener skipped non-tradable symbol %s (state=%r)", sym, w.get("state", w.get("status")))
+                continue
 
             # Build quote from watch data
+            close = _parse_numeric(w.get("close"))
+            last = _parse_numeric(w.get("last_price"))
+            if close is None or close <= 0:
+                close = last
+            if close is None or close <= 0:
+                continue
             quote = {
+                **(build_real_quote_from_snapshot(w["_snapshot"]) if isinstance(w.get("_snapshot"), dict) else {}),
                 "symbol": sym,
-                "price_close": w.get("close", 0) or w.get("last_price", 0),
-                "price_last": w.get("last_price", 0) or w.get("close", 0),
-                "price_high": w.get("high", 0) or w.get("price_max", 0),
-                "price_low": w.get("low", 0) or w.get("price_min", 0),
-                "price_change_pct": w.get("change", 0) or w.get("price_change_pct", 0),
-                "volume": w.get("volume", 0),
-                "value": w.get("value", 0),
+                "price_close": close,
+                "price_last": last if last is not None and last > 0 else close,
+                "price_high": _number(w.get("high"), _number(w.get("price_max"), close)),
+                "price_low": _number(w.get("low"), _number(w.get("price_min"), close)),
+                "price_change_pct": _number(w.get("change"), _number(w.get("price_change_pct"))),
+                "volume": max(0.0, _number(w.get("volume"))),
+                "value": max(0.0, _number(w.get("value"))),
                 "pe_ratio": w.get("pe_ratio"),
                 "eps": w.get("eps"),
                 "market_value": w.get("market_value"),
@@ -626,10 +661,16 @@ class SmartScreenerV2:
         # number, and treating it as one would push every short-history symbol to the top of
         # an ascending sort.
         reverse = sort_order.lower() != "asc"
-        measured_rows = [r for r in results if getattr(r, sort_by, None) is not None]
-        unmeasured_rows = [r for r in results if getattr(r, sort_by, None) is None]
-        measured_rows.sort(key=lambda r: _as_sort_value(getattr(r, sort_by)), reverse=reverse)
-        results = measured_rows + unmeasured_rows
+        measured_rows = []
+        unmeasured_rows = []
+        for row in sorted(results, key=lambda row: row.symbol):
+            key = _as_sort_value(getattr(row, sort_by, None))
+            if key is None:
+                unmeasured_rows.append(row)
+            else:
+                measured_rows.append((key, row))
+        measured_rows.sort(key=lambda pair: pair[0], reverse=reverse)
+        results = [row for _, row in measured_rows] + unmeasured_rows
 
         # Rank
         for i, r in enumerate(results, 1):
@@ -658,25 +699,30 @@ class SmartScreenerV2:
         """
         matches: list[bool] = []
         for f in filters:
+            if not isinstance(f, dict) or not isinstance(f.get("field"), str) or not isinstance(f.get("operator", "gte"), str):
+                matches.append(False)
+                continue
             field = f.get("field", "")
             operator = f.get("operator", "gte")
             value = f.get("value")
-            if value is None:
-                matches.append(True)
+            if value is None or value == "" or value == []:
+                matches.append(False)
                 continue
 
             # Get field value from the result object
             r_val = getattr(result, field, None)
-            if r_val is None:
+            if r_val is None or r_val == NOT_MEASURED:
                 r_val = result.details.get(field)
             if r_val is None:
                 matches.append(False)
                 continue
 
-            try:
-                r_val = float(r_val)
-                value = float(value)
-            except (TypeError, ValueError):
+            num_value = _parse_numeric(value)
+            num_row = _parse_numeric(r_val)
+            if operator in {"contains", "in", "not_in"} or num_value is None or num_row is None:
+                if (num_row is None and not isinstance(r_val, str)) or (num_value is None and not isinstance(value, (str, list))):
+                    matches.append(False)
+                    continue
                 # String comparison
                 r_str = str(r_val).lower()
                 v_str = str(value).lower()
@@ -687,15 +733,16 @@ class SmartScreenerV2:
                 elif operator == "contains":
                     matches.append(v_str in r_str)
                 elif operator == "in":
-                    values_list = [v.strip().lower() for v in v_str.split(",") if v.strip()]
+                    values_list = [str(v).strip().lower() for v in (value if isinstance(value, list) else v_str.split(",")) if str(v).strip()]
                     matches.append(r_str in values_list)
                 elif operator == "not_in":
-                    values_list = [v.strip().lower() for v in v_str.split(",") if v.strip()]
+                    values_list = [str(v).strip().lower() for v in (value if isinstance(value, list) else v_str.split(",")) if str(v).strip()]
                     matches.append(r_str not in values_list)
                 else:
                     matches.append(False)
                 continue
 
+            r_val, value = num_row, num_value
             if operator == "gte":
                 matches.append(r_val >= value)
             elif operator == "lte":
@@ -705,21 +752,12 @@ class SmartScreenerV2:
             elif operator == "lt":
                 matches.append(r_val < value)
             elif operator == "eq":
-                tolerance = max(abs(value) * 0.01, 0.001)
-                matches.append(abs(r_val - value) <= tolerance)
+                matches.append(r_val == value)
             elif operator == "neq":
-                tolerance = max(abs(value) * 0.01, 0.001)
-                matches.append(abs(r_val - value) > tolerance)
+                matches.append(r_val != value)
             elif operator == "between":
-                value_to = f.get("value_to")
-                if value_to is not None:
-                    try:
-                        num_value_to = float(value_to)
-                        matches.append(value <= r_val <= num_value_to)
-                    except (TypeError, ValueError):
-                        matches.append(False)
-                else:
-                    matches.append(False)
+                value_to = _parse_numeric(f.get("value_to"))
+                matches.append(value_to is not None and value <= r_val <= value_to)
             else:
                 matches.append(False)
 
@@ -741,7 +779,7 @@ class SmartScreenerV2:
         total = len(all_results)
 
         def _avg(field: str) -> float | None:
-            vals = [getattr(r, field) for r in all_results if getattr(r, field) is not None]
+            vals = [number for r in all_results if (number := _parse_numeric(getattr(r, field))) is not None]
             return round(sum(vals) / len(vals), 4) if vals else None
 
         measured = sum(1 for r in all_results if r.analytics_computed)

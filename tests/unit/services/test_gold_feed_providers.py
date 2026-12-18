@@ -5,6 +5,8 @@ All HTTP is served by ``httpx.MockTransport``; no real network calls.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import httpx
 import pytest
 
@@ -42,6 +44,32 @@ def test_brsapi_returns_ounce_price_and_timestamp() -> None:
     provider = BrsApiGoldSpotProvider(
         api_key="test-key", enabled=True, client=_mock_client(handler)
     )
+
+    assert provider.fetch() == {"price": 2_400.0, "timestamp": float(NOW)}
+
+
+def test_brsapi_default_path_uses_shared_client(monkeypatch) -> None:
+    import providers.gold_spot.brsapi as module
+    from core.result import Result
+
+    class FakeClient:
+        def __init__(self, *, api_key: str) -> None:
+            assert api_key == "test-key"
+
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+        async def fetch(self, endpoint, *, params=None, category_override=None):
+            assert endpoint is module.BrsApiEndpoints.GOLD_CURRENCY_PRO
+            assert params == {"section": "gold"}
+            assert category_override is None
+            return Result.ok(SimpleNamespace(data=_brsapi_payload()))
+
+    monkeypatch.setattr(module, "BrsApiClient", FakeClient)
+    provider = module.BrsApiGoldSpotProvider(api_key="test-key", enabled=True)
 
     assert provider.fetch() == {"price": 2_400.0, "timestamp": float(NOW)}
 

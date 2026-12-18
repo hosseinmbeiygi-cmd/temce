@@ -41,13 +41,13 @@ if str(_root) not in sys.path:
     sys.path.insert(0, str(_root))
 
 import core.database as _db
-from core.trading_constants import TRADING_DAYS_PER_YEAR_GLOBAL
 from backtesting.composer.indicator_registry import REGISTRY as INDICATOR_REGISTRY
 from backtesting.composer.indicator_registry import IndicatorSpec
 from backtesting.engine.simulator import BacktestSimulator
 from backtesting.strategies.signal_strategy import SignalStrategy
 from core.logging import get_logger
 from core.time import now_utc
+from core.trading_constants import TRADING_DAYS_PER_YEAR_GLOBAL
 
 logger = get_logger(__name__)
 

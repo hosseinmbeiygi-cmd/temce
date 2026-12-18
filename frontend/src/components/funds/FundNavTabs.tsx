@@ -118,14 +118,16 @@ export function NavLayersTab({ symbol }: { symbol: string }) {
     () =>
       points.map((p) => ({
         date: p.date,
-        stat: Number(p.nav_statistical ?? p.nav_redemption ?? p.nav_issue ?? 0),
-        issue: Number(p.nav_issue ?? 0),
-        redeem: Number(p.nav_redemption ?? 0),
+        stat: p.nav_statistical ?? null,
+        issue: p.nav_issue ?? null,
+        redeem: p.nav_redemption ?? null,
       })),
     [points]
   );
 
   if (isPending) return <Loading rows={5} />;
+  if (data?.status === "not_applicable")
+    return <Empty text={"\u004EAV \u0641\u0642\u0637 \u0628\u0631\u0627\u06CC \u0635\u0646\u062F\u0648\u0642\u200C\u0647\u0627 \u06A9\u0627\u0631\u0628\u0631\u062F \u062F\u0627\u0631\u062F"} icon={LineChart} />;
   if (!points.length)
     return <Empty text="تاریخچه NAV سه‌لایه موجود نیست" hint="پس از اولین همگام‌سازی صدور/ابطال، این نمودار پر می‌شود." icon={LineChart} />;
 
@@ -141,7 +143,7 @@ export function NavLayersTab({ symbol }: { symbol: string }) {
         </div>
         <AreaChartCard
           title="روند NAV آماری"
-          data={series.map((s) => ({ date: s.date, value: s.stat }))}
+          data={series.flatMap((s) => s.stat != null && s.stat > 0 ? [{ date: s.date, value: s.stat }] : [])}
           dataKey="value"
           height={250}
           strokeColor="#10b981"
@@ -166,7 +168,7 @@ export function NavLayersTab({ symbol }: { symbol: string }) {
               render: (r) => {
                 const i = Number(r.nav_issue);
                 const d = Number(r.nav_redemption);
-                if (!Number.isFinite(i) || !Number.isFinite(d) || !d) return "—";
+                if (!Number.isFinite(i) || !Number.isFinite(d) || i <= 0 || d <= 0) return "—";
                 const g = ((i - d) / d) * 100;
                 return <span className={g >= 0 ? "text-accent-emerald" : "text-accent-rose"} dir="ltr">{fmtPct(g)}</span>;
               },

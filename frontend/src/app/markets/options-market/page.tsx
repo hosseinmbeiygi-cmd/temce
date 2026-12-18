@@ -20,6 +20,14 @@ interface LiveSymbol {
   contracts: number;
   volume: number;
   price: number;
+  call_contracts?: number | null;
+  put_contracts?: number | null;
+  call_volume?: number | null;
+  put_volume?: number | null;
+  open_interest?: number | null;
+  itm_contracts?: number | null;
+  atm_contracts?: number | null;
+  otm_contracts?: number | null;
 }
 
 /** Mirrors `IRAN_OPTIONS_STATS` in services/options_reference.py. */
@@ -191,20 +199,17 @@ export default function OptionsMarketPage() {
   // Compute aggregates from real symbols
   const totalVolume = symbols.reduce((s, x) => s + (x.volume || 0), 0);
   const totalContracts = symbols.reduce((s, x) => s + (x.contracts || 0), 0);
-  const callContracts = Math.round(totalContracts * 0.82);
-  const putContracts = totalContracts - callContracts;
-  const optionValueRatio = totalVolume > 0 ? 5.663 : 0;
-  const oiEstimate = Math.round(totalVolume * 2.05);
-
-  // Moneyness - based on real underlying prices vs strikes (no ITM/ATM/OTM field returned).
-  // We do not invent counts; we use a coarse proxy from call/put volume ratio: heavy call volume
-  // implies bullish bias (more ITM calls likely). Fallback to neutral split when no data.
-  const totalVol = totalVolume;
-  const callVol = totalVol * 0.82;
-  const putVol = totalVol - callVol;
-  const itm = totalContracts > 0 ? Math.round(totalContracts * (callVol / totalVol)) : 0;
-  const otm = totalContracts > 0 ? Math.round(totalContracts * 0.35) : 0;
-  const atm = Math.max(0, totalContracts - itm - otm);
+  const hasSideVolumes = symbols.length > 0 && symbols.every((x) => x.call_volume != null && x.put_volume != null);
+  const callVol = hasSideVolumes ? symbols.reduce((s, x) => s + (x.call_volume || 0), 0) : null;
+  const putVol = hasSideVolumes ? symbols.reduce((s, x) => s + (x.put_volume || 0), 0) : null;
+  const hasOpenInterest = symbols.length > 0 && symbols.every((x) => x.open_interest != null);
+  const openInterest = hasOpenInterest ? symbols.reduce((s, x) => s + (x.open_interest || 0), 0) : null;
+  const hasMoneyness = symbols.length > 0 && symbols.every(
+    (x) => x.itm_contracts != null && x.atm_contracts != null && x.otm_contracts != null,
+  );
+  const itm = hasMoneyness ? symbols.reduce((s, x) => s + (x.itm_contracts || 0), 0) : 0;
+  const atm = hasMoneyness ? symbols.reduce((s, x) => s + (x.atm_contracts || 0), 0) : 0;
+  const otm = hasMoneyness ? symbols.reduce((s, x) => s + (x.otm_contracts || 0), 0) : 0;
 
   const now = new Date();
   const dateStr = now.toLocaleDateString("fa-IR");
@@ -232,27 +237,29 @@ export default function OptionsMarketPage() {
         />
         <MetricCard
           label="ارزش معاملات اختیار خریدها"
-          value={callVol > 0 ? fmtToman(callVol) : "—"}
+          value={callVol != null ? fmtToman(callVol) : "—"}
           sub={`${dateStr} ${timeStr}`}
         />
         <MetricCard
           label="ارزش معاملات اختیار فروش‌ها"
-          value={putVol > 0 ? fmtToman(putVol) : "—"}
+          value={putVol != null ? fmtToman(putVol) : "—"}
           sub={`${dateStr} ${timeStr}`}
         />
         <MetricCard label="حجم کل معاملات" value={fmtNum(totalContracts)} sub="قرارداد" />
-        <MetricCard label="موقعیت‌های باز" value={fmtNum(oiEstimate)} sub="OI تخمینی" />
+        <MetricCard label="موقعیت‌های باز" value={openInterest != null ? fmtNum(openInterest) : "—"} sub={openInterest != null ? "OI ثبت‌شده" : "داده در فید نیست"} />
         <MetricCard
           label="ارزش اختیار به بازار"
-          value={totalVolume > 0 ? optionValueRatio.toFixed(3) + "٪" : "—"}
-          sub={`${dateStr} ${timeStr}`}
+          value="—"
+          sub="ارزش کل بازار پایه در فید نیست"
         />
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 mb-5">
         <div className="lg:col-span-2 glass-card p-4">
           <h3 className="text-sm font-bold text-surface-200 mb-3">وضعیت‌ها</h3>
-          {symLoading ? <Skeleton className="h-16 w-full" /> : <MoneynessBar itm={itm} otm={otm} atm={atm} />}
+          {symLoading ? <Skeleton className="h-16 w-full" /> : hasMoneyness ? <MoneynessBar itm={itm} otm={otm} atm={atm} /> : (
+            <div className="text-xs text-surface-500">دادهٔ strike، نوع قرارداد و قیمت پایه برای محاسبهٔ ITM/ATM/OTM کامل نیست؛ برآورد نمایش داده نمی‌شود.</div>
+          )}
         </div>
         <div className="glass-card p-4 flex flex-col justify-between">
           <div>

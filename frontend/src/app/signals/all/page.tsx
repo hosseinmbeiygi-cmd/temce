@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useMemo } from "react";
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import AppLayout from "@/components/layout/AppLayout";
 import { Card, CardAction } from "@/components/ui/Card";
@@ -30,22 +30,6 @@ const MARKET_LABELS: Record<string, string> = {
   stock: "سهام", gold: "طلا", currency: "ارز",
   crypto: "رمزارز", option: "آپشن", commodity: "کالا", ime: "بورس کالا",
 };
-
-const MARKET_COLORS: Record<string, string> = {
-  stock: "#64FFDA", gold: "#FFD700", currency: "#FF6B6B",
-  crypto: "#A78BFA", option: "#38BDF8", commodity: "#FB923C", ime: "#94A3B8",
-};
-
-function fmtPrice(n: number): string {
-  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1)}B`;
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return n.toLocaleString("fa-IR");
-  return n.toFixed(2);
-}
-
-function fmtPct(n: number): string {
-  return `${n >= 0 ? "+" : ""}${n.toFixed(1)}%`;
-}
 
 export default function SignalsAllPage() {
   const [marketFilter, setMarketFilter] = useState("all");

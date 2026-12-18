@@ -23,6 +23,7 @@ AUTH = {"Authorization": "Bearer test-token"}
         ("POST", "/api/v1/news/refresh"),
         ("POST", "/api/v1/instruments"),
         ("POST", "/api/v1/funds/sync-all"),
+        ("POST", "/api/v1/funds/TEST/update"),
     ],
 )
 async def test_regular_user_cannot_write_reference_data(user_client, method: str, url: str) -> None:

@@ -4,7 +4,8 @@ import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import AppLayout from "@/components/layout/AppLayout";
 import Skeleton from "@/components/Skeleton";
-import { apiGet } from "@/lib/api";
+import DirectTsetmcPanel from "./DirectTsetmcPanel";
+import { apiGet, apiPost, getStoredAccessToken } from "@/lib/api";
 import {
   Activity,
   AlertTriangle,
@@ -28,7 +29,7 @@ import {
 //  Shared types
 // ──────────────────────────────────────────────────────────────────────────────
 
-type TabKey = "overview" | "sources" | "jobs" | "storage" | "diagnostics";
+type TabKey = "overview" | "sources" | "jobs" | "storage" | "diagnostics" | "direct-tsetmc";
 
 interface ApiSection {
   id: string;
@@ -67,7 +68,7 @@ interface PipelineSource {
   tables: string[];
   category: string;
   status: string;
-  pipeline_status: "ok" | "warning" | "failing" | "running" | "unknown";
+  pipeline_status: "ok" | "warning" | "failing" | "running" | "scheduled" | "unknown";
   last_run: { status: string; completed_at: string | null; duration_seconds: number; error: string | null } | null;
 }
 
@@ -117,10 +118,15 @@ interface QueueStats {
 
 interface DeadLetterSummary {
   total: number;
-  job_name_distribution: Record<string, number>;
-  error_categories: Record<string, number>;
-  top_errors: { error: string; count: number }[];
+  queue: string;
   window: string;
+  since: number | null;
+  job_names: { name: string; count: number }[];
+  error_categories: { category: string; count: number }[];
+  top_errors: { error: string; count: number }[];
+  repeated: { job_name: string; job_id: string; count: number }[];
+  repeated_messages: number;
+  malformed: number;
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -162,6 +168,7 @@ const STATUS_COLOR: Record<string, string> = {
   warning: "text-accent-amber",
   critical: "text-accent-rose",
   unknown: "text-surface-400",
+  scheduled: "text-surface-300",
   failing: "text-accent-rose",
   running: "text-accent-blue",
 };
@@ -171,6 +178,7 @@ const STATUS_BG: Record<string, string> = {
   warning: "bg-accent-amber/10 border-accent-amber/20",
   critical: "bg-accent-rose/10 border-accent-rose/20",
   unknown: "bg-surface-800/40 border-surface-700/30",
+  scheduled: "bg-surface-700/30 border-surface-600/40",
   failing: "bg-accent-rose/10 border-accent-rose/20",
   running: "bg-accent-blue/10 border-accent-blue/20",
 };
@@ -180,6 +188,7 @@ const STATUS_DOT: Record<string, string> = {
   warning: "bg-accent-amber",
   critical: "bg-accent-rose animate-pulse",
   unknown: "bg-surface-500",
+  scheduled: "bg-surface-400",
   failing: "bg-accent-rose animate-pulse",
   running: "bg-accent-blue animate-pulse",
 };
@@ -202,6 +211,7 @@ const STATUS_LABELS: Record<string, string> = {
   warning: "هشدار",
   critical: "بحرانی",
   unknown: "نامشخص",
+  scheduled: "زمانبندی شده",
   failing: "خطا",
   running: "در حال اجرا",
   success: "موفق",
@@ -230,6 +240,7 @@ const CATEGORY_CONFIG: Record<string, { label: string; color: string }> = {
 // ──────────────────────────────────────────────────────────────────────────────
 
 const TABS: { key: TabKey; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
+  { key: "direct-tsetmc", label: "دریافت مستقیم TSETMC", icon: CloudDownload },
   { key: "overview", label: "نمای کلی", icon: Activity },
   { key: "sources", label: "ورودی‌ها", icon: GitBranch },
   { key: "jobs", label: "کارها", icon: Zap },
@@ -381,9 +392,11 @@ function SourcesTab() {
       if (symbol) params.set("symbol", symbol);
       const qs = params.toString();
       const url = `/brsapi/manage/sync/${sectionId}${qs ? `?${qs}` : ""}`;
-      const res = await fetch(`/api/v1${url}`, { method: "POST" });
-      if (!res.ok) throw new Error(await res.text() || `HTTP ${res.status}`);
-      const result = await res.json() as { success: boolean; data?: { success: boolean; error: string | null; items_count: number; duration_ms: number; skipped: boolean }; error?: string };
+      // Route through apiPost: it attaches the in-memory Bearer token (the
+      // backend authenticates /manage/* with the Authorization header, not the
+      // refresh cookie) and adds the CSRF header itself. The previous raw
+      // fetch sent only credentials:"include", so every sync returned 401.
+      const result = await apiPost<{ success: boolean; data?: { success: boolean; error: string | null; items_count: number; duration_ms: number; skipped: boolean }; error?: string }>(url);
       if (!result.success || result.data?.success === false) {
         throw new Error(result.data?.error || result.error || "دریافت داده ناموفق بود");
       }
@@ -544,9 +557,41 @@ function BrsApiSectionCard({
   const [dateStart, setDateStart] = useState("");
   const [dateEnd, setDateEnd] = useState("");
   const [symbol, setSymbol] = useState("");
+  const [isDownloading, setIsDownloading] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
   const catCfg = CATEGORY_CONFIG[section.category] ?? { label: section.category, color: "border-r-surface-500" };
   const needsSymbol = section.id === "nav";
   const syncStatus = section.last_sync?.status ?? null;
+
+  async function handleDownloadCsv() {
+    setIsDownloading(true);
+    setDownloadError(null);
+    try {
+      // A plain <a download> cannot carry the Authorization header, so the
+      // admin-gated download endpoint answered 401 and the browser saved an
+      // error JSON as .csv. Fetch with the Bearer token, then save the blob.
+      const apiBase = process.env.NEXT_PUBLIC_API_URL || "/api/v1";
+      const token = getStoredAccessToken();
+      const res = await fetch(`${apiBase}/brsapi/manage/download/${section.id}?format=csv&limit=1000`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        credentials: "include",
+      });
+      if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
+      const blob = await res.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = `brsapi_${section.id}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(objectUrl);
+    } catch (err) {
+      setDownloadError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsDownloading(false);
+    }
+  }
 
   return (
     <div className={`glass-card overflow-hidden border-r-2 ${catCfg.color}`}>
@@ -616,11 +661,16 @@ function BrsApiSectionCard({
               ? <><span className="w-3 h-3 border-2 border-white/30 border-t-white rounded-full animate-spin" /> در حال دریافت...</>
               : <><CloudDownload className="w-3.5 h-3.5" /> دریافت و ذخیره</>}
           </button>
-          <a href={`/api/v1/brsapi/manage/download/${section.id}?format=csv&limit=1000`} download={`brsapi_${section.id}.csv`}
-            className="flex items-center gap-1 px-3 py-2 text-xs font-medium rounded-lg bg-surface-800 text-surface-300 hover:bg-surface-700 transition-all">
-            <Download className="w-3.5 h-3.5" /> CSV
-          </a>
+          <button onClick={handleDownloadCsv} disabled={isDownloading}
+            className="flex items-center gap-1 px-3 py-2 text-xs font-medium rounded-lg bg-surface-800 text-surface-300 hover:bg-surface-700 disabled:opacity-50 disabled:cursor-not-allowed transition-all">
+            {isDownloading
+              ? <span className="w-3 h-3 border-2 border-surface-500 border-t-surface-200 rounded-full animate-spin" />
+              : <Download className="w-3.5 h-3.5" />} CSV
+          </button>
         </div>
+        {downloadError && (
+          <p className="mt-2 text-[10px] text-accent-rose font-mono break-all">{downloadError}</p>
+        )}
       </div>
     </div>
   );
@@ -1021,14 +1071,14 @@ function DiagnosticsTab() {
           <div className="space-y-3">
             <div className="text-2xl font-bold font-mono text-surface-200">{dlSummary.total} <span className="text-sm font-normal text-surface-500">پیام</span></div>
 
-            {Object.keys(dlSummary.job_name_distribution).length > 0 && (
+            {(dlSummary.job_names?.length ?? 0) > 0 && (
               <div>
                 <p className="text-[11px] text-surface-500 mb-2">توزیع بر اساس نوع کار:</p>
                 <div className="space-y-1.5">
-                  {Object.entries(dlSummary.job_name_distribution)
-                    .sort((a, b) => b[1] - a[1])
+                  {[...dlSummary.job_names]
+                    .sort((a, b) => b.count - a.count)
                     .slice(0, 8)
-                    .map(([name, count]) => (
+                    .map(({ name, count }) => (
                       <div key={name} className="flex items-center gap-2">
                         <div className="flex-1 bg-surface-800 rounded h-1.5 overflow-hidden">
                           <div className="bg-accent-rose h-full" style={{ width: `${Math.min(100, (count / (dlSummary.total || 1)) * 100)}%` }} />
@@ -1153,6 +1203,7 @@ export default function DataAdminPage() {
       {/* Tab content */}
       {activeTab === "overview" && <OverviewTab />}
       {activeTab === "sources" && <SourcesTab />}
+      {activeTab === "direct-tsetmc" && <DirectTsetmcPanel />}
       {activeTab === "jobs" && <JobsTab />}
       {activeTab === "storage" && <StorageTab />}
       {activeTab === "diagnostics" && <DiagnosticsTab />}

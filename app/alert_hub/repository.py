@@ -4,7 +4,7 @@ import json
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.alert_hub.models import SymbolAssessmentSnapshotOut
@@ -17,10 +17,35 @@ ALERT_TABLE = "symbol_alerts"
 SNAP_TABLE = "symbol_assessment_snapshots"
 
 
-async def upsert_alert(session: AsyncSession, user_id: str, symbol: str, market: str, base_price: float, trigger_rules: dict[str, Any]) -> dict[str, Any]:
+def _owner_scope(model, *, user_id: str, tenant_id: str | None):
+    """Scope a personal row without guessing a tenant for legacy data."""
+
+    if tenant_id:
+        return and_(
+            model.user_id == user_id,
+            or_(model.tenant_id == tenant_id, model.tenant_id.is_(None)),
+        )
+    return model.user_id == user_id
+
+
+async def upsert_alert(
+    session: AsyncSession,
+    user_id: str,
+    symbol: str,
+    market: str,
+    base_price: float,
+    trigger_rules: dict[str, Any],
+    *,
+    tenant_id: str | None = None,
+) -> dict[str, Any]:
     from models.alert_hub import SymbolAlertModel
 
-    row = await session.execute(select(SymbolAlertModel).where(SymbolAlertModel.symbol == symbol, SymbolAlertModel.user_id == user_id))
+    row = await session.execute(
+        select(SymbolAlertModel).where(
+            SymbolAlertModel.symbol == symbol,
+            _owner_scope(SymbolAlertModel, user_id=user_id, tenant_id=tenant_id),
+        )
+    )
     existing = row.scalar_one_or_none()
     if existing:
         existing.market = market
@@ -33,6 +58,7 @@ async def upsert_alert(session: AsyncSession, user_id: str, symbol: str, market:
     else:
         obj = SymbolAlertModel(
             id=new_id("sal"),
+            tenant_id=tenant_id,
             user_id=user_id,
             symbol=symbol,
             market=market,
@@ -55,10 +81,21 @@ async def upsert_alert(session: AsyncSession, user_id: str, symbol: str, market:
     }
 
 
-async def deactivate_alert(session: AsyncSession, alert_id: str, user_id: str) -> bool:
+async def deactivate_alert(
+    session: AsyncSession,
+    alert_id: str,
+    user_id: str,
+    *,
+    tenant_id: str | None = None,
+) -> bool:
     from models.alert_hub import SymbolAlertModel
 
-    row = await session.execute(select(SymbolAlertModel).where(SymbolAlertModel.id == alert_id, SymbolAlertModel.user_id == user_id))
+    row = await session.execute(
+        select(SymbolAlertModel).where(
+            SymbolAlertModel.id == alert_id,
+            _owner_scope(SymbolAlertModel, user_id=user_id, tenant_id=tenant_id),
+        )
+    )
     alert = row.scalar_one_or_none()
     if not alert:
         return False
@@ -68,14 +105,23 @@ async def deactivate_alert(session: AsyncSession, alert_id: str, user_id: str) -
     return True
 
 
-async def list_user_alerts(session: AsyncSession, user_id: str) -> list[dict[str, Any]]:
+async def list_user_alerts(
+    session: AsyncSession,
+    user_id: str,
+    *,
+    tenant_id: str | None = None,
+) -> list[dict[str, Any]]:
     from models.alert_hub import SymbolAlertModel
 
-    result = await session.execute(select(SymbolAlertModel).where(SymbolAlertModel.user_id == user_id).order_by(SymbolAlertModel.created_at.desc()))
+    result = await session.execute(
+        select(SymbolAlertModel)
+        .where(_owner_scope(SymbolAlertModel, user_id=user_id, tenant_id=tenant_id))
+        .order_by(SymbolAlertModel.created_at.desc())
+    )
     alerts = result.scalars().all()
     out: list[dict[str, Any]] = []
     for a in alerts:
-        snap = await _find_latest_snapshot(session, a.symbol)
+        snap = await _find_latest_snapshot(session, a.symbol, user_id=user_id, tenant_id=tenant_id)
         out.append({
             "id": a.id,
             "symbol": a.symbol,
@@ -89,12 +135,25 @@ async def list_user_alerts(session: AsyncSession, user_id: str) -> list[dict[str
     return out
 
 
-async def _find_latest_snapshot(session: AsyncSession, symbol: str) -> dict[str, Any] | None:
+async def _find_latest_snapshot(
+    session: AsyncSession,
+    symbol: str,
+    *,
+    user_id: str,
+    tenant_id: str | None = None,
+) -> dict[str, Any] | None:
     from models.alert_hub import SymbolAssessmentSnapshotModel
 
     result = await session.execute(
         select(SymbolAssessmentSnapshotModel)
-        .where(SymbolAssessmentSnapshotModel.symbol == symbol)
+        .where(
+            SymbolAssessmentSnapshotModel.symbol == symbol,
+            _owner_scope(
+                SymbolAssessmentSnapshotModel,
+                user_id=user_id,
+                tenant_id=tenant_id,
+            ),
+        )
         .order_by(SymbolAssessmentSnapshotModel.last_evaluated_at.desc())
         .limit(1)
     )
@@ -114,11 +173,19 @@ async def _find_latest_snapshot(session: AsyncSession, symbol: str) -> dict[str,
     }
 
 
-async def save_snapshot(session: AsyncSession, task: Any, assessment: SymbolAssessmentSnapshotOut, user_id: str) -> dict[str, Any]:
+async def save_snapshot(
+    session: AsyncSession,
+    task: Any,
+    assessment: SymbolAssessmentSnapshotOut,
+    user_id: str,
+    *,
+    tenant_id: str | None = None,
+) -> dict[str, Any]:
     from models.alert_hub import SymbolAssessmentSnapshotModel
 
     obj = SymbolAssessmentSnapshotModel(
         id=new_id("sas"),
+        tenant_id=tenant_id,
         user_id=user_id,
         symbol=assessment.symbol,
         market=assessment.market_metrics.get("market", ""),
@@ -139,16 +206,28 @@ async def save_snapshot(session: AsyncSession, task: Any, assessment: SymbolAsse
     }
 
 
-async def cleanup_inactive_snapshots_for_user(session: AsyncSession, user_id: str) -> None:
+async def cleanup_inactive_snapshots_for_user(
+    session: AsyncSession,
+    user_id: str,
+    *,
+    tenant_id: str | None = None,
+) -> None:
     from models.alert_hub import SymbolAlertModel, SymbolAssessmentSnapshotModel
 
     active_symbols = await session.execute(
-        select(SymbolAlertModel.symbol).where(SymbolAlertModel.user_id == user_id, SymbolAlertModel.is_active.is_(True))
+        select(SymbolAlertModel.symbol).where(
+            _owner_scope(SymbolAlertModel, user_id=user_id, tenant_id=tenant_id),
+            SymbolAlertModel.is_active.is_(True),
+        )
     )
     keep = {row[0] for row in active_symbols.fetchall()}
     if not keep:
         return
-    result = await session.execute(select(SymbolAssessmentSnapshotModel).where(SymbolAssessmentSnapshotModel.user_id == user_id))
+    result = await session.execute(
+        select(SymbolAssessmentSnapshotModel).where(
+            _owner_scope(SymbolAssessmentSnapshotModel, user_id=user_id, tenant_id=tenant_id)
+        )
+    )
     for snap in result.scalars().all():
         if snap.symbol not in keep:
             await session.delete(snap)

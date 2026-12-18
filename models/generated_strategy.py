@@ -14,7 +14,11 @@ class GeneratedStrategyModel(TimestampMixin, Base):
     __tablename__ = "generated_strategies"
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbol: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    # Nullable for legacy rows whose owner cannot be inferred safely.
+    tenant_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
+    user_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
 
     # Strategy config (JSON)
     entry_indicator: Mapped[str | None] = mapped_column(String(50), index=True)
@@ -60,6 +64,7 @@ class GenerationBatchModel(TimestampMixin, Base):
     __tablename__ = "generation_batches"
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbols: Mapped[str | None] = mapped_column(Text)  # JSON array
     total_configs: Mapped[int | None] = mapped_column(Integer)
     pre_filtered: Mapped[int | None] = mapped_column(Integer)

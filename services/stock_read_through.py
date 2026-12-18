@@ -336,10 +336,11 @@ class StockReadThroughService:
             await self.session.execute(
                 text(
                     """
-                    SELECT trade_volume FROM daily_history
-                    WHERE symbol_id = (SELECT id FROM symbols WHERE code = :sym LIMIT 1)
+                    SELECT trade_volume FROM brsapi_historical_daily
+                    WHERE symbol = (SELECT symbol FROM symbols WHERE code = :sym LIMIT 1)
                       AND trade_volume IS NOT NULL
-                    ORDER BY trade_date DESC LIMIT 21
+                      AND jalali_to_gregorian(date) IS NOT NULL
+                    ORDER BY date DESC LIMIT 21
                     """
                 ),
                 {"sym": symbol},

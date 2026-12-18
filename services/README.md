@@ -374,4 +374,4 @@ python -m ruff check services/ --output-format=concise
 - اعداد فارسی/انگلیسی را نرمالسازی کنید (در orchestrator: `_normalize_digits`)
 - برای کوئریهای سنگین از `asyncio.gather` + `Semaphore` استفاده کنید (مثل `_fetch_smart_money_analyses`)
 - فاکتورهای اعتمادسنج (`ConfidenceScorer.WEIGHTS`) جمعشان باید 1.0 باشد
-- جدولهای `signal_accuracy` و `calibration_models` باید قبل از استفاده وجود داشته باشند (`_ensure_db_tables`)
+- جدول‌های `signal_accuracy` و `calibration_models` باید پیش از استفاده با migrationهای Alembic ایجاد شده باشند؛ مسیر runtime مجاز به اجرای DDL نیست و نبود schema باید fail-closed گزارش شود.

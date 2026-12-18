@@ -1,21 +1,21 @@
 """BrsApi History Fetch Service — fetches historical data from Gold_Currency_Pro.php.
 
-Uses requests (sync) in thread executor — mirrors the tested Python scripts exactly.
+The provider call is executed in a worker thread for the legacy synchronous
+surface, but the HTTP request itself always goes through ``BrsApiClient`` so
+the shared budget, retry policy and post-302 circuit are applied.
 """
 
 from __future__ import annotations
 
+import asyncio
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-import requests
-import urllib3
-
-from brsapi.budget import get_budget_governor
-from brsapi.config import get_brsapi_settings
+from brsapi.client import BrsApiClient
+from brsapi.config import BrsApiEndpoints, get_brsapi_settings
 from brsapi.quality import daily_bar_issues, normalize_jalali_date
 from core.logging import get_logger
 
@@ -23,18 +23,6 @@ logger = get_logger(__name__)
 
 _brsapi_settings = get_brsapi_settings()
 API_KEY = _brsapi_settings.api_key
-BASE_URL = "https://api.brsapi.ir/Market/Gold_Currency_Pro.php"
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Accept": "application/json, text/plain, */*",
-}
-
-# TLS verification is enabled by default (secure). Only suppress the
-# InsecureRequestWarning when the operator explicitly disabled verification
-# via BRSAPI_VERIFY_SSL=false.
-_VERIFY_SSL = _brsapi_settings.verify_ssl
-if not _VERIFY_SSL:
-    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 _executor = ThreadPoolExecutor(max_workers=2)
 
@@ -77,12 +65,27 @@ class FetchReport:
 _FETCH_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 
+async def _fetch_json(params: dict[str, object]) -> Any:
+    """Fetch one provider payload through the shared quota-aware client."""
+    client = BrsApiClient(api_key=API_KEY)
+    await client.start()
+    try:
+        result = await client.fetch(BrsApiEndpoints.GOLD_CURRENCY_PRO, params=params)
+        if not result.success or result.value is None:
+            raise RuntimeError(result.error or "BrsApi history request failed")
+        return result.value.data
+    finally:
+        await client.stop()
+
+
+def _fetch_json_sync(params: dict[str, object]) -> Any:
+    """Run the async shared client from the worker thread."""
+    return asyncio.run(_fetch_json(params))
+
+
 def _fetch_symbol_list_sync(section: str) -> list[str]:
     """Fetch symbol list (sync, called in thread)."""
-    params = {"key": API_KEY, "section": section}
-    resp = requests.get(BASE_URL, params=params, headers=HEADERS, verify=_VERIFY_SSL, timeout=60)
-    resp.raise_for_status()
-    data = resp.json()
+    data = _fetch_json_sync({"section": section})
 
     symbols: list[str] = []
     if "gold" in data:
@@ -100,10 +103,7 @@ def _fetch_symbol_list_sync(section: str) -> list[str]:
 
 def _fetch_crypto_symbols_sync() -> list[str]:
     """Fetch crypto symbol list (sync, called in thread)."""
-    params = {"key": API_KEY, "section": "cryptocurrency"}
-    resp = requests.get(BASE_URL, params=params, headers=HEADERS, verify=_VERIFY_SSL, timeout=60)
-    resp.raise_for_status()
-    data = resp.json()
+    data = _fetch_json_sync({"section": "cryptocurrency"})
 
     symbols: list[str] = []
     if "cryptocurrency" in data:
@@ -130,16 +130,12 @@ def _fetch_history_sync(
     date_end: str | None = None,
 ) -> list[dict[str, Any]] | None:
     """Fetch history for one symbol (sync, called in thread)."""
-    params = {
-        "key": API_KEY,
+    data = _fetch_json_sync({
         "history": 2,
         "symbol": symbol,
         "date_start": date_start,
         "date_end": date_end or _today_jalali(),
-    }
-    resp = requests.get(BASE_URL, params=params, headers=HEADERS, verify=_VERIFY_SSL, timeout=180)
-    resp.raise_for_status()
-    data = resp.json()
+    })
     records = data.get("history_daily") or data.get("result")
     if isinstance(records, list):
         return records
@@ -169,17 +165,12 @@ class HistoryFetchService:
     async def fetch_symbol_list(self, section: str = "gold,currency") -> list[str]:
         import asyncio
 
-        # Acquire a token on the CALLING event loop (the RateLimiter singleton
-        # uses asyncio.Lock — must not be used from a worker thread's own loop).
-        # The worker thread then only performs the plain sync requests call.
-        await get_budget_governor().acquire("commodity", endpoint="Gold_Currency_Pro.php")
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(_executor, _fetch_symbol_list_sync, section)
 
     async def fetch_crypto_symbols(self) -> list[str]:
         import asyncio
 
-        await get_budget_governor().acquire("commodity", endpoint="Gold_Currency_Pro.php")
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(_executor, _fetch_crypto_symbols_sync)
 
@@ -190,7 +181,6 @@ class HistoryFetchService:
     ) -> list[dict[str, Any]] | None:
         import asyncio
 
-        await get_budget_governor().acquire("commodity", endpoint="Gold_Currency_Pro.php")
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             _executor, _fetch_history_sync, symbol, date_start, date_end,

@@ -5,6 +5,8 @@ zero-move signal (exit == entry — very common for currency/gold) counts as
 correct instead of False. Strict > penalized flat signals and dragged recorded
 accuracy toward zero.
 """
+import inspect
+
 import pytest
 
 from services.signal_accuracy_tracker import SignalAccuracyTracker
@@ -76,4 +78,14 @@ async def test_zero_entry_guard(tracker):
     outcome = await tracker.evaluate_signal(_signal("buy"), entry_price=0.0, exit_price=100.0)
     assert outcome.actual_return_pct == 0.0
     assert outcome.direction_correct is False
+
+
+def test_accuracy_queries_exclude_incomplete_or_temporally_invalid_outcomes():
+    market_query = inspect.getsource(SignalAccuracyTracker.get_accuracy_by_market)
+    symbol_query = inspect.getsource(SignalAccuracyTracker.get_accuracy_by_symbol)
+
+    for query in (market_query, symbol_query):
+        assert "actual_return_pct IS NOT NULL" in query
+        assert "direction_correct IS NOT NULL" in query
+        assert "outcome_set_at >= generated_at" in query
 

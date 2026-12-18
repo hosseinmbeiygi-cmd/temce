@@ -3,10 +3,7 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import AppLayout from "@/components/layout/AppLayout";
-import { Card, CardAction } from "@/components/ui/Card";
 import { apiGet } from "@/lib/api";
-import SSRSafe from "@/components/SSRSafe";
-import SignalCard from "@/components/signals/SignalCard";
 import SignalDetailModal from "@/components/signals/SignalDetailModal";
 import type { EnrichedSignal } from "@/lib/types";
 
@@ -14,12 +11,14 @@ interface MultiMarketResponse {
   success: boolean;
   data?: {
     signals: EnrichedSignal[];
+    no_signal_reason?: "stale_snapshot" | "building" | "no_confirmed_release";
     summary: {
       total_signals: number;
       buy_count: number;
       sell_count: number;
       hold_count: number;
       avg_confidence: number;
+      stock_ml_status?: "research_only" | "disabled";
     };
     accuracy: Record<string, number>;
     generated_at: string;
@@ -38,7 +37,7 @@ function fmtPct(n: number): string {
 }
 
 export default function SignalsStocksPage() {
-  const [timeframe, setTimeframe] = useState<"daily" | "2day" | "all">("daily");
+  const [timeframe, setTimeframe] = useState<"5m" | "15m" | "daily" | "2day" | "all">("daily");
   const [signalFilter, setSignalFilter] = useState<"all" | "buy" | "sell" | "hold">("buy");
   const [selectedSignal, setSelectedSignal] = useState<EnrichedSignal | null>(null);
 
@@ -60,7 +59,11 @@ export default function SignalsStocksPage() {
     staleTime: 30_000,
   });
 
-  const signals = data?.signals ?? [];
+  const signals = error || data?.no_signal_reason === "stale_snapshot" ? [] : data?.signals ?? [];
+  const noSignalMessage = error ? "دریافت دادهٔ تازه ناموفق بود؛ سیگنال فعال نمایش داده نمی‌شود."
+    : data?.no_signal_reason === "stale_snapshot" ? "داده‌ها قدیمی‌اند؛ سیگنال قابل اقدام نداریم."
+    : data?.no_signal_reason === "building" ? "داده‌ها در حال بررسی‌اند؛ هنوز سیگنالی تأیید نشده."
+    : data?.no_signal_reason === "no_confirmed_release" ? "در این فیلتر سیگنال تأییدشده‌ای نداریم." : null;
   const summary = data?.summary;
   const accuracy = data?.accuracy ?? {};
 
@@ -76,7 +79,7 @@ export default function SignalsStocksPage() {
       {/* Filters */}
       <div className="flex flex-wrap items-center gap-3 mb-4">
         <div className="flex bg-surface-800 border border-surface-700 rounded-lg overflow-hidden">
-          {(["daily", "2day", "all"] as const).map((tf) => (
+          {(["5m", "15m", "daily", "2day", "all"] as const).map((tf) => (
             <button
               key={tf}
               onClick={() => setTimeframe(tf)}
@@ -86,7 +89,7 @@ export default function SignalsStocksPage() {
                   : "text-surface-400 hover:text-surface-200 hover:bg-surface-700/50"
               }`}
             >
-              {tf === "daily" ? "روزانه" : tf === "2day" ? "۲ روزه" : "همه"}
+              {tf === "5m" ? "۵ دقیقه‌ای" : tf === "15m" ? "۱۵ دقیقه‌ای" : tf === "daily" ? "روزانه" : tf === "2day" ? "۲ روزه" : "همه"}
             </button>
           ))}
         </div>
@@ -117,6 +120,10 @@ export default function SignalsStocksPage() {
         )}
       </div>
 
+      {noSignalMessage && <p role="status" className="mb-3 text-sm text-accent-amber">{noSignalMessage}</p>}
+      {summary?.stock_ml_status === "research_only" && (
+        <p className="mb-3 text-xs text-surface-400">مدل یادگیری ماشین هنوز برای صدور سیگنال بورس تأیید نشده است.</p>
+      )}
       {/* Stock Accuracy */}
       {!isLoading && accuracy.stock != null && (
         <div className="glass-card p-3 mb-4 flex items-center gap-4">
@@ -151,7 +158,7 @@ export default function SignalsStocksPage() {
       )}
 
       {/* Stock Signals */}
-      {!isLoading && signals.length === 0 && !error && (
+      {!isLoading && signals.length === 0 && !error && !noSignalMessage && (
         <div className="glass-card p-12 text-center">
           <span className="material-icons text-5xl text-surface-600 mb-3 block">show_chart</span>
           <p className="text-sm text-surface-400">هیچ سیگنال سهامی یافت نشد</p>

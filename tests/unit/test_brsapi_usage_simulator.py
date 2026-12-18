@@ -238,15 +238,17 @@ class TestNewScenarios(unittest.TestCase):
             self.assertLessEqual(s["max5min"], 1000, name)
 
     def test_all_max_combined_ceiling_holds(self):
-        result = self._run("all-max", daily=10000, five_min=1000)
+        # The production key policy is capped centrally at 5,000/day even if
+        # a caller supplies a larger scenario limit.
+        result = self._run("all-max", daily=5000, five_min=1000)
         self.assertTrue(result.ok)
         # Daily cap is the binding constraint under full simultaneous load.
-        self.assertEqual(result.max_daily, 10000)
+        self.assertEqual(result.max_daily, 5000)
         self.assertLessEqual(result.max_5min, 1000)
         self.assertGreater(result.total_rejected, 0)
 
     def test_starvation_others_still_get_through_or_wait(self):
-        result = self._run("starvation", daily=10000, five_min=1000)
+        result = self._run("starvation", daily=5000, five_min=1000)
         self.assertTrue(result.ok)
         self.assertEqual(len(result.starvation_stats), 4)
         # The shared 5-min window caps EVERYONE (incl. the hog) at 1,000.
@@ -257,10 +259,11 @@ class TestNewScenarios(unittest.TestCase):
             # (An exact count is not asserted: it depends on the virtual clock's
             # step arithmetic, and it used to be pinned to the old 5-minute run.)
             self.assertGreater(s["hog_accepted"], s["accepted"], cat)
-            # The others may be heavily delayed but must still get through:
-            # they queue behind the window instead of being rejected.
-            self.assertEqual(s["rejected"], 0, cat)
+            # The others get service while budget remains. Once the shared
+            # 5,000/day ceiling is exhausted, fail-fast rejection is correct
+            # and must not be mistaken for a window bypass.
             self.assertGreater(s["accepted"], 0, cat)
+        self.assertGreater(result.total_rejected, 0)
 
     def test_starvation_small_daily_budget_others_get_rejected(self):
         # When the hog also eats the daily budget, the others are rejected
@@ -274,7 +277,7 @@ class TestNewScenarios(unittest.TestCase):
         self.assertLessEqual(result.max_daily, 800)
 
     def test_max_stress_never_exceeds_caps(self):
-        result = self._run("max-stress", daily=10000, five_min=1000)
+        result = self._run("max-stress", daily=5000, five_min=1000)
         self.assertTrue(result.ok)
         self.assertLessEqual(result.max_5min, 1000)
         self.assertLessEqual(result.max_daily, 10000)

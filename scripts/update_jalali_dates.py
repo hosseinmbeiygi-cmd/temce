@@ -1,11 +1,10 @@
 #!/usr/bin/env python
 """Update existing transaction rows with Jalali date column."""
-import sqlite3
 import logging
+import sqlite3
 from pathlib import Path
 
 import psycopg2
-from persiantools.jdatetime import JalaliDate
 
 from core.config import get_settings
 

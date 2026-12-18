@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from pathlib import Path
 
 from core.logging import get_logger
@@ -41,6 +42,24 @@ DEFAULT_SYMBOLS: list[str] = [
     "کمند",
     "آگاس",
 ]
+
+# Names from the exact, unique TSETMC catalog entries archived on 2026-12-06.
+_DEFAULT_STOCK_NAMES = {
+    "خساپا": "سایپا",
+    "خودرو": "ایران خودرو",
+    "ذوب": "ذوب آهن اصفهان",
+    "شبندر": "پالایش نفت بندرعباس",
+    "شتران": "پالایش نفت تهران",
+    "شپنا": "پالایش نفت اصفهان",
+    "فایرا": "آلومینیوم ایران",
+    "فخوز": "فولاد خوزستان",
+    "فملی": "ملی صنایع مس ایران",
+    "فولاد": "فولاد مبارکه اصفهان",
+    "وبملت": "بانک ملت",
+    "پارسان": "گسترش نفت و گاز پارسیان",
+    "کگل": "معدنی و صنعتی گل گهر",
+}
+
 
 # Known fund symbols — domain-owned (were in services/fund_sync_service).
 KNOWN_FUND_SYMBOLS: list[str] = [
@@ -390,7 +409,7 @@ def _build_catalog() -> list[dict[str, str]]:
 
     # Popular stocks (watchlist defaults)
     for sym in DEFAULT_SYMBOLS:
-        _add(sym)
+        _add(sym, name=_DEFAULT_STOCK_NAMES.get(sym, ""))
 
     # Known fund symbols (sector: صندوق)
     for sym in KNOWN_FUND_SYMBOLS:
@@ -477,46 +496,69 @@ def sector_summary() -> list[dict[str, str | int]]:
     ]
 
 
+_SEARCH_TRANSLATION = str.maketrans({
+    "\u064a": "\u06cc", "\u0649": "\u06cc", "\u0643": "\u06a9",
+    "\u200c": " ", "\u200d": " ", "\u0640": None,
+    **{chr(0x0660 + i): str(i) for i in range(10)},
+    **{chr(0x06F0 + i): str(i) for i in range(10)},
+})
+
+
+def normalize_search_text(value: str) -> str:
+    """Search key only: never rewrite the display ticker or stored identity."""
+    clean = unicodedata.normalize("NFKC", value or "").casefold().translate(_SEARCH_TRANSLATION)
+    return " ".join("".join(ch for ch in clean if unicodedata.category(ch) != "Mn").split())
+
+
+def search_rank(query: str, symbol: str, name: str) -> int:
+    """Exact ticker before prefixes, names, and finally transliteration."""
+    return _rank_keys(*(normalize_search_text(x).replace(" ", "") for x in (query, symbol, name)))
+
+
+def _rank_keys(q: str, t: str, n: str) -> int:
+    if not q:
+        return 7
+    if q == t:
+        return 0
+    if t.startswith(q):
+        return 1
+    if q == n:
+        return 2
+    if n.startswith(q):
+        return 3
+    if q in t:
+        return 4
+    if q in n:
+        return 5
+    return 6
+
+_SEARCH_KEYS = [
+    tuple(normalize_search_text(item[field]).replace(" ", "") for field in ("symbol", "name"))
+    for item in _CATALOG
+]
+_TICKER_TRANSLIT = _build_translit_regexes([{"symbol": item["symbol"]} for item in _CATALOG])
+
+
 def search(query: str, limit: int = DEFAULT_LIMIT) -> list[dict[str, str]]:
-    """Case-insensitive substring search over symbol and name.
-
-    Persian names/symbols are also matched by their Finglish (Latin)
-    transliteration — e.g. ``folad`` finds ``فولاد`` and ``zafaran`` finds
-    ``زعفران``. Repeated-letter misspellings (``foolad``) are tolerated.
-
-    Args:
-        query: Search text (Persian or Latin characters).
-        limit: Maximum number of results (default 25, clamped to 1..200).
-
-    Returns:
-        A list of ``{symbol, name, sector}`` dicts ordered by symbol.
-    """
-    q = (query or "").strip().lower()
+    """Search both names and tickers, including Finglish and Persian variants."""
+    q = normalize_search_text(query)
     if not q:
         return []
     limit = max(1, min(int(limit), 200))
-
-    # Finglish matching only makes sense for Latin queries; Persian input is
-    # already covered by the direct substring checks above.
     q_collapsed = _collapse_repeats(q) if q.isascii() else ""
-
-    matches: list[dict[str, str]] = []
+    q_key = q.replace(" ", "")
+    matches: list[tuple[int, int, dict[str, str]]] = []
     for idx, item in enumerate(_CATALOG):
-        if (
-            q in item["symbol"].lower()
-            or q in item["name"].lower()
-            or (
-                q_collapsed
-                # ``re.match`` anchors at the start of the query → the Latin
-                # query must be a prefix of a transliteration (autocomplete
-                # semantics). ``re.search`` would match a stray middle letter.
-                and any(re.match(pattern, q_collapsed) for pattern in _TRANSLIT_REGEXES[idx])
-            )
-        ):
-            matches.append(item)
-            if len(matches) >= limit:
-                break
-    return matches
+        rank = _rank_keys(q_key, *_SEARCH_KEYS[idx])
+        if rank == 6:
+            if q_collapsed and any(re.fullmatch(p, q_collapsed) for p in _TICKER_TRANSLIT[idx]):
+                rank = 6
+            elif q_collapsed and any(re.fullmatch(p, q_collapsed) for p in _TRANSLIT_REGEXES[idx]):
+                rank = 7
+            else:
+                continue
+        matches.append((rank, idx, item))
+    return [item for _, _, item in sorted(matches)[:limit]]
 
 
 def finglish_symbol_candidates(query: str, limit: int = 50) -> list[str]:

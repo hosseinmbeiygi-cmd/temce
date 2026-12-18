@@ -172,7 +172,13 @@ class MassScannerService:
         result = await svc.scan_all()
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        owner_id: str | None = None,
+        tenant_id: str | None = None,
+    ) -> None:
+        self._owner_id = owner_id
+        self._tenant_id = tenant_id
         self._results: list[ScannerResult] = []
         self._best_per_symbol: dict[str, ScannerResult] = {}
         self._stats: dict[str, Any] = {}
@@ -612,15 +618,15 @@ class MassScannerService:
                                 sharpe_ratio, sortino_ratio, calmar_ratio,
                                 max_drawdown_pct, win_rate, profit_factor,
                                 total_trades, winning_trades, losing_trades,
-                                score, batch_id, status
+                                score, batch_id, status, user_id, tenant_id
                             ) VALUES (
                                 :id, :symbol, :entry_ind, :entry_params, :entry_cond,
                                 :exit_ind, :exit_params, :exit_cond,
-                                'signal', :ret, :ann_ret,
+                                'indicator', :ret, :ann_ret,
                                 :sharpe, :sortino, :calmar,
                                 :max_dd, :win_rate, :pf,
                                 :trades, :wins, :losses,
-                                :score, :batch_id, 'active'
+                                :score, :batch_id, 'active', :user_id, :tenant_id
                             ) ON CONFLICT (id) DO NOTHING
                         """),
                         {
@@ -645,6 +651,8 @@ class MassScannerService:
                             "losses": m.get("losing_trades", 0),
                             "score": r.score,
                             "batch_id": self._batch_id,
+                            "user_id": self._owner_id,
+                            "tenant_id": self._tenant_id,
                         },
                     )
                     inserted += 1
@@ -669,10 +677,20 @@ class MassScannerService:
 # ── Singleton ───────────────────────────────────────────────────────────────
 
 _scanner: MassScannerService | None = None
+_scanners: dict[tuple[str, str | None], MassScannerService] = {}
 
 
-def get_mass_scanner() -> MassScannerService:
+def get_mass_scanner(
+    owner_id: str | None = None,
+    *,
+    tenant_id: str | None = None,
+) -> MassScannerService:
     global _scanner
+    if owner_id is not None:
+        key = (owner_id, tenant_id)
+        if key not in _scanners:
+            _scanners[key] = MassScannerService(owner_id=owner_id, tenant_id=tenant_id)
+        return _scanners[key]
     if _scanner is None:
         _scanner = MassScannerService()
     return _scanner

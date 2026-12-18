@@ -1010,6 +1010,8 @@ export default function MultiMarketSignalsPage() {
           className="bg-surface-800 border border-surface-700 text-surface-200 text-xs rounded-lg px-3 py-2 focus:border-primary-500 outline-none"
         >
           <option value="all">همه بازه‌ها</option>
+          <option value="5m">۵ دقیقه‌ای</option>
+          <option value="15m">۱۵ دقیقه‌ای</option>
           <option value="daily">روزانه</option>
           <option value="2day">۲ روزه</option>
           <option value="3day">۳ روزه</option>

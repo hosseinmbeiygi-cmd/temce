@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Literal, cast
 
+from sqlalchemy import and_
+
 from core.database import AsyncSession, select
 from core.ids import new_id
 from core.logging import get_logger
@@ -17,20 +19,38 @@ logger = get_logger(__name__)
 class GoldFuturesPositionService:
     """سرویس پوزیشن‌های آتی سکه (IME)."""
 
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        owner_id: str | None = None,
+        tenant_id: str | None = None,
+    ) -> None:
         self.session = session
+        self.owner_id = owner_id
+        self.tenant_id = tenant_id
+
+    def _scope(self, statement):
+        if self.owner_id is not None and self.tenant_id is not None:
+            return statement.where(
+                and_(
+                    GoldFuturesPositionModel.user_id == self.owner_id,
+                    GoldFuturesPositionModel.tenant_id == self.tenant_id,
+                )
+            )
+        if self.owner_id is not None:
+            return statement.where(GoldFuturesPositionModel.user_id == self.owner_id)
+        return statement
 
     async def list_open_positions(self) -> list[dict[str, Any]]:
-        stmt = (
+        stmt = self._scope(
             select(GoldFuturesPositionModel)
             .where(GoldFuturesPositionModel.status == "OPEN")
-            .order_by(GoldFuturesPositionModel.opened_at.desc())
-        )
+        ).order_by(GoldFuturesPositionModel.opened_at.desc())
         result = await self.session.execute(stmt)
         return [self._to_dict(r) for r in result.scalars().all()]
 
     async def list_positions(self, status: str | None = None) -> list[dict[str, Any]]:
-        stmt = select(GoldFuturesPositionModel).order_by(GoldFuturesPositionModel.opened_at.desc())
+        stmt = self._scope(select(GoldFuturesPositionModel)).order_by(GoldFuturesPositionModel.opened_at.desc())
         if status:
             stmt = stmt.where(GoldFuturesPositionModel.status == status.upper())
         result = await self.session.execute(stmt)
@@ -57,6 +77,8 @@ class GoldFuturesPositionService:
 
         pos = GoldFuturesPositionModel(
             id=new_id("gpos"),
+            user_id=self.owner_id,
+            tenant_id=self.tenant_id,
             contract_symbol=contract_symbol,
             position_type=position_type.upper(),
             leverage=leverage,
@@ -90,7 +112,7 @@ class GoldFuturesPositionService:
         exit_price: float,
         reason: str = "MANUAL",
     ) -> dict[str, Any]:
-        stmt = select(GoldFuturesPositionModel).where(GoldFuturesPositionModel.id == position_id)
+        stmt = self._scope(select(GoldFuturesPositionModel).where(GoldFuturesPositionModel.id == position_id))
         result = await self.session.execute(stmt)
         pos = result.scalar_one_or_none()
         if not pos:

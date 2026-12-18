@@ -28,6 +28,22 @@ data/
 logs/
 tmp/
 
+# ── Repository-local archives and analysis workspaces ──────────────
+# Runtime Dockerfiles copy production packages explicitly; these workspaces
+# are never copied into an image and can contain unreadable Windows caches.
+de03_per_market_*/
+migrations_backup_*/
+AUDIT_REPORTS/
+analysis_outputs*/
+artifacts/
+backtest_data_all/
+history_data/
+symbol_reports/
+new_symbol_reports/
+transactions_data/
+test_results/
+unit_scan_logs/
+
 # ── IDE & Editor ─────────────────────────
 .idea/
 .vscode/
@@ -51,9 +67,13 @@ coverage.xml
 *.coverage
 htmlcov/
 .pytest_cache/
+**/.pytest_cache/
 .ruff_cache/
+**/.ruff_cache/
 .mypy_cache/
+**/.mypy_cache/
 .mypy/
+**/.mypy/
 
 # ── Docker ───────────────────────────────
 docker-compose*.yml

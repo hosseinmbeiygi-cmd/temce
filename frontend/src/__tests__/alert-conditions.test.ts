@@ -31,6 +31,11 @@ describe("buildAlertCondition — price alerts", () => {
     expect(buildAlertCondition("price_above", "")).toEqual({ ok: false, error: "THRESHOLD_REQUIRED" });
     expect(buildAlertCondition("price_above", "abc")).toEqual({ ok: false, error: "THRESHOLD_REQUIRED" });
   });
+
+  it("rejects non-positive price thresholds", () => {
+    expect(buildAlertCondition("price_above", "0")).toEqual({ ok: false, error: "THRESHOLD_POSITIVE" });
+    expect(buildAlertCondition("price_below", "-1")).toEqual({ ok: false, error: "THRESHOLD_POSITIVE" });
+  });
 });
 
 describe("buildAlertCondition — volume alerts", () => {
@@ -38,6 +43,11 @@ describe("buildAlertCondition — volume alerts", () => {
     const result = buildAlertCondition("volume_above", "10000000");
     expect(result.ok).toBe(true);
     if (result.ok) expect(result.condition.field).toBe("volume");
+  });
+
+  it("rejects non-positive volume thresholds", () => {
+    expect(buildAlertCondition("volume_above", "0")).toEqual({ ok: false, error: "THRESHOLD_POSITIVE" });
+    expect(buildAlertCondition("volume_above", "-10")).toEqual({ ok: false, error: "THRESHOLD_POSITIVE" });
   });
 });
 
@@ -64,9 +74,10 @@ describe("buildAlertCondition — RSI alerts (F4: user threshold honoured)", () 
     }
   });
 
-  it("rejects RSI thresholds outside (0, 100)", () => {
+  it("accepts the inclusive RSI boundaries and rejects values outside 0..100", () => {
+    expect(buildAlertCondition("rsi_oversold", "0")).toMatchObject({ ok: true });
+    expect(buildAlertCondition("rsi_overbought", "100")).toMatchObject({ ok: true });
     expect(buildAlertCondition("rsi_oversold", "150")).toEqual({ ok: false, error: "RSI_RANGE" });
-    expect(buildAlertCondition("rsi_overbought", "0")).toEqual({ ok: false, error: "RSI_RANGE" });
     expect(buildAlertCondition("rsi_oversold", "-5")).toEqual({ ok: false, error: "RSI_RANGE" });
   });
 });
@@ -103,6 +114,12 @@ describe("thresholdMeta — unit disclosure (F4)", () => {
 
   it("volume alerts declare the share unit", () => {
     expect(thresholdMeta("volume_above").hint).toContain("سهم");
+    expect(thresholdMeta("volume_above").min).toBe("1");
+  });
+
+  it("exposes safe numeric bounds for threshold inputs", () => {
+    expect(thresholdMeta("price_above").min).toBe("0.000001");
+    expect(thresholdMeta("rsi_oversold")).toMatchObject({ min: "0", max: "100" });
   });
 
   it("cross alerts hide the numeric input", () => {

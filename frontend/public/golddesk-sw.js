@@ -175,7 +175,7 @@ async function goldApiFirst(request) {
       return stamped;
     }
     return response;
-  } catch (err) {
+  } catch {
     notify("offline");
     const cached = await cache.match(request);
     if (!cached) return offlineJson("offline", 503);
@@ -190,7 +190,7 @@ async function goldApiFirst(request) {
 async function networkOnly(request) {
   try {
     return await fetch(request);
-  } catch (err) {
+  } catch {
     notify("offline");
     return offlineJson("offline", 503);
   }
@@ -213,7 +213,7 @@ async function networkFirstPage(request, cacheName) {
       cache.put(request, response.clone()).catch(() => undefined);
     }
     return response;
-  } catch (err) {
+  } catch {
     const cached = await cache.match(request);
     if (cached) return cached;
     const shell = await caches.match("/gold");
@@ -232,7 +232,7 @@ async function cacheFirst(request, cacheName) {
       cache.put(request, response.clone()).catch(() => undefined);
     }
     return response;
-  } catch (err) {
+  } catch {
     // fallback: return offline page if HTML
     if (request.headers.get("accept")?.includes("text/html")) {
       const shell = await caches.match("/gold");

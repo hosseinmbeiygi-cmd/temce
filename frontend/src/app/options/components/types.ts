@@ -102,13 +102,14 @@ export interface ArbitrageParity {
   profit?: number;
 }
 
+// Mirrors services/options_analytics.py VolatilityAnalyzer.analyze(); IV/HV values are percents (35.0 = 35%).
 export interface VolatilityAnalysis {
-  iv_data: { strike: number; iv: number }[];
-  avg_iv: number;
-  iv_range: { min: number; max: number };
-  implied_volatility: number;
-  historical_volatility: number;
-  has_volatility_smile: boolean;
+  average_iv: number;
+  historical_vol: number;
+  iv_hv_spread: number;
+  iv_higher: boolean;
+  has_smile: boolean;
+  iv_surface: { strike: number; type: string; iv: number; moneyness: number }[];
   interpretation: string;
 }
 

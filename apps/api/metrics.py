@@ -8,6 +8,7 @@ exposition format.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable
 
@@ -52,6 +53,13 @@ class MetricsMiddleware(BaseHTTPMiddleware):
         start = time.monotonic()
         try:
             response = await call_next(request)
+        except asyncio.CancelledError:
+            # Cancellation derives from BaseException, so a plain ``except
+            # Exception`` leaked one in-flight unit per client disconnect.
+            # Release the gauge, then re-raise to preserve task semantics.
+            if not skip:
+                exporter.set_gauge(in_flight_key, exporter.gauge(in_flight_key) - 1.0)
+            raise
         except Exception:
             if not skip:
                 exporter.set_gauge(in_flight_key, exporter.gauge(in_flight_key) - 1.0)

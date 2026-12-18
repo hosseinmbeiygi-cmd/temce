@@ -1,0 +1,7 @@
+# Direct TSETMC intraday download (local TEMCE)
+
+In the Windows installation, set `TEMCE_ENABLE_LOCAL_TSETMC_BACKFILL=1` in the API process environment or local `.env`, then load the updated version of the normal TEMCE API and frontend. Use an admin account and open **Data management → Direct TSETMC** (`/data`). Keep this machine-specific control off on shared SaaS deployments.
+
+The button resumes the fixed, 1,000-session campaign ending 2026-12-06; it is not a rolling fetch of dates after that anchor. The same queue and lock as the command-line worker are used. Existing dates with data are left alone (this mode does not repair partially populated dates); priority is the 50 most-traded official instrument IDs, then the rest. Requests, reserve, official count/volume reconciliation and write behavior use the same worker. Status derives from worker lock and logs; pressing Start does not assert that data has already been inserted. A 401/403/429 is not retried from the panel. A terminal incomplete state is not proof that any unresolved day had no trades.
+
+The append-only target is the existing intraday table consumed by funds, stock and backtest services. Its historical name (`brsapi_intraday_trades`) does not indicate the source of every row. This panel does not switch, disable, or change any existing BRSAPI configuration or jobs, nor does it replace BRSAPI for non-intraday datasets.

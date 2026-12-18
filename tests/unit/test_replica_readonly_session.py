@@ -124,9 +124,37 @@ async def test_replica_session_falls_back_to_primary(monkeypatch: pytest.MonkeyP
     assert primary.created == 1
 
 
-async def test_replica_session_without_any_factory_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_first_read_retries_startup_after_database_returns(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    monkeypatch.setattr(
+        db.settings,
+        "database_url",
+        "postgresql+asyncpg://unit:unit@127.0.0.1:65432/temce_unit_test",
+    )
+    pool = create_async_engine("sqlite+aiosqlite://")
+    attempts = iter([ConnectionError("database unavailable"), pool])
+
+    def connect(*args, **kwargs):
+        result = next(attempts)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(db, "engine", None)
+    monkeypatch.setattr(db, "replica_engine", None)
     monkeypatch.setattr(db, "replica_session_factory", None)
     monkeypatch.setattr(db, "async_session_factory", None)
-
-    with pytest.raises(RuntimeError, match="not initialized"):
-        await _collect(db.get_replica_session())
+    monkeypatch.setattr(db, "create_async_engine", connect)
+    monkeypatch.setattr(db.settings, "database_auto_create_tables", False)
+    monkeypatch.setattr(db.settings, "database_replica_enabled", False)
+    try:
+        with pytest.raises(ConnectionError, match="unavailable"):
+            await db.init_database()
+        async for session in db.get_replica_session():
+            assert await session.scalar(text("SELECT 1")) == 1
+            assert session.info[db.READONLY_FLAG]
+    finally:
+        # ``init_database`` assigns module-level factories; clear them so a
+        # later unit test cannot inherit a live application-style session pool.
+        await db.close_database()

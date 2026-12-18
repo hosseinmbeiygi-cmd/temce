@@ -21,6 +21,8 @@ class GeneratedStrategyRepository:
         orm = GeneratedStrategyModel(
             id=data["id"],
             symbol=data.get("symbol", ""),
+            tenant_id=data.get("tenant_id"),
+            user_id=data.get("user_id"),
             entry_indicator=data.get("entry_indicator"),
             entry_params=json.dumps(data.get("entry_params", {}), ensure_ascii=False) if data.get("entry_params") else None,
             entry_condition=data.get("entry_condition"),
@@ -74,9 +76,16 @@ class GeneratedStrategyRepository:
         min_score: float | None = None,
         limit: int = 50,
         offset: int = 0,
+        owner_id: str | None = None,
+        tenant_id: str | None = None,
     ) -> Result[PaginatedResult[dict[str, Any]]]:
         """List top strategies with optional filters."""
         stmt = select(GeneratedStrategyModel).where(GeneratedStrategyModel.status == "active")
+
+        if owner_id is not None:
+            stmt = stmt.where(GeneratedStrategyModel.user_id == owner_id)
+        if tenant_id is not None:
+            stmt = stmt.where(GeneratedStrategyModel.tenant_id == tenant_id)
 
         if symbol:
             stmt = stmt.where(GeneratedStrategyModel.symbol == symbol)
@@ -103,20 +112,38 @@ class GeneratedStrategyRepository:
             page_size=limit, total_pages=total_pages,
         ))
 
-    async def get(self, strategy_id: str) -> Result[dict[str, Any] | None]:
+    async def get(
+        self,
+        strategy_id: str,
+        owner_id: str | None = None,
+        tenant_id: str | None = None,
+    ) -> Result[dict[str, Any] | None]:
         stmt = select(GeneratedStrategyModel).where(GeneratedStrategyModel.id == strategy_id)
+        if owner_id is not None:
+            stmt = stmt.where(GeneratedStrategyModel.user_id == owner_id)
+        if tenant_id is not None:
+            stmt = stmt.where(GeneratedStrategyModel.tenant_id == tenant_id)
         row = (await self._session.execute(stmt)).scalar_one_or_none()
         if row:
             return Result.ok(self._to_dict(row))
         return Result.ok(None)
 
-    async def count(self, symbol: str | None = None) -> int:
+    async def count(
+        self,
+        symbol: str | None = None,
+        owner_id: str | None = None,
+        tenant_id: str | None = None,
+    ) -> int:
         stmt = select(sa_func.count()).select_from(GeneratedStrategyModel)
         if symbol:
             stmt = stmt.where(GeneratedStrategyModel.symbol == symbol)
+        if owner_id is not None:
+            stmt = stmt.where(GeneratedStrategyModel.user_id == owner_id)
+        if tenant_id is not None:
+            stmt = stmt.where(GeneratedStrategyModel.tenant_id == tenant_id)
         return (await self._session.execute(stmt)).scalar() or 0
 
-    async def get_indicator_stats(self) -> list[dict[str, Any]]:
+    async def get_indicator_stats(self, owner_id: str | None = None) -> list[dict[str, Any]]:
         """Get aggregate stats per entry indicator."""
         stmt = select(
             GeneratedStrategyModel.entry_indicator,
@@ -124,7 +151,10 @@ class GeneratedStrategyRepository:
             sa_func.avg(GeneratedStrategyModel.score),
             sa_func.avg(GeneratedStrategyModel.total_return_pct),
             sa_func.avg(GeneratedStrategyModel.sharpe_ratio),
-        ).where(GeneratedStrategyModel.status == "active").group_by(GeneratedStrategyModel.entry_indicator)
+        ).where(GeneratedStrategyModel.status == "active")
+        if owner_id is not None:
+            stmt = stmt.where(GeneratedStrategyModel.user_id == owner_id)
+        stmt = stmt.group_by(GeneratedStrategyModel.entry_indicator)
 
         rows = (await self._session.execute(stmt)).all()
         return [
@@ -136,6 +166,7 @@ class GeneratedStrategyRepository:
     async def save_batch_info(self, batch_data: dict[str, Any]) -> Result[str]:
         orm = GenerationBatchModel(
             id=batch_data["id"],
+            tenant_id=batch_data.get("tenant_id"),
             symbols=json.dumps(batch_data.get("symbols", []), ensure_ascii=False),
             total_configs=batch_data.get("total_configs"),
             pre_filtered=batch_data.get("pre_filtered"),

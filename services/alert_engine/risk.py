@@ -9,7 +9,7 @@ exactly one place (``settings.rial_to_toman``).
 from __future__ import annotations
 
 import math
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from services.alert_engine.settings import RiskSettings, rial_to_toman
@@ -52,11 +52,13 @@ def validate_entry(entry: dict[str, Any], holdings: dict[str, float] | None = No
 
 
 def build_book(entries: list[dict[str, Any]], capital_toman: float, book: str = "actual",
-               before: date | None = None) -> dict[str, Any]:
+               before: date | datetime | None = None) -> dict[str, Any]:
     """Replay the ledger (oldest first) into cash + average-cost positions.
 
-    ``before`` limits the replay to entries executed strictly before that date — used for
-    the start-of-day reference.
+    ``before`` limits the replay to entries executed before the cutoff: a datetime is an
+    exact instant (the start-of-day reference passes Tehran midnight, because entries
+    recorded 00:00–03:30 Tehran carry the previous UTC date), a date keeps the coarser
+    "strictly before that calendar date" meaning.
     """
     cash = capital_toman
     flows = 0.0
@@ -65,7 +67,14 @@ def build_book(entries: list[dict[str, Any]], capital_toman: float, book: str = 
     positions: dict[str, dict[str, float]] = {}
     for e in sorted((x for x in entries if x.get("book") == book), key=lambda x: x["executed_at"]):
         when: datetime = e["executed_at"]
-        if before is not None and when.date() >= before:
+        if getattr(when, "tzinfo", None) is None:
+            when = when.replace(tzinfo=UTC)  # stored naive timestamps are UTC
+        if isinstance(before, datetime):
+            if before.tzinfo is None:
+                before = before.replace(tzinfo=UTC)
+            if when >= before:
+                continue
+        elif before is not None and when.date() >= before:
             continue
         kind = e["entry_type"]
         if kind == "deposit":
@@ -100,15 +109,20 @@ def build_book(entries: list[dict[str, Any]], capital_toman: float, book: str = 
 def portfolio_state(settings: RiskSettings, entries: list[dict[str, Any]],
                     marks: dict[str, dict[str, Any]], *, today: date,
                     hwm_toman: float | None = None, hwm_flows_toman: float = 0.0,
-                    book: str = "actual") -> dict[str, Any]:
+                    book: str = "actual", sod_cutoff: datetime | None = None) -> dict[str, Any]:
     """Equity, exposure, daily P&L and drawdown for one book.
 
     ``marks[symbol]`` = ``{"price_rial", "price_yesterday_rial", "quality"}``. A position
     without a valid mark is carried at cost and the equity is flagged incomplete — it is
     not valued at zero and not dropped.
+
+    ``sod_cutoff`` (an aware instant, e.g. Tehran midnight) refines the start-of-day
+    replay beyond the ``today`` calendar date; callers that don't pass it keep the
+    date-only behaviour.
     """
     now_book = build_book(entries, settings.capital_toman, book)
-    sod_book = build_book(entries, settings.capital_toman, book, before=today)
+    sod_book = build_book(entries, settings.capital_toman, book,
+                          before=sod_cutoff if sod_cutoff is not None else today)
 
     rows: list[dict[str, Any]] = []
     unmarked: list[str] = []

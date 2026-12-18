@@ -14,6 +14,8 @@ class AlertModel(TimestampMixin, Base):
     # Owner of the alert. NULL marks rows written before ownership existed
     # (audit SEC-05); those are visible to admins only.
     user_id: Mapped[str | None] = mapped_column(String(100), index=True)
+    # Nullable for legacy rows; tenant-scoped API writes set it.
+    tenant_id: Mapped[str | None] = mapped_column(String(50), index=True)
     instrument_id: Mapped[str | None] = mapped_column(String(50), index=True)
     symbol: Mapped[str | None] = mapped_column(String(50))
     alert_type: Mapped[str] = mapped_column(String(50), nullable=False, index=True)

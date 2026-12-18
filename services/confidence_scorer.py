@@ -337,22 +337,78 @@ class ConfidenceScorer:
             async with async_session_factory() as session:
                 # Use top gainers/losers ratio as market sentiment
                 table_map = {
-                    "stock": ("brsapi_symbol_snapshots", "price_close_change_pct"),
-                    "gold": ("brsapi_gold_coin_prices", "change_percent"),
-                    "currency": ("brsapi_currency_prices", "change_percent"),
-                    "crypto": ("brsapi_crypto_prices", "change_percent"),
+                    # Snapshots are append-only.  Reading the materialized
+                    # latest-per-symbol view avoids scanning every historical
+                    # fetch during signal generation.
+                    "stock": ("mv_latest_brsapi_symbol_snapshot", "price_close_change_pct", "symbol"),
+                    "gold": ("brsapi_gold_coin_prices", "change_percent", "symbol"),
+                    "currency": ("brsapi_currency_prices", "change_percent", "symbol"),
+                    "crypto": ("brsapi_crypto_prices", "change_percent", "symbol"),
+                    "option": ("brsapi_option_snapshots", "price_last_change_pct", "symbol"),
+                    "commodity": ("brsapi_commodity_prices", "change_percent", "symbol"),
+                    "ime": ("brsapi_ime_futures", "price_last_change_pct", "contract_code"),
                 }
-                table, pct_col = table_map.get(market, ("brsapi_symbol_snapshots", "price_close_change_pct"))
+                entry = table_map.get(market)
+                if entry is None:
+                    # Unknown markets must not silently fall back to the
+                    # append-only stock snapshot table and trigger a full scan.
+                    self._market_condition_cache[market] = 0.5
+                    _market_condition_ttl_cache[market] = (0.5, now)
+                    return 0.5
+                table, pct_col, _key_col = entry
+                bounded_recent = market in {"crypto", "option"}
+                if market == "stock":
+                    source_sql = f"SELECT {pct_col} FROM {table}"
+                elif bounded_recent:
+                    # These two append-only tables are multi-million-row
+                    # snapshots without a leading fetched_at index.  Read the
+                    # bounded tail by primary key, then keep only the newest
+                    # fetch represented in that tail.  If the newest fetch is
+                    # larger than the bound, the caller below fails closed.
+                    source_sql = f"""
+                        WITH recent AS (
+                            SELECT {pct_col}, fetched_at
+                            FROM {table}
+                            ORDER BY id DESC
+                            LIMIT 5000
+                        ), latest AS (
+                            SELECT MAX(fetched_at) AS fetched_at FROM recent
+                        )
+                        SELECT recent.{pct_col}
+                        FROM recent CROSS JOIN latest
+                        WHERE recent.fetched_at = latest.fetched_at
+                          AND recent.{pct_col} IS NOT NULL
+                    """
+                else:
+                    # Non-stock feeds are append-only snapshots.  The market
+                    # condition is a point-in-time aggregate, so use the
+                    # latest complete fetch rather than mixing every historical
+                    # fetch or scanning millions of rows per symbol.
+                    source_sql = f"""
+                        SELECT {pct_col}
+                        FROM {table}
+                        WHERE fetched_at = (SELECT MAX(fetched_at) FROM {table})
+                          AND {pct_col} IS NOT NULL
+                    """
 
                 r = await session.execute(text(f"""
                     SELECT
                         AVG(CASE WHEN {pct_col} > 0 THEN 1.0 ELSE 0.0 END) as positive_ratio,
-                        AVG(ABS({pct_col})) as avg_volatility
-                    FROM {table}
-                    WHERE {pct_col} IS NOT NULL
+                        AVG(ABS({pct_col})) as avg_volatility,
+                        COUNT(*) as sample_count
+                    FROM ({source_sql}) market_rows
                 """))
                 row = r.fetchone()
                 if row:
+                    if bounded_recent and len(row) > 2 and int(row[2] or 0) >= 5000:
+                        logger.warning(
+                            "Market condition sample bound reached for %s; using fail-closed baseline",
+                            market,
+                        )
+                        value = 0.5
+                        self._market_condition_cache[market] = value
+                        _market_condition_ttl_cache[market] = (value, now)
+                        return value
                     positive_ratio = safe_row_float(row, idx=0, default=0.5)
                     # Market condition: 0.5 base + adjustment for bullish/bearish
                     value = 0.5 + (positive_ratio - 0.5) * 0.4

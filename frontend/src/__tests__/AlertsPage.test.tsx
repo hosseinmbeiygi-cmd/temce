@@ -104,6 +104,24 @@ describe("AlertsHubPage", () => {
     );
   });
 
+  it("loads alerts beyond the first page", async () => {
+    mocks.apiGet.mockImplementation(async (endpoint: string) => ({
+      success: true,
+      data: {
+        items: [alertItem({ symbol: endpoint.includes("page=2&") ? "PAGE_TWO" : "PAGE_ONE" })],
+        total: 51,
+      },
+    }));
+    await renderOnThresholdsTab();
+    expect(await screen.findByText("PAGE_ONE")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "\u0635\u0641\u062d\u0647 \u0628\u0639\u062f" }));
+
+    expect(await screen.findByText("PAGE_TWO")).toBeInTheDocument();
+    expect(screen.queryByText("PAGE_ONE")).not.toBeInTheDocument();
+    expect(mocks.apiGet).toHaveBeenLastCalledWith("/alerts/?page=2&page_size=50");
+  });
+
   it("renders the empty state when there are no alerts", async () => {
     mocks.apiGet.mockResolvedValue({ success: true, data: { items: [], total: 0 } });
     await renderOnThresholdsTab();

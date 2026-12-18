@@ -10,45 +10,172 @@ from __future__ import annotations
 
 import contextlib
 import re
+from collections import Counter
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
+from math import isfinite
 from typing import Any
-
-import numpy as np
 
 from backtesting.metrics.trade_metrics import profit_factor
 from core.db_utils import safe_row_str
 from core.logging import get_logger
 from core.result import PaginatedResult, Result
-from core.trading_constants import TRADING_DAYS_PER_YEAR_GLOBAL
 from domain.trading.iran_costs import (
     OPTION_BUY_PCT,
     OPTION_SELL_PCT,
+    buy_rate,
+    round_trip_rate,
+    sell_rate,
 )
 from services.signal_accuracy_tracker import SignalAccuracyTracker
 
 logger = get_logger(__name__)
 
 
-def _signal_anchor(signal: dict[str, Any]) -> date:
+_MARKET_SERIES = {
+    # Date of stock trade, not the provider's fetch date.
+    "stock": ("public.brsapi_historical_daily", "jalali_to_gregorian(date)", "price_first", "price_max", "price_min"),
+    "gold": ("public.brsapi_gold_coin_history", "gregorian_date", "price_open", "price_high", "price_low"),
+    "crypto": ("public.brsapi_gold_currency_pro_daily_history", "gregorian_date", "price_open", "price_high", "price_low"),
+}
+
+
+def _signal_anchor(signal: dict[str, Any]) -> date | None:
     """The date a signal was raised — the bar series must start *after* it.
 
     Without this the "future" query returns the symbol's oldest bars, so a signal
     raised today is scored against last year's price move.
     """
 
-    for key in ("date", "signal_date", "created_at", "time", "timestamp"):
+    market = str(signal.get("market") or "stock").casefold()
+    clock_offset = timedelta(0) if market == "crypto" else timedelta(hours=3, minutes=30)
+    for key in ("generated_at", "created_at", "timestamp", "time", "date", "signal_date"):
         raw = signal.get(key)
         if not raw:
             continue
-        if isinstance(raw, datetime):
-            return raw.date()
-        if isinstance(raw, date):
+        if isinstance(raw, date) and not isinstance(raw, datetime):
             return raw
-        text = str(raw).strip().replace("/", "-")[:10]
-        with contextlib.suppress(ValueError):
-            return datetime.strptime(text, "%Y-%m-%d").date()
-    return date.today()
+        try:
+            if isinstance(raw, str) and len(raw.strip()) == 10:
+                return date.fromisoformat(raw.strip().replace("/", "-"))
+            value = raw if isinstance(raw, datetime) else datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        except (ValueError, TypeError):
+            continue
+        # The engine's naive creation timestamps are UTC. Convert before choosing the market day.
+        value = value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+        return (value + clock_offset).date()
+    return None
+
+
+
+def _positive_number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if isfinite(number) and 1e-12 <= number <= 1e15 else None
+
+
+_DIGITS = str.maketrans("\u06f0\u06f1\u06f2\u06f3\u06f4\u06f5\u06f6\u06f7\u06f8\u06f9\u0660\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668\u0669\u066b\u066c", "01234567890123456789.,")
+_PRICE_RE = re.compile(r"[0-9][0-9,]*(?:\.[0-9]+)?")
+
+
+def _first_price(value: Any) -> float | None:
+    if not isinstance(value, str):
+        return _positive_number(value)
+    match = _PRICE_RE.search(value.translate(_DIGITS).split("(", 1)[0].split(":")[-1])
+    return _positive_number(match[0].replace(",", "")) if match else None
+
+
+def _parsed_date(value: Any) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    with contextlib.suppress(ValueError):
+        return date.fromisoformat(str(value))
+    return None
+
+
+@dataclass(frozen=True)
+class _Bar:
+    day: date
+    open: float
+    high: float
+    low: float
+    close: float
+
+
+def _complete_bars(rows: list[dict[str, Any]], anchor: date, *, market: str) -> list[_Bar] | None:
+    if market == "stock" and any("ins_id" in row for row in rows):
+        identities = {str(row.get("ins_id") or "").strip() for row in rows}
+        if len(identities) != 1 or not re.fullmatch(r"[1-9][0-9]*", next(iter(identities))):
+            return None
+    bars: list[_Bar] = []
+    previous_day = anchor
+    for row in rows:
+        day = _parsed_date(row.get("date"))
+        open_, high, low, close = (_positive_number(row.get(key)) for key in ("open", "high", "low", "close"))
+        if day is None or day <= previous_day or None in (open_, high, low, close):
+            return None
+        assert open_ is not None and high is not None and low is not None and close is not None
+        if not low <= min(open_, close) <= max(open_, close) <= high:
+            return None
+        bars.append(_Bar(day, open_, high, low, close))
+        previous_day = day
+    return bars
+
+
+def _simulate_long(
+    bars: list[_Bar], stop: float | None, target: float | None,
+) -> tuple[_Bar, float, str, float, float]:
+    """Trade OHLC path conservatively; extrema on the exit bar are unknowable."""
+    best = worst = bars[0].open
+    for bar in bars:
+        if stop is not None and bar.open <= stop:
+            price, reason = bar.open, "stop_gap"
+        elif target is not None and bar.open >= target:
+            price, reason = target, "target_gap_conservative"
+        elif stop is not None and bar.low <= stop:
+            price = stop
+            reason = "ambiguous_stop_first" if target is not None and bar.high >= target else "stop"
+        elif target is not None and bar.high >= target:
+            price, reason = target, "target"
+        else:
+            best, worst = max(best, bar.high), min(worst, bar.low)
+            continue
+        return bar, price, reason, max(best, price), min(worst, price)
+    return bars[-1], bars[-1].close, "horizon_close", best, worst
+
+
+def _limits(signal: dict[str, Any]) -> tuple[float | None, float | None] | None:
+    raw_stop = signal.get("stop_loss")
+    raw_target = signal.get("target1") or signal.get("take_profit")
+    if not raw_target and isinstance(signal.get("targets"), str):
+        raw_target = signal["targets"].split("|", 1)[0]
+    stop, target = _first_price(raw_stop), _first_price(raw_target)
+    if (raw_stop and stop is None) or (raw_target and target is None):
+        return None
+    return stop, target
+
+
+def _entry_range(signal: dict[str, Any]) -> tuple[float, float] | None:
+    low = signal.get("entry_low")
+    high = signal.get("entry_high")
+    if low is not None or high is not None:
+        lower, upper = _first_price(low), _first_price(high)
+    else:
+        text = str(signal.get("entry_zone") or "")
+        if "تا" not in text:
+            return None  # A single descriptive quote is not a limit order.
+        start, end = text.split("تا", 1)
+        lower, upper = _first_price(start), _first_price(end)
+    if lower is None or upper is None or lower > upper:
+        return (0.0, 0.0)
+    return lower, upper
 
 
 @dataclass
@@ -73,6 +200,8 @@ class BacktestedSignal:
     stopped_out: bool
     signal_score: float
     signal_confidence: float
+    gross_return_pct: float = 0.0
+    exit_reason: str = ""
 
 
 @dataclass
@@ -83,9 +212,9 @@ class BacktestResult:
     accuracy_pct: float = 0.0
     total_return_pct: float = 0.0
     avg_return_pct: float = 0.0
-    max_drawdown_pct: float = 0.0
+    max_drawdown_pct: float | None = None
     profit_factor: float = 0.0
-    sharpe: float = 0.0
+    sharpe: float | None = None
     win_rate_pct: float = 0.0
     avg_win_pct: float = 0.0
     avg_loss_pct: float = 0.0
@@ -95,6 +224,7 @@ class BacktestResult:
     by_market: dict[str, dict[str, Any]] = field(default_factory=dict)
     by_source: dict[str, dict[str, Any]] = field(default_factory=dict)
     trades: list[dict[str, Any]] = field(default_factory=list)
+    skipped: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -103,9 +233,9 @@ class BacktestResult:
             "accuracy_pct": round(self.accuracy_pct, 2),
             "total_return_pct": round(self.total_return_pct, 2),
             "avg_return_pct": round(self.avg_return_pct, 2),
-            "max_drawdown_pct": round(self.max_drawdown_pct, 2),
+            "max_drawdown_pct": self.max_drawdown_pct,
             "profit_factor": round(self.profit_factor, 2),
-            "sharpe": round(self.sharpe, 3),
+            "sharpe": self.sharpe,
             "win_rate_pct": round(self.win_rate_pct, 2),
             "avg_win_pct": round(self.avg_win_pct, 2),
             "avg_loss_pct": round(self.avg_loss_pct, 2),
@@ -114,31 +244,22 @@ class BacktestResult:
             "worst_trade_pct": round(self.worst_trade_pct, 2),
             "by_market": self.by_market,
             "by_source": self.by_source,
+            "skipped": self.skipped,
+            "trades": self.trades,
+            "total_return_basis": "sum_of_overlapping_signal_returns_not_portfolio",
+            "portfolio_metrics_note": "No capital allocation/equity curve: Sharpe and drawdown unavailable.",
+            "execution_note": "OHLC model only: open/limit fill, slippage, corporate-action, and exchange-calendar completeness are not verified. Non-stock fees are illustrative.",
         }
 
 
 class SignalBacktestEngine:
-    """Backtests signals against historical price data to measure real performance.
+    """Evaluate independent long-entry signals, not a portfolio equity curve."""
 
-    Transaction costs are deducted from each trade's return. The rates are not
-    invented here (audit D-05): the TSE-traded markets use the canonical
-    round-trip from ``domain/trading/iran_costs.py`` —
-    broker 0.4% + clearing 0.085% per side, plus the 0.5% sell tax — which is
-    1.47% round-trip. The previous flat 0.3% understated costs by 4.9x and made
-    every backtested edge look larger than it is.
-
-    Markets outside that schedule keep an explicit rate:
-        - option: 0.125% per side on premium (no transfer tax on premium)
-        - crypto: 0.5% (exchange fee, not a TSE instrument)
-    """
-
-    # All-in 1405 round-trip per market (transfer tax already inside sell
-    # rates — never added on top). Do not sum components here.
-    TSE_ROUND_TRIP_COST_PCT = 0.012512  # = round_trip_rate("tse_equity")
+    TSE_ROUND_TRIP_COST_PCT = round_trip_rate("tse_equity")
 
     DEFAULT_TRANSACTION_COSTS = {
         "stock": TSE_ROUND_TRIP_COST_PCT,
-        "gold": TSE_ROUND_TRIP_COST_PCT,
+        "gold": 0.005,  # Illustrative estimate; spot coin tables are not TSE trades.
         "currency": TSE_ROUND_TRIP_COST_PCT,
         "commodity": TSE_ROUND_TRIP_COST_PCT,
         "ime": TSE_ROUND_TRIP_COST_PCT,
@@ -156,6 +277,7 @@ class SignalBacktestEngine:
         days_forward: int = 30,
         market: str | None = None,
         source: str | None = None,
+        cancel_check: Callable[[], Awaitable[bool]] | None = None,
     ) -> Result[BacktestResult]:
         """Backtest a list of signals against actual price movement.
 
@@ -163,6 +285,8 @@ class SignalBacktestEngine:
         and evaluates whether the signal direction was correct.
         """
         try:
+            if not isinstance(days_forward, int) or isinstance(days_forward, bool) or not 1 <= days_forward <= 252:
+                return Result.fail("days_forward must be 1 to 252 observed sessions")
 
             from core.database import async_session_factory
 
@@ -171,105 +295,105 @@ class SignalBacktestEngine:
 
             async with async_session_factory() as session:
                 outcomes: list[BacktestedSignal] = []
+                skipped: Counter[str] = Counter()
 
                 for signal in signals:
-                    symbol = signal.get("symbol", "")
-                    market_type = signal.get("market", "stock")
-                    signal_price = signal.get("price", 0)
+                    if cancel_check is not None and await cancel_check():
+                        from services.signal_insights_execution import SignalInsightsCancelled
 
-                    if not symbol or not signal_price:
+                        raise SignalInsightsCancelled()
+                    symbol = str(signal.get("symbol") or "").strip()
+                    market_type = str(signal.get("market") or "stock").casefold()
+                    direction = str(signal.get("direction") or "").casefold()
+                    timeframe = str(signal.get("timeframe") or "daily").casefold()
+                    anchor = _signal_anchor(signal)
+                    if (market and market_type != market) or (source and signal.get("source") != source):
+                        skipped["filtered"] += 1
+                        continue
+                    if not symbol or anchor is None:
+                        skipped["missing_signal_identity_or_date"] += 1
+                        continue
+                    if direction != "buy":
+                        skipped["not_a_long_entry"] += 1
+                        continue
+                    if timeframe not in {"daily", "day", "1d"}:
+                        skipped["unsupported_timeframe"] += 1
+                        continue
+                    if market_type not in _MARKET_SERIES:
+                        skipped["unsupported_market_history"] += 1
+                        continue
+                    if signal.get("execution_status") not in {None, "tradable"}:
+                        skipped["signal_not_tradable"] += 1
                         continue
 
-                    if market and market_type != market:
-                        continue
-                    if source and signal.get("source") != source:
-                        continue
-
-                    # Fetch future price data
                     hist_data = await self._fetch_future_prices(
-                        session, symbol, market_type, signal_price, days_forward,
-                        from_date=_signal_anchor(signal),
+                        session, symbol, market_type, 0.0, days_forward, from_date=anchor,
                     )
-
-                    if not hist_data:
+                    if len(hist_data) < days_forward:
+                        skipped["incomplete_horizon"] += 1
                         continue
-
-                    entry_price = hist_data[0].get("open", signal_price)
-                    exit_price = hist_data[-1].get("close", signal_price)
-                    high_prices = [h.get("high", exit_price) for h in hist_data]
-                    low_prices = [h.get("low", entry_price) for h in hist_data]
-                    max_high = max(high_prices) if high_prices else exit_price
-                    min_low = min(low_prices) if low_prices else entry_price
-
-                    # Parse targets/stop from signal
-                    target1 = None
-                    target2 = None
-                    stop_loss = None
-                    with contextlib.suppress(Exception):
-                        targets_str = signal.get("targets", "")
-                        if "هدف اول:" in targets_str:
-                            numbers = re.findall(r"[\d,]+\.?\d*", targets_str.split("هدف اول:")[1].split("|")[0])
-                            if numbers:
-                                target1 = float(numbers[0].replace(",", ""))
-                        if "هدف دوم:" in targets_str:
-                            numbers = re.findall(r"[\d,]+\.?\d*", targets_str.split("هدف دوم:")[1])
-                            if numbers:
-                                target2 = float(numbers[0].replace(",", ""))
-                        sl_str = signal.get("stop_loss", "")
-                        if sl_str:
-                            sl_numbers = re.findall(r"[\d,]+\.?\d*", sl_str)
-                            if sl_numbers:
-                                stop_loss = float(sl_numbers[0].replace(",", ""))
-
-                    # Evaluate
-                    outcome = await self._tracker.evaluate_signal(
-                        signal,
-                        entry_price=entry_price,
-                        exit_price=exit_price,
-                        high_price=max_high,
-                        low_price=min_low,
-                        target1=target1,
-                        target2=target2,
-                        stop_loss=stop_loss,
-                    )
-
-                    # Record to DB
-                    with contextlib.suppress(Exception):
-                        await self._tracker.record_outcome(outcome)
-
-                    # Apply transaction costs to the return (SSOT rates, D-05)
-                    costs_pct = self.DEFAULT_TRANSACTION_COSTS.get(
-                        market_type, self.TSE_ROUND_TRIP_COST_PCT
-                    )
-                    cost_adjusted_return = outcome.actual_return_pct - (costs_pct * 100)
-
+                    bars = _complete_bars(hist_data, anchor, market=market_type)
+                    if not bars:
+                        skipped["invalid_or_duplicate_bars"] += 1
+                        continue
+                    limits = _limits(signal)
+                    if limits is None:
+                        skipped["invalid_exit_levels"] += 1
+                        continue
+                    stop, target = limits
+                    entry = bars[0].open
+                    bounds = _entry_range(signal)
+                    if bounds is not None and not bounds[0] <= entry <= bounds[1]:
+                        skipped["entry_outside_signal_range"] += 1
+                        continue
+                    # A bracket that is already breached at the new open isn't a filled entry.
+                    if (stop is not None and entry <= stop) or (target is not None and entry >= target):
+                        skipped["entry_outside_exit_bracket"] += 1
+                        continue
+                    exit_bar, exit_price, reason, best, worst = _simulate_long(bars, stop, target)
+                    profile = signal.get("session_profile") or "tse_equity"
+                    if market_type == "stock":
+                        try:
+                            entry_fee, exit_fee = buy_rate(profile), sell_rate(profile)
+                        except (TypeError, ValueError):
+                            skipped["unknown_fee_schedule"] += 1
+                            continue
+                    else:
+                        entry_fee = exit_fee = self.DEFAULT_TRANSACTION_COSTS[market_type] / 2
+                    net = (exit_price * (1 - exit_fee) / (entry * (1 + entry_fee)) - 1) * 100
                     outcomes.append(BacktestedSignal(
-                        signal_id=outcome.signal_id,
-                        symbol=outcome.symbol,
-                        market=outcome.market,
-                        source=outcome.source,
-                        direction=outcome.direction,
-                        timeframe=outcome.timeframe,
-                        entry_date=hist_data[0].get("date", ""),
-                        exit_date=hist_data[-1].get("date", ""),
-                        entry_price=outcome.entry_price,
-                        exit_price=outcome.exit_price,
-                        return_pct=cost_adjusted_return,
-                        correct=outcome.direction_correct,
-                        max_profit_pct=outcome.max_profit_pct,
-                        max_loss_pct=outcome.max_loss_pct,
-                        hit_target1=outcome.hit_target1,
-                        hit_target2=outcome.hit_target2,
-                        stopped_out=outcome.stopped_out,
-                        signal_score=outcome.signal_strength,
-                        signal_confidence=outcome.signal_confidence,
+                        signal_id=str(signal.get("id") or ""),
+                        symbol=symbol,
+                        market=market_type,
+                        source=str(signal.get("source") or "unknown"),
+                        direction=direction,
+                        timeframe=timeframe,
+                        entry_date=bars[0].day.isoformat(),
+                        exit_date=exit_bar.day.isoformat(),
+                        entry_price=entry,
+                        exit_price=exit_price,
+                        return_pct=net,
+                        correct=exit_price > entry,
+                        max_profit_pct=(best / entry - 1) * 100,
+                        max_loss_pct=(1 - worst / entry) * 100,
+                        hit_target1=reason in {"target", "target_gap_conservative"},
+                        hit_target2=False,  # This model exits the full position at the first target.
+                        stopped_out=reason in {"stop", "stop_gap", "ambiguous_stop_first"},
+                        signal_score=_positive_number(signal.get("strength")) or 0.0,
+                        signal_confidence=_positive_number(signal.get("confidence")) or 0.0,
+                        gross_return_pct=(exit_price / entry - 1) * 100,
+                        exit_reason=reason,
                     ))
 
-                # Aggregate results
                 result = self._aggregate_results(outcomes)
+                result.skipped = dict(skipped)
                 return Result.ok(result)
 
         except Exception as e:
+            from services.signal_insights_execution import SignalInsightsCancelled
+
+            if isinstance(e, SignalInsightsCancelled):
+                raise
             logger.error("Signal backtest failed: %s", e, exc_info=True)
             return Result.fail(str(e))
 
@@ -282,44 +406,33 @@ class SignalBacktestEngine:
         days_forward: int,
         from_date: date | None = None,
     ) -> list[dict[str, Any]]:
-        """Fetch price bars strictly after the signal date.
+        """Read source OHLC only; do not hide data-source errors or invent bars."""
+        from core.database import text
 
-        Filters on ``gregorian_date`` (a real DATE) rather than ``date`` — that column is
-        a VARCHAR holding both Jalali and Gregorian strings, so a string comparison there
-        silently selects the wrong window.
-        """
-        try:
-            from core.database import text
-
-            table_map = {
-                "stock": "brsapi_historical_daily",
-                "gold": "brsapi_gold_coin_history",
-                "currency": "brsapi_currency_history",
-                "crypto": "brsapi_gold_currency_pro_daily_history",
-            }
-            table = table_map.get(market, "brsapi_historical_daily")
-            anchor = from_date or date.today()
-
-            r = await session.execute(text(f"""
-                SELECT gregorian_date, price_first as open, price_max as high,
-                       price_min as low, price_close as close
-                FROM {table}
-                WHERE symbol = :symbol AND price_close > 0 AND gregorian_date > :from_date
-                ORDER BY gregorian_date ASC
-                LIMIT :days
-            """), {"symbol": symbol, "from_date": anchor, "days": days_forward})
-            rows = r.fetchall()
-
-            return [
-                {"date": safe_row_str(row, idx=0), "open": row[1] or current_price,
-                 "high": row[2] or current_price, "low": row[3] or current_price,
-                 "close": row[4] or current_price}
-                for row in rows
-            ]
-
-        except Exception as e:
-            logger.debug("Could not fetch future prices for %s: %s", symbol, e)
+        market_series = _MARKET_SERIES.get(market)
+        if market_series is None or from_date is None:
             return []
+        table, day, open_col, high_col, low_col = market_series
+        result = await session.execute(text(f"""
+            SELECT {day}, {open_col} AS open, {high_col} AS high,
+                   {low_col} AS low, price_close AS close, ins_id
+            FROM {table}
+            WHERE symbol = :symbol AND {day} > :from_date AND {day} < :as_of
+            ORDER BY {day} ASC
+            LIMIT :days
+        """), {"symbol": symbol, "from_date": from_date, "days": days_forward + 1,
+               "as_of": _signal_anchor({"generated_at": datetime.now(UTC), "market": market})})
+        rows = result.fetchall()
+        # If the sentinel duplicates the last horizon day, retain it so validation
+        # rejects the ambiguous series instead of choosing an arbitrary final price.
+        if len(rows) > days_forward and rows[days_forward][0] != rows[days_forward - 1][0]:
+            rows = rows[:days_forward]
+        return [
+            {"date": safe_row_str(row, idx=0), "open": row[1],
+             "high": row[2], "low": row[3], "close": row[4],
+             **({"ins_id": row[5]} if len(row) > 5 else {})}
+            for row in rows
+        ]
 
     def _aggregate_results(self, outcomes: list[BacktestedSignal]) -> BacktestResult:
         """Aggregate individual backtest results into summary statistics."""
@@ -336,6 +449,9 @@ class SignalBacktestEngine:
                 "max_profit_pct": round(o.max_profit_pct, 2),
                 "max_loss_pct": round(o.max_loss_pct, 2),
                 "entry_date": o.entry_date, "exit_date": o.exit_date,
+                "exit_reason": o.exit_reason, "gross_return_pct": round(o.gross_return_pct, 2),
+                "hit_target1": o.hit_target1, "hit_target2": o.hit_target2,
+                "stopped_out": o.stopped_out,
             } for o in outcomes],
         )
 
@@ -362,8 +478,8 @@ class SignalBacktestEngine:
         # Max consecutive losses
         max_consec = 0
         current_consec = 0
-        for o in outcomes:
-            if not o.correct:
+        for o in sorted(outcomes, key=lambda trade: (trade.exit_date, trade.entry_date)):
+            if o.return_pct <= 0:
                 current_consec += 1
                 max_consec = max(max_consec, current_consec)
             else:
@@ -374,23 +490,8 @@ class SignalBacktestEngine:
         # never ``inf``, which serialises as invalid JSON.
         result.profit_factor = profit_factor(wins, losses)
 
-        # Sharpe ratio (annualized for daily returns)
-        if len(returns) > 1:
-            mean_r = np.mean(returns)
-            std_r = np.std(returns, ddof=1)
-            period_sharpe = float(mean_r) / max(float(std_r), 0.001)
-            result.sharpe = float(period_sharpe * (TRADING_DAYS_PER_YEAR_GLOBAL ** 0.5))
-        else:
-            result.sharpe = 0.0
-
-        # Max drawdown (compounding returns via cumprod)
-        if returns:
-            cumulative = np.cumprod(1.0 + np.array(returns) / 100.0)
-            peak = np.maximum.accumulate(cumulative)
-            drawdown = (peak - cumulative) / np.maximum(peak, 1e-10)
-            result.max_drawdown_pct = float(np.max(drawdown)) * 100
-        else:
-            result.max_drawdown_pct = 0.0
+        # Irregular, overlapping trades do not define a daily portfolio equity curve.
+        # Do not publish annualized Sharpe or drawdown without the necessary model.
 
         # By market
         markets = {o.market for o in outcomes}
@@ -425,10 +526,5 @@ class SignalBacktestEngine:
         page: int = 1,
         page_size: int = 50,
     ) -> Result[PaginatedResult[dict[str, Any]]]:
-        """Get historical backtest results from the signal_accuracy table."""
-        from services.signal_accuracy_tracker import SignalAccuracyTracker
-
-        tracker = SignalAccuracyTracker(session=self._session)
-        return await tracker.get_accuracy_by_market(
-            market=market, days=days, page=page, page_size=page_size
-        )
+        """Do not label live signal-tracking results as simulation history."""
+        return Result.fail("Backtest history is not persisted by this engine")

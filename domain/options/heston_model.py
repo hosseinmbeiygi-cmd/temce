@@ -24,7 +24,8 @@ from logging import getLogger
 import numpy as np
 from scipy import integrate
 
-from core.trading_constants import CALENDAR_DAYS_PER_YEAR as _CDAYS, TRADING_DAYS_PER_YEAR_TSE as _TDAYS
+from core.trading_constants import CALENDAR_DAYS_PER_YEAR as _CDAYS
+from core.trading_constants import TRADING_DAYS_PER_YEAR_TSE as _TDAYS
 from domain.options.pricing import OptionPrice
 
 logger = getLogger(__name__)

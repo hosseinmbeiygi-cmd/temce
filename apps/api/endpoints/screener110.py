@@ -314,25 +314,38 @@ async def screener110_top_buys(
         r = await session.execute(
             text(
                 """
-                SELECT s1.symbol, s1.final_score, s1.adjusted_score, s1.live_pe,
-                       s1.current_price, s1.stop_loss_price, s1.institutional_ratio,
-                       s1.volume_spike, s1.risk_ok, s1.negative_filters_count,
-                       s1.generated_at, s1.score_fundamental, s1.score_valuation,
-                       s1.score_institutional, s1.score_technical
-                FROM screener_signals s1
-                JOIN (
-                    SELECT symbol, MAX(generated_at) AS g
-                    FROM screener_signals GROUP BY symbol
-                ) s2 ON s1.symbol = s2.symbol AND s1.generated_at = s2.g
-                WHERE s1.decision = 'خرید'
-                ORDER BY s1.final_score DESC
-                LIMIT :lim
+                WITH latest_cycle AS (
+                    SELECT MAX(generated_at) AS cycle_generated_at FROM screener_signals
+                ), buys AS (
+                    SELECT s1.symbol, s1.final_score, s1.adjusted_score, s1.live_pe,
+                           s1.current_price, s1.stop_loss_price, s1.institutional_ratio,
+                           s1.volume_spike, s1.risk_ok, s1.negative_filters_count,
+                           s1.generated_at, s1.score_fundamental, s1.score_valuation,
+                           s1.score_institutional, s1.score_technical
+                    FROM screener_signals s1
+                    JOIN latest_cycle lc ON s1.generated_at = lc.cycle_generated_at
+                    WHERE s1.decision = 'خرید'
+                    ORDER BY s1.final_score DESC NULLS LAST, s1.symbol ASC
+                    LIMIT :lim
+                )
+                SELECT buys.*, lc.cycle_generated_at
+                FROM latest_cycle lc LEFT JOIN buys ON TRUE
+                ORDER BY buys.final_score DESC NULLS LAST, buys.symbol ASC
                 """
             ),
             {"lim": limit},
         )
-        buys = [dict(row._mapping) for row in r.fetchall()]
-        return ApiResponse[dict[str, Any]](success=True, data={"count": len(buys), "items": buys})
+        buys = []
+        cycle_generated_at = None
+        for row in r.fetchall():
+            item = dict(row._mapping)
+            cycle_generated_at = item.pop("cycle_generated_at")
+            if item["symbol"] is not None:
+                buys.append(item)
+        return ApiResponse[dict[str, Any]](success=True, data={
+            "count": len(buys), "items": buys, "cycle_generated_at": cycle_generated_at,
+            "scope": "latest_persisted_cycle",
+        })
     except Exception as exc:
         logger.exception("Top buys failed: %s", exc)
         return ApiResponse[dict[str, Any]](

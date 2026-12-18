@@ -10,8 +10,6 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-import pytest
-
 from brsapi.models.tsetmc import SymbolSnapshotModel
 from brsapi.services.sync_service import BrsApiSyncService
 from ingestion.parser import ParsedEvent

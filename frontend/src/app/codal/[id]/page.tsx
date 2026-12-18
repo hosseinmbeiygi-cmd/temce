@@ -1,13 +1,14 @@
 "use client";
 
-import { use, useMemo } from "react";
+import { use } from "react";
 import { useQuery } from "@tanstack/react-query";
 import Link from "next/link";
-import { notFound } from "next/navigation";
 import AppLayout from "@/components/layout/AppLayout";
 import { AuditBadge } from "@/components/AuditBadge";
 import Skeleton from "@/components/Skeleton";
 import { apiGet } from "@/lib/api";
+import { getApiErrorStatus } from "@/lib/api-errors";
+import { codalFilingDetailHref, isExactCodalFilingId, officialFilingLink } from "@/lib/codal-identity";
 import { formatDateShamsi, formatTime } from "@/lib/dates";
 
 // ------ Types ----------------------------------------------------------------------------------------------------------
@@ -29,7 +30,8 @@ interface CodalAttachment {
 }
 
 interface CodalAnnouncement {
-  id: number;
+  id: string;
+  source: "local" | "legacy";
   symbol: string;
   company_name: string;
   title: string;
@@ -80,77 +82,52 @@ function getStatusBadge(status: string) {
 
 // ------ Detail Page ----------------------------------------------------------------------------------------------------
 
-export default function CodalDetailPage({ params }: { params: Promise<{ id: string }> }) {
+export default function CodalDetailPage({
+  params, searchParams,
+}: {
+  params: Promise<{ id: string }>;
+  searchParams: Promise<{ source?: string | string[] }>;
+}) {
   const { id } = use(params);
-
-  // Derive whether id is numeric (announcement_id) or a symbol string
-  const isNumericId = !isNaN(Number(id));
-
-  // Fetch announcement details from brsapi-search (local DB)
-  const { data: announcement, isLoading, error } = useQuery({
-    queryKey: ["codal-detail", id],
+  const { source } = use(searchParams);
+  const mode = source ?? "auto";
+  const valid = isExactCodalFilingId(id) && (mode === "auto" || mode === "local" || mode === "legacy");
+  const { data: announcement, isLoading, error, isFetching, refetch } = useQuery({
+    queryKey: ["codal-detail", id, mode],
+    enabled: valid,
+    retry: false,
     queryFn: async () => {
-      if (isNumericId) {
-        // Numeric ID: use brsapi-search with all announcements and find by code/id
-        // First try: direct search with symbol=id as fallback
-        const res = await apiGet<{ success: boolean; data: { count_announcement: number; announcement: CodalAnnouncement[] } }>(
-          `/codal/brsapi-search?page=1`
-        );
-        const items = res?.data?.announcement;
-        if (items) {
-          // Find by exact ID match (code field often matches id)
-          const matched = items.find((a: CodalAnnouncement) => String(a.id) === id || a.code === id);
-          if (matched) return matched;
-        }
-        // Fallback: try announcements endpoint with page_size=200 and find by code
-        const res2 = await apiGet<{ success: boolean; data: { items: CodalAnnouncement[]; total: number } }>(
-          `/codal/announcements?page=1&page_size=200`
-        );
-        const items2 = res2?.data?.items;
-        if (items2) {
-          const matched = items2.find((a: CodalAnnouncement) => String(a.id) === id || a.code === id);
-          if (matched) return matched;
-        }
-      } else {
-        // Symbol string: search by symbol
-        const res = await apiGet<{ success: boolean; data: { items: CodalAnnouncement[] } }>(
-          `/codal/announcements?page=1&page_size=1&symbol=${encodeURIComponent(id)}`
-        );
-        const items = res?.data?.items;
-        if (items && items.length > 0) return items[0];
-
-        // Fallback: brsapi-search by symbol
-        const res2 = await apiGet<{ success: boolean; data: { count_announcement: number; announcement: CodalAnnouncement[] } }>(
-          `/codal/brsapi-search?symbol=${encodeURIComponent(id)}&page=1`
-        );
-        const items2 = res2?.data?.announcement;
-        if (items2 && items2.length > 0) return items2[0];
-      }
-
-      return null;
+      const query = new URLSearchParams({ id, source: typeof mode === "string" ? mode : "" });
+      const res = await apiGet<{ success: boolean; data?: CodalAnnouncement }>(`/codal/filings/detail?${query}`);
+      const row = res?.data;
+      if (!res?.success || !row || row.id !== id || !["local", "legacy"].includes(row.source)
+          || (mode !== "auto" && row.source !== mode)) throw new Error("Unexpected exact Codal filing");
+      return {
+        ...row,
+        link: officialFilingLink(row.link),
+        link_pdf: officialFilingLink(row.link_pdf),
+        link_excel: officialFilingLink(row.link_excel),
+        link_attachment: officialFilingLink(row.link_attachment) || officialFilingLink(row.link),
+      };
     },
   });
 
-  // Fetch attachments for this announcement
+  // Only a verified legacy parent ID belongs to the legacy attachments table.
+  const attachmentId = announcement?.source === "legacy" && /^[1-9][0-9]*$/.test(announcement.id)
+    && Number.isSafeInteger(Number(announcement.id)) ? announcement.id : null;
   const { data: attachments } = useQuery({
-    queryKey: ["codal-attachments", id],
+    queryKey: ["codal-legacy-attachments", attachmentId],
+    enabled: attachmentId !== null,
     queryFn: async () => {
+      if (attachmentId === null) return [];
       const res = await apiGet<{ success: boolean; data: CodalAttachment[] }>(
-        `/codal/announcements/${id}/attachments`
+        `/codal/announcements/${encodeURIComponent(attachmentId)}/attachments`
       );
-      return res?.data ?? [];
+      return res?.success && Array.isArray(res.data)
+        ? res.data.filter((row) => String(row.announcement_id) === attachmentId)
+        : [];
     },
-    enabled: !!id && !isNaN(Number(id)),
   });
-
-  // Derive audit status from title if not directly available
-  const auditStatus = useMemo(() => {
-    if (announcement?.audit_status) return announcement.audit_status;
-    const title = announcement?.title || "";
-    if (title.includes("حسابرسی شده") || title.includes("حسابرسی‌شده") || title.includes("audited")) return "audited";
-    if (title.includes("حسابرسی نشده") || title.includes("unaudited")) return "unaudited";
-    return "";
-  }, [announcement]);
 
   // ------ Loading state -----------------------------------------------------------------------------------------------
   if (isLoading) {
@@ -166,10 +143,40 @@ export default function CodalDetailPage({ params }: { params: Promise<{ id: stri
     );
   }
 
-  // ------ Error / Not Found -------------------------------------------------------------------------------------------
-  if (error || !announcement) {
-    notFound();
+  if (error || !announcement || !valid) {
+    const status = getApiErrorStatus(error);
+    const missing = status === 404;
+    const ambiguous = status === 409;
+    const invalid = !valid || status === 422;
+    const symbolBookmark = missing && mode === "auto" && /^[\p{L}\p{N}\u200c]{1,35}$/u.test(id)
+      && /\p{L}/u.test(id);
+    const localChoice = ambiguous ? codalFilingDetailHref(id, "local") : null;
+    const legacyChoice = ambiguous ? codalFilingDetailHref(id, "legacy") : null;
+    return (
+      <AppLayout title="اطلاعیه کدال">
+        <div className="glass-card mx-auto max-w-4xl space-y-3 p-6 text-center">
+          <p role="alert">{missing
+            ? "اطلاعیه‌ای با این شناسه پیدا نشد."
+            : ambiguous
+              ? "این شناسه در دو آرشیو وجود دارد؛ منبع را انتخاب کنید."
+              : invalid
+                ? "شناسه یا منبع اطلاعیه معتبر نیست."
+                : "دریافت اطلاعیه ناموفق بود."}</p>
+          <div className="flex flex-wrap justify-center gap-4">
+            {symbolBookmark && <Link href={`/codal/analysis/${encodeURIComponent(id)}`}>رفتن به تحلیل نماد</Link>}
+            {localChoice && <Link href={localChoice}>اطلاعیهٔ آرشیو محلی</Link>}
+            {legacyChoice && <Link href={legacyChoice}>اطلاعیهٔ آرشیو قدیمی</Link>}
+            {!missing && !ambiguous && !invalid && (
+              <button type="button" onClick={() => void refetch()} disabled={isFetching}>تلاش دوباره</button>
+            )}
+            <Link href="/codal">بازگشت به فهرست کدال</Link>
+          </div>
+        </div>
+      </AppLayout>
+    );
   }
+
+  const auditStatus = announcement.audit_status;
 
   // ------ Render -----------------------------------------------------------------------------------------------------
   return (
@@ -262,7 +269,7 @@ export default function CodalDetailPage({ params }: { params: Promise<{ id: stri
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
               {announcement.link_pdf && (
                 <a
-                  href={announcement.link_pdf.startsWith("http") ? announcement.link_pdf : `https://api.brsapi.ir${announcement.link_pdf}`}
+                  href={announcement.link_pdf}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="flex items-center gap-3 bg-surface-800/50 hover:bg-surface-800 rounded-xl p-4 transition-colors group"
@@ -276,7 +283,7 @@ export default function CodalDetailPage({ params }: { params: Promise<{ id: stri
               )}
               {announcement.link_excel && (
                 <a
-                  href={announcement.link_excel.startsWith("http") ? announcement.link_excel : `https://api.brsapi.ir${announcement.link_excel}`}
+                  href={announcement.link_excel}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="flex items-center gap-3 bg-surface-800/50 hover:bg-surface-800 rounded-xl p-4 transition-colors group"
@@ -290,7 +297,7 @@ export default function CodalDetailPage({ params }: { params: Promise<{ id: stri
               )}
               {announcement.link_attachment && (
                 <a
-                  href={announcement.link_attachment.startsWith("http") ? announcement.link_attachment : `https://api.brsapi.ir${announcement.link_attachment}`}
+                  href={announcement.link_attachment}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="flex items-center gap-3 bg-surface-800/50 hover:bg-surface-800 rounded-xl p-4 transition-colors group"
@@ -311,7 +318,7 @@ export default function CodalDetailPage({ params }: { params: Promise<{ id: stri
           <p className="text-[10px] text-surface-600 text-center">
             {announcement.link_pdf || announcement.link_excel || announcement.link_attachment
               ? "💡 لینک‌های دانلود از سامانه کدال (codal.ir) — در صورت نیاز از فیلترشکن استفاده کنید"
-              : "ℹ️ پس از همگام‌سازی داده‌ها از BrsApi، لینک‌های دانلود در دسترس خواهند بود"}
+               : "پیوند رسمی تأییدشده‌ای برای این اطلاعیه ثبت نشده است."}
           </p>
         </div>
 
@@ -341,7 +348,7 @@ export default function CodalDetailPage({ params }: { params: Promise<{ id: stri
                       </td>
                       <td className="py-2.5 px-3">
                         <span className="text-surface-400 font-mono text-[10px]">
-                          {att.storage_path ? att.storage_path.split("/").pop() : (att.source_url?.split("/").pop() || "—")}
+                          {att.storage_path?.split(/[/\\]/).pop() || (officialFilingLink(att.source_url).split("/").pop() || "-")}
                         </span>
                       </td>
                       <td className="py-2.5 px-3">{getStatusBadge(att.status)}</td>

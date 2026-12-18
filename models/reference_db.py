@@ -36,6 +36,7 @@ class MarketSnapshotModel(TimestampMixin, Base):
     __tablename__ = "market_snapshots"
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     contract_id: Mapped[str] = mapped_column(String(50), ForeignKey("contracts.id"), nullable=False, index=True)
     ts: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
     price: Mapped[float | None] = mapped_column(Numeric(18, 4))

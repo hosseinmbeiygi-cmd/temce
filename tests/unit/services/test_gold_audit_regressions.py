@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import pytest
 
-
 # ── GS-AUD-01 ──────────────────────────────────────────────────────────────
 
 
@@ -43,7 +42,7 @@ def test_coin_bahar_purity_is_900():
     """
     from services.gold.calculator import COIN_BAHAR_PURITY
 
-    assert COIN_BAHAR_PURITY == pytest.approx(0.900), (
+    assert pytest.approx(0.900) == COIN_BAHAR_PURITY, (
         f"COIN_BAHAR_PURITY is {COIN_BAHAR_PURITY}, expected 0.900 (22k/900-fine)"
     )
 

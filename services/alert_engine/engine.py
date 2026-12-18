@@ -16,10 +16,7 @@ import json
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, select, text, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.ext.asyncio import AsyncSession
-
+from core.database import AsyncSession, IntegrityError, case, func, pg_insert, select, text, update
 from core.ids import new_id
 from core.logging import get_logger
 from models.alert_engine import (
@@ -42,7 +39,7 @@ from services.alert_engine import (
     risk,
 )
 from services.alert_engine import regime as regime_mod
-from services.alert_engine.settings import EngineSettings, SettingsError, loosens_risk, validate
+from services.alert_engine.settings import EngineSettings, FreshnessPolicy, SettingsError, loosens_risk, validate
 
 logger = get_logger(__name__)
 
@@ -54,9 +51,12 @@ class EngineError(ValueError):
 
 
 def _default_market_open() -> bool:
-    from jobs.market_hours import is_tehran_market_open
+    # Alert analysis can produce actionable paper recommendations.  An
+    # unknown clock must therefore be treated as closed; the legacy helper
+    # intentionally fails open for non-critical ingestion only.
+    from jobs.market_hours import tehran_market_open_for_decision
 
-    return is_tehran_market_open()
+    return tehran_market_open_for_decision() is True
 
 
 def _kill_switch_on() -> bool:
@@ -65,26 +65,87 @@ def _kill_switch_on() -> bool:
 
         return bool(KillSwitch().is_killed())
     except Exception:  # noqa: BLE001 — an unreadable switch must not crash analysis
-        logger.warning("alert-engine: kill switch unreadable", exc_info=True)
-        return False
+        # Emergency controls are fail-closed: an unavailable state must block
+        # new entries rather than silently releasing actionable recommendations.
+        logger.warning("alert-engine: kill switch unreadable; blocking new entries", exc_info=True)
+        return True
 
 
 def _dumps(doc: Any) -> str:
     return json.dumps(doc, ensure_ascii=False, default=str)
 
 
+def data_gap_decision_context(state: dict[str, Any] | None) -> dict[str, Any]:
+    """Translate persisted data health into the decision gate contract."""
+    gap = state or {"status": "unknown", "reason": "data-gap state unavailable"}
+    status = str(gap.get("status") or "unknown")
+    suspended = status in {"open", "healing", "unknown"}
+    return {"data_gap_suspended": suspended,
+            "data_gap_reason": gap.get("reason") if suspended else None}
+
+
+def _same_state_events(before: dict[str,Any], after: dict[str,Any]) -> list[tuple[str,str,str]]:
+    """Emit substantive changes even when the recommendation label is unchanged."""
+    result=[]
+    old=set((x.get("link"),x.get("published_jalali")) for x in before.get("disclosures",[]) if x.get("link"))
+    for item in after.get("disclosures",[]):
+        key=(item.get("link"),item.get("published_jalali"))
+        if key[0] and key not in old:
+            result.append(("new_disclosure",hashlib.sha256(repr(key).encode()).hexdigest()[:20],
+                           "اطلاعیهٔ جدید ثبت شد"))
+    prior,new=before.get("coverage",{}),after.get("coverage",{})
+    for name in ("quote","history","intraday"):
+        a,b=(prior.get(name) or {}).get("status"),(new.get(name) or {}).get("status")
+        if a and b and a!=b:
+            stamp=(new.get(name) or {}).get("as_of") or (after.get("audit",{})).get("decision_time")
+            day=str(stamp)[:13]
+            result.append(("coverage_changed",f"{name}:{a}:{b}:{day}","وضعیت داده تغییر کرد"))
+    return result[:6]
+
+
 class AlertEngine:
-    def __init__(self, session: AsyncSession, *, now_fn: Any = None, market_open_fn: Any = None) -> None:
+    def __init__(self, session: AsyncSession, *, tenant_id: str | None = None,
+                 now_fn: Any = None, market_open_fn: Any = None) -> None:
         self.session = session
+        self.tenant_id = str(tenant_id).strip() if tenant_id and str(tenant_id).strip() else None
         self._now = now_fn or (lambda: datetime.now(UTC))
         self._market_open = market_open_fn or _default_market_open
+
+    def _scope(self, stmt: Any, model: Any) -> Any:
+        """Match one tenant, or legacy NULL rows only; never widen on missing scope."""
+        if not hasattr(model, "tenant_id"):
+            return stmt
+        return stmt.where(model.tenant_id.is_(None) if self.tenant_id is None else model.tenant_id == self.tenant_id)
+
+    @classmethod
+    async def for_active_monitor(
+        cls, session: AsyncSession, monitor_id: str
+    ) -> tuple[AlertEngine, str, str] | None:
+        """Trusted scheduler lookup by primary key, not an API authorization check.
+
+        The subsequent analysis rechecks exact tenant and active state under a
+        row lock. Legacy NULL is distinguished from an absent or invalid row.
+        """
+        row = (await session.execute(
+            select(AlertMonitorModel.tenant_id, AlertMonitorModel.symbol, AlertMonitorModel.category)
+            .where(AlertMonitorModel.id == monitor_id, AlertMonitorModel.status == "active")
+        )).one_or_none()
+        if row is None:
+            return None
+        tenant_id, symbol, category = row
+        if tenant_id is not None and (not tenant_id or tenant_id != tenant_id.strip()):
+            logger.warning("Skipping active alert monitor with invalid stored tenant scope: %s", monitor_id)
+            return None
+        return cls(session, tenant_id=tenant_id), symbol, category
 
     # ── settings (versioned) ────────────────────────────────────────────────────────
 
     async def get_settings(self, user_id: str) -> tuple[EngineSettings, int]:
+        stmt = select(AlertEngineSettingsModel).where(AlertEngineSettingsModel.user_id == user_id)
         row = (await self.session.execute(
-            select(AlertEngineSettingsModel).where(AlertEngineSettingsModel.user_id == user_id)
-            .order_by(AlertEngineSettingsModel.version.desc()).limit(1))).scalar_one_or_none()
+            self._scope(stmt, AlertEngineSettingsModel)
+            .order_by(AlertEngineSettingsModel.version.desc()).limit(1)
+        )).scalar_one_or_none()
         if row is None:
             return EngineSettings(), 0
         return EngineSettings.from_dict(json.loads(row.settings)), row.version
@@ -99,8 +160,9 @@ class AlertEngine:
         return await self._store_settings(user_id, new, version + 1, approved_by, note or ("loosened: " + ", ".join(loosened) if loosened else ""))
 
     async def rollback_settings(self, user_id: str, to_version: int, *, approved_by: str) -> dict[str, Any]:
-        row = (await self.session.execute(select(AlertEngineSettingsModel).where(
-            AlertEngineSettingsModel.user_id == user_id, AlertEngineSettingsModel.version == to_version))).scalar_one_or_none()
+        row = (await self.session.execute(self._scope(select(AlertEngineSettingsModel).where(
+            AlertEngineSettingsModel.user_id == user_id, AlertEngineSettingsModel.version == to_version),
+            AlertEngineSettingsModel))).scalar_one_or_none()
         if row is None:
             raise EngineError("نسخهٔ تنظیمات یافت نشد")
         _, version = await self.get_settings(user_id)
@@ -109,21 +171,29 @@ class AlertEngine:
         return await self._store_settings(user_id, restored, version + 1, approved_by, f"rollback to v{to_version}")
 
     async def _store_settings(self, user_id: str, new: EngineSettings, version: int, approved_by: str, note: str) -> dict[str, Any]:
-        self.session.add(AlertEngineSettingsModel(user_id=user_id, version=version, settings=_dumps(new.to_dict()),
-                                                  approved_by=approved_by, note=note))
-        await self.session.flush()
+        try:
+            async with self.session.begin_nested():
+                self.session.add(AlertEngineSettingsModel(user_id=user_id, tenant_id=self.tenant_id, version=version, settings=_dumps(new.to_dict()),
+                                                          approved_by=approved_by, note=note))
+                await self.session.flush()
+        except IntegrityError as exc:
+            # two concurrent PUTs computed the same next version; the loser must get a
+            # retryable refusal, not an unhandled IntegrityError (HTTP 500)
+            raise SettingsError("هم‌زمان نسخهٔ دیگری از تنظیمات ثبت شد؛ صفحه را تازه‌سازی و دوباره تلاش کنید.") from exc
         return {"version": version, "settings": new.to_dict(), "note": note}
 
     async def settings_history(self, user_id: str) -> list[dict[str, Any]]:
-        rows = (await self.session.execute(select(AlertEngineSettingsModel).where(
-            AlertEngineSettingsModel.user_id == user_id).order_by(AlertEngineSettingsModel.version.desc()).limit(50))).scalars().all()
+        rows = (await self.session.execute(self._scope(select(AlertEngineSettingsModel).where(
+            AlertEngineSettingsModel.user_id == user_id), AlertEngineSettingsModel)
+            .order_by(AlertEngineSettingsModel.version.desc()).limit(50))).scalars().all()
         return [{"version": r.version, "approved_by": r.approved_by, "note": r.note, "created_at": r.created_at} for r in rows]
 
     # ── ledger / portfolio ──────────────────────────────────────────────────────────
 
     async def _ledger(self, user_id: str) -> list[dict[str, Any]]:
-        rows = (await self.session.execute(select(AlertLedgerEntryModel).where(
-            AlertLedgerEntryModel.user_id == user_id).order_by(AlertLedgerEntryModel.executed_at))).scalars().all()
+        rows = (await self.session.execute(self._scope(select(AlertLedgerEntryModel).where(
+            AlertLedgerEntryModel.user_id == user_id), AlertLedgerEntryModel)
+            .order_by(AlertLedgerEntryModel.executed_at))).scalars().all()
         return [{"id": r.id, "entry_type": r.entry_type, "book": r.book, "symbol": r.symbol, "quantity": r.quantity,
                  "price_rial": r.price_rial, "fees_toman": r.fees_toman or 0.0, "amount_toman": r.amount_toman,
                  "executed_at": r.executed_at, "note": r.note, "analysis_id": r.analysis_id} for r in rows]
@@ -147,7 +217,7 @@ class AlertEngine:
                 raise risk.LedgerError("این خرید از نقدینگی ثبت‌شده بیشتر است؛ ابتدا واریز را ثبت کنید")
         if entry["entry_type"] == "withdrawal" and entry["amount_toman"] > book["cash_toman"] + 1e-6:
             raise risk.LedgerError("برداشت از نقدینگی موجود بیشتر است")
-        row = AlertLedgerEntryModel(id=new_id("led"), user_id=user_id, entry_type=entry["entry_type"], book=entry["book"],
+        row = AlertLedgerEntryModel(id=new_id("led"), user_id=user_id, tenant_id=self.tenant_id, entry_type=entry["entry_type"], book=entry["book"],
                                     symbol=entry.get("symbol"), quantity=entry.get("quantity"), price_rial=entry.get("price_rial"),
                                     fees_toman=entry.get("fees_toman") or 0.0, amount_toman=entry.get("amount_toman"),
                                     executed_at=entry["executed_at"], note=entry.get("note"), analysis_id=entry.get("analysis_id"))
@@ -161,23 +231,53 @@ class AlertEngine:
         entries = await self._ledger(user_id)
         held = sorted(risk.build_book(entries, settings.risk.capital_toman, book)["positions"])
         marks = await data.load_marks(self.session, held, settings.freshness, now, market_open)
-        hwm = (await self.session.execute(select(AlertEquityStateModel).where(
-            AlertEquityStateModel.user_id == user_id, AlertEquityStateModel.book == book))).scalar_one_or_none()
+        hwm = (await self.session.execute(self._scope(select(AlertEquityStateModel).where(
+            AlertEquityStateModel.user_id == user_id, AlertEquityStateModel.book == book), AlertEquityStateModel))).scalar_one_or_none()
         import pytz
 
-        today = now.astimezone(pytz.timezone("Asia/Tehran")).date()
-        state = risk.portfolio_state(settings.risk, entries, marks, today=today, book=book,
+        local_now = now.astimezone(pytz.timezone("Asia/Tehran"))
+        today = local_now.date()
+        # Tehran midnight as an exact instant: a ledger entry recorded 00:00–03:30
+        # Tehran carries the *previous* UTC date, so a date-only cutoff misfiles it
+        # into the start-of-day book and counts its cash flow as trading performance.
+        sod_cutoff = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        state = risk.portfolio_state(settings.risk, entries, marks, today=today, sod_cutoff=sod_cutoff, book=book,
                                      hwm_toman=hwm.hwm_toman if hwm else None,
                                      hwm_flows_toman=hwm.hwm_flows_toman if hwm else 0.0)
         if persist_hwm and state["equity_complete"]:
             dd = state["drawdown"]
-            await self.session.execute(
-                pg_insert(AlertEquityStateModel).values(
-                    user_id=user_id, book=book, hwm_toman=dd["high_water_mark_toman"],
-                    hwm_flows_toman=dd["high_water_mark_flows_toman"], last_equity_toman=state["equity_toman"], updated_at=now)
-                .on_conflict_do_update(index_elements=["user_id", "book"], set_={
-                    "hwm_toman": dd["high_water_mark_toman"], "hwm_flows_toman": dd["high_water_mark_flows_toman"],
-                    "last_equity_toman": state["equity_toman"], "updated_at": now}))
+            computed_hwm, computed_flows = float(dd["high_water_mark_toman"]), float(dd["high_water_mark_flows_toman"])
+            # The HWM is monotone. The 30-second UI poll and the analysis job both call
+            # portfolio() from separate transactions, so both computed from a stale read;
+            # the stored value may only move up and the flows recorded must belong to the
+            # computation whose HWM won, or the next flow-adjustment shifts the baseline.
+            upsert = pg_insert(AlertEquityStateModel).values(
+                tenant_id=self.tenant_id, user_id=user_id, book=book, hwm_toman=computed_hwm,
+                hwm_flows_toman=computed_flows, last_equity_toman=state["equity_toman"], updated_at=now
+            )
+            if self.tenant_id:
+                upsert = upsert.on_conflict_do_update(
+                    index_elements=["tenant_id", "user_id", "book"],
+                    index_where=text("tenant_id IS NOT NULL"),
+                    set_={
+                        "hwm_toman": func.greatest(AlertEquityStateModel.hwm_toman, computed_hwm),
+                        "hwm_flows_toman": case((computed_hwm > AlertEquityStateModel.hwm_toman, computed_flows),
+                                                else_=AlertEquityStateModel.hwm_flows_toman),
+                        "last_equity_toman": state["equity_toman"], "updated_at": now,
+                    },
+                )
+            else:
+                upsert = upsert.on_conflict_do_update(
+                    index_elements=["user_id", "book"],
+                    index_where=text("tenant_id IS NULL"),
+                    set_={
+                        "hwm_toman": func.greatest(AlertEquityStateModel.hwm_toman, computed_hwm),
+                        "hwm_flows_toman": case((computed_hwm > AlertEquityStateModel.hwm_toman, computed_flows),
+                                                else_=AlertEquityStateModel.hwm_flows_toman),
+                        "last_equity_toman": state["equity_toman"], "updated_at": now,
+                    },
+                )
+            await self.session.execute(upsert)
         state["settings_version"] = version
         state["blocked_new_entries"] = risk.new_entries_blocked(settings.risk, state, _kill_switch_on())
         state["marks"] = marks
@@ -209,39 +309,54 @@ class AlertEngine:
 
     # ── lifecycle ───────────────────────────────────────────────────────────────────
 
-    async def activate(self, user_id: str, symbol: str) -> dict[str, Any]:
-        """Add an instrument to monitoring: identity → coverage → baseline analysis. Idempotent."""
+    async def activate(self, user_id: str, symbol: str, *, analyze_first: bool = True) -> dict[str, Any]:
+        """Add an instrument to monitoring: identity → coverage → baseline analysis. Idempotent.
+
+        ``analyze_first=False`` lets a caller refresh the underlying market data
+        before the baseline analysis (the Alerts API does this on first add);
+        the monitor is still saved immediately, so a failed refresh can never
+        lose the monitor itself.
+        """
         now = self._now()
         identity = await data.resolve_identity(self.session, symbol, now)
         if not identity["identified"]:
             raise EngineError(f"نماد «{identity['requested_symbol']}» در هیچ منبع داده‌ای شناسایی نشد؛ پایش بدون هویتِ تأییدشده آغاز نمی‌شود.")
         inserted = (await self.session.execute(
             pg_insert(AlertMonitorModel).values(
-                id=new_id("mon"), user_id=user_id, symbol=identity["symbol"], ins_id=identity["ins_id"], isin=identity["isin"],
+                id=new_id("mon"), user_id=user_id, tenant_id=self.tenant_id, symbol=identity["symbol"], ins_id=identity["ins_id"], isin=identity["isin"],
                 name=identity["name"], category=identity["category"], supported=identity["supported"], status="active",
                 monitoring_state="pending", identity=_dumps(identity), created_at=now, updated_at=now)
             # literal predicate: a bound parameter stops matching the partial index once
             # PostgreSQL switches the prepared statement to a generic plan
-            .on_conflict_do_nothing(index_elements=["user_id", "symbol"], index_where=text("status = 'active'"))
+            .on_conflict_do_nothing()
             .returning(AlertMonitorModel.id))).scalar_one_or_none()
         if inserted is None:
-            existing = (await self.session.execute(select(AlertMonitorModel).where(
+            existing = (await self.session.execute(self._scope(select(AlertMonitorModel).where(
                 AlertMonitorModel.user_id == user_id, AlertMonitorModel.symbol == identity["symbol"],
-                AlertMonitorModel.status == "active"))).scalar_one()
+                AlertMonitorModel.status == "active"), AlertMonitorModel))).scalar_one()
             return {"created": False, "monitor": await self.get_monitor(user_id, existing.id)}
-        await self.analyze(inserted)
+        if analyze_first:
+            await self.analyze(inserted)
         return {"created": True, "monitor": await self.get_monitor(user_id, inserted)}
 
     async def remove(self, user_id: str, monitor_id: str, *, acknowledge_position: bool = False) -> dict[str, Any]:
         """Stop monitoring. Removal is not a sale: a recorded position needs explicit acknowledgement."""
-        monitor = (await self.session.execute(select(AlertMonitorModel).where(
+        # skip_locked: the analysis job holds the row lock for a whole analysis pass
+        # (its data reads alone are capped at 20s each), so a blocking lock would leave
+        # the DELETE waiting past the frontend's 60s timeout only to complete later —
+        # the retry then fails with "not found". A busy monitor is refused immediately.
+        monitor = (await self.session.execute(self._scope(select(AlertMonitorModel).where(
             AlertMonitorModel.id == monitor_id, AlertMonitorModel.user_id == user_id,
-            AlertMonitorModel.status == "active").with_for_update())).scalar_one_or_none()
+            AlertMonitorModel.status == "active"), AlertMonitorModel).with_for_update(skip_locked=True))).scalar_one_or_none()
         if monitor is None:
-            raise EngineError("پایش فعالی با این شناسه یافت نشد")
+            raise EngineError("پایش فعالی با این شناسه یافت نشد یا هم‌اکنون در حال تحلیل است؛ کمی بعد دوباره تلاش کنید.")
         settings, _ = await self.get_settings(user_id)
         book = risk.build_book(await self._ledger(user_id), settings.risk.capital_toman, "actual")
-        position = book["positions"].get(monitor.symbol)
+        # the ledger symbol is free text: match Persian/Arabic code-point variants too
+        variants = set(data.symbol_variants(monitor.symbol))
+        positions = book["positions"]
+        position = positions.get(monitor.symbol) or next(
+            (p for s, p in positions.items() if set(data.symbol_variants(s)) & variants), None)
         if position and not acknowledge_position:
             return {"removed": False, "requires_acknowledgement": True, "position_quantity": position["quantity"],
                     "warning": f"برای «{monitor.symbol}» موقعیت ثبت‌شده ({position['quantity']:,.0f} واحد) وجود دارد. حذف از هشدارها به معنی فروش یا بسته‌شدن موقعیت نیست و ریسک آن باقی می‌ماند؛ با حذف، پایش و هشدارهای ریسک این نماد متوقف می‌شود."}
@@ -252,15 +367,16 @@ class AlertEngine:
                               event_type="monitoring_stopped", symbol=monitor.symbol, monitor_id=monitor.id,
                               title=f"پایش «{monitor.symbol}» متوقف شد" + (" — موقعیت ثبت‌شده همچنان باز است" if position else ""),
                               body="حذف از هشدارها به معنی فروش نیست." if position else "", now=now,
-                              dedupe_key=f"{monitor.id}:monitoring_stopped", prefs=settings.notifications)
+                              dedupe_key=f"{monitor.id}:monitoring_stopped", prefs=settings.notifications,
+                              tenant_id=self.tenant_id)
         await self.session.flush()
         return {"removed": True, "position_still_recorded": bool(position), "other_active_monitors_on_instrument": dependents,
                 "shared_data_note": "دادهٔ بازار مشترک است و توسط همگام‌سازی عمومی نگهداری می‌شود؛ حذف این پایش دادهٔ مورد نیاز دیگران را حذف نمی‌کند."}
 
     async def analyze(self, monitor_id: str, *, market: dict[str, Any] | None = None, force: bool = False) -> dict[str, Any] | None:
         """One analysis pass. Returns ``None`` when the monitor is locked elsewhere or no longer active."""
-        monitor = (await self.session.execute(select(AlertMonitorModel).where(
-            AlertMonitorModel.id == monitor_id, AlertMonitorModel.status == "active")
+        monitor = (await self.session.execute(self._scope(select(AlertMonitorModel).where(
+            AlertMonitorModel.id == monitor_id, AlertMonitorModel.status == "active"), AlertMonitorModel)
             .with_for_update(skip_locked=True))).scalar_one_or_none()
         if monitor is None:
             return None
@@ -275,7 +391,8 @@ class AlertEngine:
             await notifier.notify(self.session, user_id=monitor.user_id, severity="critical", event_type="analysis_failure",
                                   symbol=monitor.symbol, monitor_id=monitor.id, title=f"تحلیل «{monitor.symbol}» ناموفق بود",
                                   body="آخرین تحلیل معتبر همچنان نمایش داده می‌شود؛ توصیهٔ جدید صادر نمی‌شود.", now=now,
-                                  dedupe_key=f"{monitor.id}:analysis_failure:{now:%Y%m%d%H}", prefs=settings.notifications)
+                                  dedupe_key=f"{monitor.id}:analysis_failure:{now:%Y%m%d%H}", prefs=settings.notifications,
+                                  tenant_id=self.tenant_id)
             await self.session.flush()
             return {"state": "error", "error": monitor.last_error}
 
@@ -284,22 +401,33 @@ class AlertEngine:
         identity = await data.resolve_identity(self.session, monitor.symbol, now,
                                                cached=json.loads(monitor.identity) if monitor.identity else None)
         if monitor.ins_id and identity.get("ins_id") and identity["ins_id"] != monitor.ins_id:
-            identity["limitations"].append("شناسهٔ پایدار این نماد نسبت به زمان افزودن تغییر کرده است؛ هویت را بازبینی کنید.")
+            raise EngineError("شناسهٔ پایدار این نماد نسبت به زمان افزودن تغییر کرده است؛ هویت را بازبینی کنید.")
         inputs = await data.collect(self.session, identity, settings.freshness, now, market_open)
         cov = inputs["coverage"]
-        market = market or await data.load_market(self.session, settings.freshness, now, market_open)
+        gap_context = data_gap_decision_context(inputs.get("data_gap"))
+        # The worker's shared breadth snapshot is built with default freshness.
+        # Never reuse it to bypass an account's custom (possibly stricter) policy.
+        if market is None or settings.freshness != FreshnessPolicy():
+            market = await data.load_market(self.session, settings.freshness, now, market_open)
         cov["market_breadth"] = market["coverage"]
 
         previous = None
         if monitor.last_analysis_id:
-            previous = (await self.session.execute(select(AlertAnalysisModel).where(
-                AlertAnalysisModel.id == monitor.last_analysis_id))).scalar_one_or_none()
+            previous = (await self.session.execute(self._scope(select(AlertAnalysisModel).where(
+                AlertAnalysisModel.id == monitor.last_analysis_id,
+                AlertAnalysisModel.monitor_id == monitor.id,
+                AlertAnalysisModel.user_id == monitor.user_id), AlertAnalysisModel))).scalar_one_or_none()
         regime = regime_mod.classify(market["breadth"], data_state=market["data_state"],
                                      previous=previous.regime if previous else None,
                                      equal_weight_change_pct=market["equal_weight_change_pct"])
 
         portfolio = await self.portfolio(monitor.user_id)
-        position = next((p for p in portfolio["positions"] if p["symbol"] == monitor.symbol), None)
+        # position matching must survive the ي/ی و ك/ک code-point split between the
+        # monitor's resolved symbol and the free-text ledger entry, otherwise a holder
+        # is sized and recommended as a fresh new entry
+        monitor_variants = set(data.symbol_variants(monitor.symbol))
+        position = next((p for p in portfolio["positions"]
+                         if p["symbol"] == monitor.symbol or set(data.symbol_variants(p["symbol"])) & monitor_variants), None)
 
         snap = inputs["snapshot"]
         metrics = None
@@ -342,14 +470,20 @@ class AlertEngine:
         events = [{"type": "disclosure", **d} for d in (inputs["disclosures"] or [])[:3]]
         rec = decision.build({"identity": identity, "coverage": cov, "metrics": metrics, "regime": regime, "options": options,
                               "nav": nav_info, "position": position, "sizing": sizing, "portfolio": portfolio,
-                              "blocked": blocked, "settings": settings.risk, "now": now, "market_open": market_open, "events": events})
+                              "blocked": blocked, "settings": settings.risk, "now": now, "market_open": market_open, "events": events,
+                              **gap_context})
 
         input_hash = hashlib.sha256(_dumps({
             "quote": cov["quote"].get("as_of"), "price": (metrics or {}).get("price_last"), "options": inputs["options_stamp"],
             "nav": (inputs["nav"] or {}).get("date_jalali"), "cov": {k: v["status"] for k, v in cov.items()},
             "regime": regime["regime"], "pos": [position["quantity"], position["avg_cost_toman"]] if position else None,
             "settings": settings_version, "open": market_open, "blocked": blocked, "state": rec["state"],
-            "trading_state": identity.get("trading_state"), "rules": RULES_VERSION}).encode()).hexdigest()
+            "trading_state": identity.get("trading_state"), "rules": RULES_VERSION,
+            "data_gap": inputs.get("data_gap"),
+            "queue": (metrics or {}).get("queue"),
+            "coverage_at": {k:v.get("as_of") for k,v in cov.items()},
+            "disclosures": [(d.get("link"),d.get("published_jalali"),d.get("title")) for d in inputs["disclosures"] or []],
+        }).encode()).hexdigest()
         if (not force and previous is not None and monitor.last_input_hash == input_hash
                 and previous.valid_until and previous.valid_until > now):
             monitor.last_analyzed_at = monitor.updated_at = now
@@ -365,10 +499,11 @@ class AlertEngine:
             "audit": {"engine_version": ENGINE_VERSION, "rules_version": RULES_VERSION, "settings_version": settings_version,
                       "risk_settings": settings.to_dict()["risk"], "mode": MODE_PAPER, "data_label": "operational market data (not synthetic, not replay)",
                       "decision_time": now, "market_open": market_open, "input_hash": input_hash,
+                      "data_gap": inputs.get("data_gap"),
                       "position_confirmation": "user-confirmed ledger entry" if position else "no confirmed position"},
         }
         analysis = AlertAnalysisModel(
-            id=new_id("ana"), monitor_id=monitor.id, user_id=monitor.user_id, symbol=monitor.symbol, created_at=now,
+            id=new_id("ana"), monitor_id=monitor.id, user_id=monitor.user_id, tenant_id=self.tenant_id, symbol=monitor.symbol, created_at=now,
             valid_until=datetime.fromisoformat(rec["valid_until"]), state=rec["state"], subject=rec["subject"],
             regime=regime["regime"], mode=MODE_PAPER, engine_version=ENGINE_VERSION, rules_version=RULES_VERSION,
             settings_version=settings_version, input_hash=input_hash, supersedes_id=previous.id if previous else None,
@@ -414,7 +549,7 @@ class AlertEngine:
         reason = (rec["reasons"] or [""])[0]
         invalidation = (rec.get("invalidation_conditions") or [""])[0]
         body = reason + (f"\nشرط ابطال: {invalidation}" if invalidation else "")
-        common: dict[str, Any] = {"user_id": monitor.user_id, "monitor_id": monitor.id, "analysis_id": analysis.id,
+        common: dict[str, Any] = {"user_id": monitor.user_id, "tenant_id": self.tenant_id, "monitor_id": monitor.id, "analysis_id": analysis.id,
                                   "symbol": monitor.symbol, "prefs": settings.notifications, "now": now,
                                   "valid_until": analysis.valid_until}
         if previous is None:
@@ -423,11 +558,20 @@ class AlertEngine:
                                   dedupe_key=f"{monitor.id}:monitoring_started", **common)
             return
         if previous.state == state:
+            try:
+                before,after=json.loads(previous.report),json.loads(analysis.report)
+            except (TypeError,ValueError):
+                return
+            for event,event_id,title in _same_state_events(before,after):
+                await notifier.notify(
+                    self.session,severity="material_change",event_type=event,
+                    title=f"{monitor.symbol}: {title}",body=body,
+                    dedupe_key=f"{monitor.id}:{event}:{event_id}",**common)
             return
         revises = None
         if previous.state == "conditional_entry":
-            revises = (await self.session.execute(select(AlertNotificationModel.id).where(
-                AlertNotificationModel.monitor_id == monitor.id, AlertNotificationModel.event_type == "conditional_opportunity")
+            revises = (await self.session.execute(self._scope(select(AlertNotificationModel.id).where(
+                AlertNotificationModel.monitor_id == monitor.id, AlertNotificationModel.event_type == "conditional_opportunity"), AlertNotificationModel)
                 .order_by(AlertNotificationModel.created_at.desc()).limit(1))).scalar_one_or_none()
         if state == "conditional_entry":
             severity, event = "opportunity", "conditional_opportunity"
@@ -449,18 +593,23 @@ class AlertEngine:
     # ── read models ─────────────────────────────────────────────────────────────────
 
     async def list_monitors(self, user_id: str) -> list[dict[str, Any]]:
-        rows = (await self.session.execute(select(AlertMonitorModel).where(
-            AlertMonitorModel.user_id == user_id, AlertMonitorModel.status == "active")
+        rows = (await self.session.execute(self._scope(select(AlertMonitorModel).where(
+            AlertMonitorModel.user_id == user_id, AlertMonitorModel.status == "active"), AlertMonitorModel)
             .order_by(AlertMonitorModel.created_at.desc()))).scalars().all()
         ids = [m.last_analysis_id for m in rows if m.last_analysis_id]
         analyses = {}
         if ids:
-            analyses = {a.id: a for a in (await self.session.execute(select(AlertAnalysisModel).where(
-                AlertAnalysisModel.id.in_(ids)))).scalars().all()}
+            analyses = {a.id: a for a in (await self.session.execute(self._scope(
+                select(AlertAnalysisModel).where(
+                    AlertAnalysisModel.id.in_(ids), AlertAnalysisModel.user_id == user_id
+                ), AlertAnalysisModel
+            ))).scalars().all()}
         now = self._now()
         out = []
         for m in rows:
             a = analyses.get(m.last_analysis_id or "")
+            if a is not None and a.monitor_id != m.id:
+                a = None
             report = json.loads(a.report) if a else None
             rec = report["recommendation"] if report else None
             identity = json.loads(m.identity) if m.identity else {}
@@ -480,12 +629,15 @@ class AlertEngine:
         return out
 
     async def get_monitor(self, user_id: str, monitor_id: str, history: int = 20) -> dict[str, Any]:
-        m = (await self.session.execute(select(AlertMonitorModel).where(
-            AlertMonitorModel.id == monitor_id, AlertMonitorModel.user_id == user_id))).scalar_one_or_none()
+        m = (await self.session.execute(self._scope(select(AlertMonitorModel).where(
+            AlertMonitorModel.id == monitor_id, AlertMonitorModel.user_id == user_id), AlertMonitorModel))).scalar_one_or_none()
         if m is None:
             raise EngineError("پایش یافت نشد")
-        rows = (await self.session.execute(select(AlertAnalysisModel).where(AlertAnalysisModel.monitor_id == m.id)
-                                           .order_by(AlertAnalysisModel.created_at.desc()).limit(history))).scalars().all()
+        rows = (await self.session.execute(self._scope(
+            select(AlertAnalysisModel).where(
+                AlertAnalysisModel.monitor_id == m.id, AlertAnalysisModel.user_id == user_id
+            ), AlertAnalysisModel
+        ).order_by(AlertAnalysisModel.created_at.desc()).limit(history))).scalars().all()
         latest = json.loads(rows[0].report) if rows else None
         return {
             "id": m.id, "symbol": m.symbol, "name": m.name, "status": m.status, "monitoring_state": m.monitoring_state,
@@ -500,18 +652,20 @@ class AlertEngine:
 
     async def active_monitor_ids(self) -> list[tuple[str, bool]]:
         """(monitor id, has-confirmed-position) — positions first, so risk is checked before ideas."""
-        rows = (await self.session.execute(select(AlertMonitorModel.id, AlertMonitorModel.user_id, AlertMonitorModel.symbol)
+        rows = (await self.session.execute(select(AlertMonitorModel.id, AlertMonitorModel.tenant_id, AlertMonitorModel.user_id, AlertMonitorModel.symbol)
                                            .where(AlertMonitorModel.status == "active", AlertMonitorModel.supported.is_(True),
-                                                  AlertMonitorModel.category != "option"))).all()
-        held = {(r.user_id, r.symbol) for r in (await self.session.execute(
-            select(AlertLedgerEntryModel.user_id, AlertLedgerEntryModel.symbol)
+                                                  AlertMonitorModel.category != "option")
+                                           .order_by(AlertMonitorModel.last_analyzed_at.asc().nulls_first(),
+                                                     AlertMonitorModel.id.asc()))).all()
+        held = {(r.tenant_id, r.user_id, frozenset(data.symbol_variants(r.symbol or ""))) for r in (await self.session.execute(
+            select(AlertLedgerEntryModel.tenant_id, AlertLedgerEntryModel.user_id, AlertLedgerEntryModel.symbol)
             .where(AlertLedgerEntryModel.book == "actual", AlertLedgerEntryModel.entry_type == "buy").distinct())).all()}
-        out = [(r.id, (r.user_id, r.symbol) in held) for r in rows]
+        out = [(r.id, (r.tenant_id, r.user_id, frozenset(data.symbol_variants(r.symbol))) in held) for r in rows]
         return sorted(out, key=lambda x: not x[1])
 
     async def list_notifications(self, user_id: str, *, limit: int = 50, unacknowledged_only: bool = False,
                                  since: datetime | None = None) -> list[dict[str, Any]]:
-        stmt = select(AlertNotificationModel).where(AlertNotificationModel.user_id == user_id)
+        stmt = self._scope(select(AlertNotificationModel).where(AlertNotificationModel.user_id == user_id), AlertNotificationModel)
         if unacknowledged_only:
             stmt = stmt.where(AlertNotificationModel.acknowledged_at.is_(None))
         if since is not None:
@@ -519,30 +673,53 @@ class AlertEngine:
         rows = (await self.session.execute(stmt.order_by(AlertNotificationModel.created_at.desc()).limit(limit))).scalars().all()
         return [notifier.to_dict(n) for n in rows]
 
+    async def count_unacknowledged(self, user_id: str) -> int:
+        """Return the complete unread count, independent of the notification page limit."""
+        stmt = select(func.count(AlertNotificationModel.id)).where(
+            AlertNotificationModel.user_id == user_id,
+            AlertNotificationModel.acknowledged_at.is_(None),
+        )
+        stmt = self._scope(stmt, AlertNotificationModel)
+        return int(await self.session.scalar(stmt) or 0)
+
     async def acknowledge(self, user_id: str, notification_id: str | None = None) -> int:
-        stmt = update(AlertNotificationModel).where(AlertNotificationModel.user_id == user_id,
-                                                    AlertNotificationModel.acknowledged_at.is_(None))
+        stmt = update(AlertNotificationModel).where(
+            AlertNotificationModel.user_id == user_id,
+            AlertNotificationModel.acknowledged_at.is_(None),
+        )
+        stmt = self._scope(stmt, AlertNotificationModel)
         if notification_id:
             stmt = stmt.where(AlertNotificationModel.id == notification_id)
         result = await self.session.execute(stmt.values(acknowledged_at=self._now()))
-        return int(result.rowcount or 0)
+        return int(getattr(result, "rowcount", 0) or 0)
 
     async def health(self, user_id: str) -> dict[str, Any]:
         """Monitoring + notification + data-source health for the dashboard."""
         now, market_open = self._now(), self._market_open()
         settings, _ = await self.get_settings(user_id)
         market = await data.load_market(self.session, settings.freshness, now, market_open)
-        counts = dict((await self.session.execute(select(AlertMonitorModel.monitoring_state, func.count())
-                       .where(AlertMonitorModel.user_id == user_id, AlertMonitorModel.status == "active")
-                       .group_by(AlertMonitorModel.monitoring_state))).all())
-        tg = dict((await self.session.execute(select(AlertNotificationModel.telegram_state, func.count())
-                   .where(AlertNotificationModel.user_id == user_id).group_by(AlertNotificationModel.telegram_state))).all())
+        monitor_rows = (await self.session.execute(
+            self._scope(select(AlertMonitorModel.monitoring_state, func.count())
+            .where(AlertMonitorModel.user_id == user_id, AlertMonitorModel.status == "active"), AlertMonitorModel)
+            .group_by(AlertMonitorModel.monitoring_state)
+        )).all()
+        counts: dict[str | None, int] = {row[0]: int(row[1]) for row in monitor_rows}
+        notification_rows = (await self.session.execute(
+            self._scope(select(AlertNotificationModel.telegram_state, func.count())
+            .where(AlertNotificationModel.user_id == user_id), AlertNotificationModel)
+            .group_by(AlertNotificationModel.telegram_state)
+        )).all()
+        tg: dict[str | None, int] = {row[0]: int(row[1]) for row in notification_rows}
         from core.config import settings as app_settings
 
         chat = await notifier._chat_id_for(self.session, user_id)
+        bale_chat = await notifier._bale_chat_id_for(self.session, user_id)
         return {"as_of": now, "market_open": market_open, "market_data": market["coverage"],
                 "monitors_by_state": counts, "telegram_by_state": tg, "kill_switch": _kill_switch_on(),
                 "telegram": {"enabled_in_settings": settings.notifications.telegram_enabled,
                              "bot_configured": bool(getattr(app_settings, "telegram_bot_token", "")),
                              "chat_linked": bool(chat)},
+                "bale": {"enabled_in_settings": settings.notifications.bale_enabled,
+                         "bot_configured": bool(getattr(app_settings, "bale_bot_token", "")),
+                         "chat_linked": bool(bale_chat)},
                 "cadence": "analysis job every 2 minutes; data freshness is bounded by the BrsApi sync cadence, not by this job"}

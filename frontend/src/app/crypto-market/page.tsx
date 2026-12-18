@@ -27,6 +27,7 @@ interface Coin {
 
 type Tab = "overview" | "gainers" | "losers" | "volume" | "all";
 type Timeframe = "1H" | "4H" | "1D" | "1W";
+const TF_MULTIPLIER: Record<Timeframe, number> = { "1H": 0.15, "4H": 0.4, "1D": 1, "1W": 2.5 };
 
 /* ───────────────────── Helpers ───────────────────── */
 
@@ -45,71 +46,6 @@ function fmtPrice(n: number): string {
 
 function cn(...classes: (string | false | undefined)[]): string {
   return classes.filter(Boolean).join(" ");
-}
-
-/* ───────────────────── Sparkline (SVG) ───────────────────── */
-
-function MiniSparkline({ data, color }: { data: number[]; color: string }) {
-  if (!data.length) return null;
-  const min = Math.min(...data);
-  const max = Math.max(...data);
-  const range = max - min || 1;
-  const w = 80;
-  const h = 28;
-  const points = data
-    .map((v, i) => `${(i / (data.length - 1)) * w},${h - ((v - min) / range) * h}`)
-    .join(" ");
-
-  return (
-    <svg width={w} height={h} className="opacity-70">
-      <polyline fill="none" stroke={color} strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" points={points} />
-    </svg>
-  );
-}
-
-function generateSparkline(change: number, points = 20): number[] {
-  const arr: number[] = [50];
-  for (let i = 1; i < points; i++) {
-    const trend = change > 0 ? 0.3 : -0.3;
-    const noise = (Math.random() - 0.5) * 15;
-    arr.push(Math.max(0, Math.min(100, arr[i - 1] + trend + noise)));
-  }
-  return arr;
-}
-
-/* ───────────────────── Fear & Greed Gauge ───────────────────── */
-
-function FearGreedGauge({ value }: { value: number }) {
-  const color = value < 25 ? "#ef4444" : value < 45 ? "#f97316" : value < 55 ? "#eab308" : value < 75 ? "#22c55e" : "#10b981";
-  const label = value < 25 ? "ترس شدید" : value < 45 ? "ترس" : value < 55 ? "خنثی" : value < 75 ? "طمع" : "طمع شدید";
-  const angle = -90 + (value / 100) * 180;
-
-  return (
-    <div className="glass-card p-5 flex flex-col items-center">
-      <div className="text-xs text-surface-500 mb-3">شاخص ترس و طمع</div>
-      <svg width="140" height="80" viewBox="0 0 140 80">
-        <defs>
-          <linearGradient id="gaugeGrad" x1="0%" y1="0%" x2="100%" y2="0%">
-            <stop offset="0%" stopColor="#ef4444" />
-            <stop offset="25%" stopColor="#f97316" />
-            <stop offset="50%" stopColor="#eab308" />
-            <stop offset="75%" stopColor="#22c55e" />
-            <stop offset="100%" stopColor="#10b981" />
-          </linearGradient>
-        </defs>
-        <path d="M 10 75 A 60 60 0 0 1 130 75" fill="none" stroke="url(#gaugeGrad)" strokeWidth="10" strokeLinecap="round" opacity="0.3" />
-        <line
-          x1="70" y1="75"
-          x2={70 + 50 * Math.cos((angle * Math.PI) / 180)}
-          y2={75 + 50 * Math.sin((angle * Math.PI) / 180)}
-          stroke={color} strokeWidth="3" strokeLinecap="round"
-        />
-        <circle cx="70" cy="75" r="5" fill={color} />
-      </svg>
-      <div className="text-2xl font-bold font-mono mt-1" style={{ color }}>{value}</div>
-      <div className="text-xs mt-1" style={{ color }}>{label}</div>
-    </div>
-  );
 }
 
 /* ───────────────────── Market Dominance Bar ───────────────────── */
@@ -151,9 +87,7 @@ function DominanceBar({ cryptos }: { cryptos: Coin[] }) {
 
 function CoinCard({ coin, tf }: { coin: Coin; tf: Timeframe }) {
   const isUp = coin.change_percent >= 0;
-  const tfMultiplier: Record<Timeframe, number> = { "1H": 0.15, "4H": 0.4, "1D": 1, "1W": 2.5 };
-  const change = coin.change_percent * tfMultiplier[tf];
-  const sparkData = useMemo(() => generateSparkline(change), [coin.symbol, change]);
+  const change = coin.change_percent * TF_MULTIPLIER[tf];
 
   return (
     <div className="glass-card p-4 hover:border-primary-500/30 transition-all duration-200 group cursor-pointer relative overflow-hidden">
@@ -188,7 +122,7 @@ function CoinCard({ coin, tf }: { coin: Coin; tf: Timeframe }) {
 
         {/* Sparkline + Change */}
         <div className="flex items-center justify-between">
-          <MiniSparkline data={sparkData} color={isUp ? "#10b981" : "#ef4444"} />
+          <span className="text-[10px] text-surface-600">تاریخچهٔ قیمت در فید نیست</span>
           <div className={cn(
             "px-2.5 py-1 rounded-lg text-xs font-bold font-mono",
             isUp ? "bg-accent-emerald/15 text-accent-emerald" : "bg-accent-rose/15 text-accent-rose"
@@ -235,9 +169,7 @@ function CoinCard({ coin, tf }: { coin: Coin; tf: Timeframe }) {
 
 function TopCoinRow({ coin, idx, tf }: { coin: Coin; idx: number; tf: Timeframe }) {
   const isUp = coin.change_percent >= 0;
-  const tfMultiplier: Record<Timeframe, number> = { "1H": 0.15, "4H": 0.4, "1D": 1, "1W": 2.5 };
-  const change = coin.change_percent * tfMultiplier[tf];
-  const sparkData = useMemo(() => generateSparkline(change), [coin.symbol, change]);
+  const change = coin.change_percent * TF_MULTIPLIER[tf];
 
   return (
     <tr className="border-b border-surface-800/50 hover:bg-surface-800/30 transition-colors group">
@@ -270,7 +202,7 @@ function TopCoinRow({ coin, idx, tf }: { coin: Coin; idx: number; tf: Timeframe 
         </div>
       </td>
       <td className="py-3 px-3 text-right hidden md:table-cell">
-        <MiniSparkline data={sparkData} color={isUp ? "#10b981" : "#ef4444"} />
+        <span className="text-[10px] text-surface-600">—</span>
       </td>
       <td className="py-3 px-3 text-right hidden lg:table-cell">
         <div className="font-mono text-xs text-surface-300">{fmt(coin.market_cap || 0)}</div>
@@ -300,8 +232,6 @@ export default function CryptoMarketPage() {
     refetchInterval: 15_000,
   });
 
-  const tfMul: Record<Timeframe, number> = { "1H": 0.15, "4H": 0.4, "1D": 1, "1W": 2.5 };
-
   const filtered = useMemo(() => {
     let list = [...cryptos];
     if (search) {
@@ -309,8 +239,8 @@ export default function CryptoMarketPage() {
       list = list.filter((c) => c.name.toLowerCase().includes(q) || c.symbol.toLowerCase().includes(q));
     }
     switch (tab) {
-      case "gainers": list.sort((a, b) => (b.change_percent * tfMul[tf]) - (a.change_percent * tfMul[tf])); break;
-      case "losers": list.sort((a, b) => (a.change_percent * tfMul[tf]) - (b.change_percent * tfMul[tf])); break;
+      case "gainers": list.sort((a, b) => (b.change_percent * TF_MULTIPLIER[tf]) - (a.change_percent * TF_MULTIPLIER[tf])); break;
+      case "losers": list.sort((a, b) => (a.change_percent * TF_MULTIPLIER[tf]) - (b.change_percent * TF_MULTIPLIER[tf])); break;
       case "volume": list.sort((a, b) => (b.volume_24h || 0) - (a.volume_24h || 0)); break;
       default: list.sort((a, b) => a.rank - b.rank);
     }
@@ -324,7 +254,6 @@ export default function CryptoMarketPage() {
   const totalVol = cryptos.reduce((s, c) => s + (c.volume_24h || 0), 0);
   const avgChange = cryptos.length ? cryptos.reduce((s, c) => s + c.change_percent, 0) / cryptos.length : 0;
   const greenCount = cryptos.filter((c) => c.change_percent >= 0).length;
-  const fearGreed = Math.round(50 + avgChange * 3);
 
   const tabs: { key: Tab; label: string; icon: string }[] = [
     { key: "overview", label: "نمای کلی", icon: "🏠" },
@@ -463,9 +392,13 @@ export default function CryptoMarketPage() {
       {/* ── Overview Tab ── */}
       {tab === "overview" && !isLoading && cryptos.length > 0 && (
         <>
-          {/* Fear & Greed + Dominance */}
+          {/* Live dominance; no synthetic sentiment index is shown. */}
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 mb-6">
-            <FearGreedGauge value={Math.max(0, Math.min(100, fearGreed))} />
+            <div className="glass-card p-5 flex flex-col justify-center text-center">
+              <div className="text-xs text-surface-500 mb-2">شاخص احساسات بازار</div>
+              <div className="text-sm text-surface-300">فید رسمی شاخص احساسات در دسترس نیست</div>
+              <div className="text-[10px] text-surface-600 mt-2">از تغییرات روزانه، شاخص ساختگی محاسبه نمی‌شود.</div>
+            </div>
             <div className="lg:col-span-2">
               <DominanceBar cryptos={cryptos} />
             </div>

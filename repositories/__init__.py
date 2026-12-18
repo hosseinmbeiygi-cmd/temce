@@ -17,6 +17,8 @@ from typing import Any
 
 # Maps public name → module that defines it.
 _LAZY_IMPORTS: dict[str, str] = {
+    "BulkWriteResult": "repositories.bulk",
+    "bulk_upsert": "repositories.bulk",
     "BaseRepository": "repositories.base_repository",
     "InMemoryRepository": "repositories.base_repository",
     "InstrumentRepository": "repositories.instrument_repository",
@@ -36,6 +38,8 @@ _LAZY_IMPORTS: dict[str, str] = {
     "MacroRepository": "repositories.macro_repository",
     "MarketRepository": "repositories.market_repository",
     "Market": "repositories.market_repository",
+    "MarketCalculationRepository": "repositories.market_calculation_repository",
+    "SqlAlchemyMarketCalculationRepository": "repositories.market_calculation_repository",
     "MlRepository": "repositories.ml_repository",
     "MlModel": "repositories.ml_repository",
     "OrderBookRepository": "repositories.orderbook_repository",

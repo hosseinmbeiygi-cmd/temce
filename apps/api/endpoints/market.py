@@ -261,7 +261,7 @@ async def market_history(
     result = await service.get_ohlcv(symbol, start, end)
     return ApiResponse[list[dict[str, Any]]](
         success=result.success,
-        data=result.value if result.success else [],
+        data=(result.value or [])[:limit] if result.success else [],
         error={"message": result.error} if result.error else None,
     )
 

@@ -20,6 +20,8 @@ import requests
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from dotenv import load_dotenv
 
+from brsapi.legacy_guard import guarded_get, require_live_enabled
+
 load_dotenv()
 API_KEY = os.environ.get("BRSAPI_API_KEY", "")
 BASE_URL = "https://api.brsapi.ir/Codal/Announcement.php"
@@ -96,7 +98,7 @@ def fetch_announcements(symbol, date_start, date_end, page=1):
         "only_subsidiaries": "true",
     }
     try:
-        resp = requests.get(BASE_URL, params=params, headers=HEADERS, timeout=180)
+        resp = guarded_get(BASE_URL, params=params, headers=HEADERS, timeout=180)
         if resp.status_code == 200:
             data = resp.json()
             if not data.get("successful"):
@@ -190,6 +192,7 @@ def save_json(symbol, records):
 # Main entry point
 # ============================================================
 def main():
+    require_live_enabled()
     try:
         import jdatetime
         today = jdatetime.date.today()

@@ -3,7 +3,8 @@ Walk-Forward Optimization (Enhanced)
 =====================================
 
 Splits data into in-sample (training) and out-of-sample (testing) windows,
-optimizes on in-sample, validates on out-of-sample. This prevents overfitting.
+optimizes on in-sample, and measures the rolling selection method on later bars.
+This does not validate the final candidate on a separate holdout or prevent overfitting.
 
 Enhancements over basic implementation:
 1. Anchored walk-forward (expanding window) option
@@ -16,10 +17,12 @@ Enhancements over basic implementation:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import itertools
-import json as _json
 import math
 from collections import Counter
+from datetime import UTC, datetime
+from itertools import pairwise
 from typing import Any
 
 from backtesting.engine.simulator import BacktestSimulator
@@ -32,6 +35,43 @@ from core.trading_constants import TRADING_DAYS_PER_YEAR_GLOBAL
 logger = get_logger(__name__)
 
 
+def _has_ordered_timestamps(data: list[dict[str, Any]]) -> bool:
+    """Reject ambiguous ordering before slicing so no timestamp is tested twice."""
+    timestamps = []
+    for bar in data:
+        raw = bar.get("timestamp")
+        if isinstance(raw, str):
+            try:
+                raw = datetime.fromisoformat(raw)
+            except ValueError:
+                return False
+        if not isinstance(raw, datetime):
+            return False
+        timestamps.append(raw.astimezone(UTC) if raw.tzinfo is not None else raw.replace(tzinfo=UTC))
+    return all(current < following for current, following in pairwise(timestamps))
+
+
+def _make_strategy(cls: type, params: dict[str, Any], data: list[dict[str, Any]]) -> Any:
+    """Instantiate a strategy with the instrument carried by the data.
+
+    The synchronous simulator enforces instrument identity for next-open
+    fills.  Omitting ``instrument_id`` turns every signal into a dropped order,
+    which previously made walk-forward report zero trades on real data.
+    """
+    kwargs = {
+        k: int(v) if isinstance(v, float) and v == int(v) else v
+        for k, v in params.items()
+    }
+    accepted = inspect.signature(cls.__init__).parameters
+    if "instrument_id" in accepted and "instrument_id" not in kwargs:
+        instrument_id = next(
+            (bar.get("instrument_id") for bar in data if bar.get("instrument_id")),
+            "",
+        )
+        kwargs["instrument_id"] = instrument_id
+    return cls(**kwargs)
+
+
 def _resolve_trade_pnls(trades: list[Any]) -> list[float]:
     """Per-trade PnL sample for the walk-forward metrics.
 
@@ -41,6 +81,17 @@ def _resolve_trade_pnls(trades: list[Any]) -> list[float]:
     :mod:`backtesting.metrics.trade_metrics` is used instead of scoring every
     such trade as a non-win.
     """
+    if trades and all(hasattr(t, "net_pnl") for t in trades):
+        net_values = [float(getattr(t, "net_pnl", 0) or 0) for t in trades]
+        if any(value != 0.0 for value in net_values):
+            sell_values = [
+                value
+                for trade, value in zip(trades, net_values, strict=False)
+                if str(getattr(getattr(trade, "side", ""), "value", getattr(trade, "side", ""))).lower() == "sell"
+            ]
+            if sell_values:
+                return sell_values
+            return net_values
     if trades and all(hasattr(t, "pnl") for t in trades):
         return [float(getattr(t, "pnl", 0) or 0) for t in trades]
     return round_trip_pnls(trades)
@@ -93,28 +144,38 @@ def _compute_metrics(equity: list[float], trades: list[Any]) -> dict[str, Any]:
         "sharpe": round(sharpe, 2),
         "max_dd": round(max_dd * 100, 2),
         "win_rate": round(win_rate, 1),
+        # Explicit name makes it clear that wins are based on FIFO round-trip
+        # PnL after both entry and exit costs, never on gross price movement.
+        "net_win_rate": round(win_rate, 1),
         "trades": len(trades),
+        "round_trips": len(pnls),
         "gross_profit": round(gross_profit, 6),
         "gross_loss": round(gross_loss, 6),
+        "net_profit": round(gross_profit - gross_loss, 6),
+        "expectancy": round((gross_profit - gross_loss) / len(pnls), 6) if pnls else 0.0,
     }
 
 
 def _objective_function(metrics: dict[str, float], n_windows: int = 1) -> float:
     """Improved objective function for optimization.
 
-    Balances return, risk, and consistency:
-    - Sharpe ratio (primary signal)
-    - Return (secondary)
-    - Drawdown penalty
-    - Trade frequency bonus (penalize too few trades)
+    Prioritizes net-of-cost win rate while guarding against negative
+    expectancy, excessive drawdown, and statistically weak trade counts.
     """
     sharpe = metrics.get("sharpe", 0)
     ret = metrics.get("return_pct", 0)
     dd = metrics.get("max_dd", 100)
-    trades = metrics.get("trades", 0)
+    trades = metrics.get("round_trips", metrics.get("trades", 0))
+    net_win_rate = max(0.0, min(100.0, metrics.get("net_win_rate", metrics.get("win_rate", 0.0)))) / 100.0
+    net_profit = metrics.get("net_profit", 0.0)
+    gross_profit = metrics.get("gross_profit", 0.0)
+    gross_loss = metrics.get("gross_loss", 0.0)
 
-    # Sharpe is primary driver
-    score = sharpe * 0.4
+    # Net win rate is the requested primary objective, but it is gated by
+    # positive net expectancy so a parameter set cannot win with many tiny
+    # gains and a single catastrophic loss.
+    score = net_win_rate * 1.0
+    score += sharpe * 0.25
 
     # Return component (diminishing returns above 50%)
     score += min(ret * 0.003, 0.3)
@@ -126,6 +187,11 @@ def _objective_function(metrics: dict[str, float], n_windows: int = 1) -> float:
     elif dd > 10:
         dd_penalty = (dd - 10) * 0.005
     score -= dd_penalty
+
+    if net_profit <= 0:
+        score -= 0.35
+    elif gross_loss > 0 and gross_profit / gross_loss < 1.0:
+        score -= min((gross_loss - gross_profit) / max(gross_profit + gross_loss, 1.0), 0.35)
 
     # Trade frequency: penalize too few trades (< 5) or too many (> 100)
     if trades < 5:
@@ -152,7 +218,7 @@ class WalkForwardOptimizer:
         """
         Args:
             windows: Number of walk-forward windows
-            train_ratio: Fraction of each window used for training
+            train_ratio: Initial training share in anchored mode; per-fold training share in rolling mode
             max_workers: Max parallel optimization workers
             anchored: If True, use anchored (expanding) windows
             stability_penalty: Penalty weight for parameter instability (0-1)
@@ -199,7 +265,7 @@ class WalkForwardOptimizer:
         """
         params = dict(zip(keys, combo, strict=False))
         try:
-            strategy = cls(**{k: int(v) if isinstance(v, float) and v == int(v) else v for k, v in params.items()})
+            strategy = _make_strategy(cls, params, train_data)
             result = simulator.run(strategy, initial_capital=capital, data=train_data)
             if not result.success:
                 return (-1e9, params, 0.0)
@@ -293,33 +359,6 @@ class WalkForwardOptimizer:
 
         return sum(stability_scores) / len(stability_scores) if stability_scores else 1.0
 
-    def _select_best_params(
-        self,
-        params_list: list[dict[str, Any]],
-        scores: list[float],
-    ) -> dict[str, Any]:
-        """Select best parameters by summed OOS Sharpe across windows.
-
-        The caller passes OOS Sharpes only (plan.md F8/F9): IS composite
-        scores must never reach this method. The score for each unique param
-        set is the sum of its per-window OOS Sharpes; the set with the
-        highest summed OOS Sharpe wins.
-        """
-        if not params_list:
-            return {}
-
-        # Summed OOS Sharpe for each unique param set
-        param_scores: dict[str, float] = {}
-
-        for params, score in zip(params_list, scores, strict=False):
-            key = _json.dumps(params, sort_keys=True)
-            param_scores[key] = param_scores.get(key, 0.0) + score
-
-        best_key = max(param_scores.keys(), key=lambda k: param_scores[k])
-        best_params = _json.loads(best_key)
-
-        return best_params
-
     async def optimize(
         self,
         strategy_name: str,
@@ -338,9 +377,14 @@ class WalkForwardOptimizer:
         if cls is None:
             return {"error": f"Strategy {strategy_name} not found"}
 
+        if self.windows < 1:
+            return {"error": "At least one walk-forward window is required"}
         window_size = len(data) // self.windows
         if window_size < 20:
             return {"error": "Not enough data for walk-forward optimization"}
+
+        if not _has_ordered_timestamps(data):
+            return {"error": "Walk-forward requires valid, unique timestamps in increasing order"}
 
         all_combos = list(itertools.product(*[param_grid[k] for k in param_grid]))
         keys = list(param_grid.keys())
@@ -356,58 +400,76 @@ class WalkForwardOptimizer:
         all_params = []
         all_is_sharpes = []
         all_oos_sharpes = []
+        all_oos_win_rates = []
+        candidate_params: dict[str, Any] | None = None
+        candidate_window: int | None = None
+        candidate_train_end: int | None = None
+
+        # Anchored mode trains from index zero and divides the remainder after
+        # the initial training block into chronologically disjoint test folds.
+        initial_split = int(len(data) * self.train_ratio)
+        validation_size = len(data) - initial_split
 
         for w in range(self.windows):
             if self.anchored:
-                # Anchored: expanding window (always starts from beginning)
-                end = (w + 1) * window_size + int(len(data) * (1 - self.train_ratio))
-                end = min(end, len(data))
-                window_data = data[:end]
+                start = 0
+                split = initial_split + w * validation_size // self.windows
+                end = initial_split + (w + 1) * validation_size // self.windows
             else:
-                # Rolling: fixed-size window
                 start = w * window_size
-                end = min(start + window_size, len(data))
-                window_data = data[start:end]
+                end = start + window_size
+                split = start + int(window_size * self.train_ratio)
 
-            split = int(len(window_data) * self.train_ratio)
-            train_end = max(0, split - purge_bars)
-            test_start = min(len(window_data), split + embargo_bars)
-            train_data = window_data[:train_end]
-            test_data = window_data[test_start:]
+            train_end = max(start, split - purge_bars)
+            test_start = min(end, split + embargo_bars)
+            train_data = data[start:train_end]
+            test_data = data[test_start:end]
 
             if len(test_data) < 10 or len(train_data) < 10:
                 continue
 
             # Optimize on train data
-            best_params, _is_score, is_sharpe = await self._optimize_window(
+            best_params, is_score, is_sharpe = await self._optimize_window(
                 cls, all_combos, keys, train_data, capital, simulator
             )
 
-            # Validate on test data (out-of-sample)
-            if best_params:
-                try:
-                    strategy = cls(**{k: int(v) if isinstance(v, float) and v == int(v) else v for k, v in best_params.items()})
-                    result = simulator.run(strategy, initial_capital=capital, data=test_data)
-                    if result.success:
-                        equity = [ep.nav for ep in result.value.equity_curve]
-                        trades = result.value.trades
-                        oos_metrics = _compute_metrics(equity, trades)
-                        oos_metrics["window"] = w + 1
-                        oos_metrics["params"] = best_params
-                        oos_metrics["n_oos_observations"] = max(len(equity) - 1, 0)
-                        oos_results.append(oos_metrics)
-                        all_params.append(best_params)
-                        all_is_sharpes.append(is_sharpe)
-                        all_oos_sharpes.append(oos_metrics["sharpe"])
-                except Exception:
-                    # BT-11: log OOS window failures so silent skips are visible.
-                    logger.warning(
-                        "BT-11: OOS validation failed for window %d params=%s",
-                        w + 1,
-                        best_params,
-                        exc_info=True,
-                    )
-                    continue
+            if not math.isfinite(is_score) or is_score <= -1e9:
+                continue
+
+            # Candidate assignment is decided before any OOS simulation. The
+            # latest valid training fit is kept even when its test run fails.
+            candidate_params = dict(best_params)
+            candidate_window = w + 1
+            candidate_train_end = train_end
+
+            # Evaluate the selection method on this fold's untouched bars.
+            try:
+                strategy = _make_strategy(cls, best_params, test_data)
+                result = simulator.run(strategy, initial_capital=capital, data=test_data)
+                if result.success:
+                    equity = [ep.nav for ep in result.value.equity_curve]
+                    trades = result.value.trades
+                    oos_metrics = _compute_metrics(equity, trades)
+                    oos_metrics["window"] = w + 1
+                    oos_metrics["params"] = best_params
+                    oos_metrics["train_end_index_exclusive"] = train_end
+                    oos_metrics["test_start_index"] = test_start
+                    oos_metrics["test_end_index_exclusive"] = end
+                    oos_metrics["n_oos_observations"] = max(len(equity) - 1, 0)
+                    oos_results.append(oos_metrics)
+                    all_params.append(best_params)
+                    all_is_sharpes.append(is_sharpe)
+                    all_oos_sharpes.append(oos_metrics["sharpe"])
+                    all_oos_win_rates.append(oos_metrics.get("net_win_rate", 0.0))
+            except Exception:
+                # BT-11: log OOS window failures so silent skips are visible.
+                logger.warning(
+                    "BT-11: OOS validation failed for window %d params=%s",
+                    w + 1,
+                    best_params,
+                    exc_info=True,
+                )
+                continue
 
         if not oos_results:
             return {"error": "No valid walk-forward results"}
@@ -434,12 +496,6 @@ class WalkForwardOptimizer:
         overfitting_score = 100 - (consistency * 0.4 + param_stability * 30 + wf_efficiency * 30)
         overfitting_score = max(0, min(100, overfitting_score))
 
-        # Select best parameters by OOS Sharpe, not IS score (plan.md F8/F9).
-        # Selecting on IS score picks whichever params overfit the training
-        # windows hardest; OOS Sharpe is what the strategy would actually
-        # have earned walking forward.
-        best_params = self._select_best_params(all_params, all_oos_sharpes)
-
         # Deflated Sharpe Ratio (plan.md F8/F9/C3/C4): corrects the OOS
         # Sharpe for the multiple-testing bias. The grid was searched once per
         # fold, so the total number of trials is the per-window grid size
@@ -462,40 +518,36 @@ class WalkForwardOptimizer:
 
         return {
             "strategy": strategy_name,
-            "best_params": best_params,
+            # Deprecated compatibility alias; never selected using OOS results.
+            "best_params": candidate_params,
+            "candidate_params": candidate_params,
+            "candidate_selection": "latest_successful_training_fold",
+            "candidate_window": candidate_window,
+            "candidate_train_end_index_exclusive": candidate_train_end,
+            "independent_holdout_evaluated": False,
             "oos_results": oos_results,
             "avg_oos_return": round(avg_return, 2),
             "avg_oos_sharpe": round(avg_sharpe, 2),
+            "avg_oos_net_win_rate": round(
+                sum(all_oos_win_rates) / max(len(all_oos_win_rates), 1), 2
+            ),
             "consistency": round(consistency, 1),
             "parameter_stability": round(param_stability, 3),
             "walk_forward_efficiency": round(wf_efficiency, 3),
             "overfitting_score": round(overfitting_score, 1),
             "n_windows": len(oos_results),
+            "n_windows_requested": self.windows,
             "anchored": self.anchored,
             "embargo_bars": embargo_bars,
             "purged_bars": purge_bars,
             "is_sharpes": all_is_sharpes,
             "oos_sharpes": all_oos_sharpes,
+            "oos_net_win_rates": all_oos_win_rates,
             "deflated_sharpe": dsr,
             "profit_factor": profit_factor,
-            "recommendation": self._generate_recommendation(
-                consistency, param_stability, wf_efficiency, overfitting_score
+            "recommendation": (
+                "Research only. The reported out-of-sample metrics describe the fold-by-fold selection "
+                "method, not an independent holdout for the final candidate. Reserve untouched future "
+                "data for validation before considering deployment. Past results do not guarantee future results."
             ),
         }
-
-    def _generate_recommendation(
-        self,
-        consistency: float,
-        stability: float,
-        wf_efficiency: float,
-        overfitting: float,
-    ) -> str:
-        """Generate human-readable recommendation based on metrics."""
-        if overfitting < 30 and consistency > 70 and stability > 0.7:
-            return "EXCELLENT: Strategy shows strong OOS performance with stable parameters. Ready for paper trading."
-        elif overfitting < 50 and consistency > 50:
-            return "GOOD: Strategy shows reasonable OOS performance. Consider additional validation before live trading."
-        elif overfitting < 70:
-            return "CAUTION: Strategy may be overfit. Parameters are somewhat unstable. Increase validation period."
-        else:
-            return "WARNING: Strategy shows signs of overfitting. Do NOT use for live trading without further validation."

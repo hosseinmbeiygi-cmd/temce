@@ -10,6 +10,9 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
+import threading
+from datetime import date
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -39,6 +42,48 @@ def _make_service(**kwargs: Any) -> BacktestService:
     defaults = {"simulator": MagicMock(), "repository": MagicMock()}
     defaults.update(kwargs)
     return BacktestService(**defaults)
+
+
+def test_backtest_service_accepts_an_owner_scope() -> None:
+    svc = _make_service(owner_id="user-a")
+
+    assert svc.owner_id == "user-a"
+
+
+def test_backtest_service_accepts_a_tenant_scope() -> None:
+    svc = _make_service(owner_id="user-a", tenant_id="tenant-a")
+
+    assert svc.tenant_id == "tenant-a"
+
+
+@pytest.mark.asyncio
+async def test_in_memory_backtest_fallback_isolated_by_owner_and_tenant() -> None:
+    svc = _make_service(owner_id="same-user", tenant_id="tenant-a")
+    svc._runs = {
+        "bt-a": {"id": "bt-a", "owner_id": "same-user", "tenant_id": "tenant-a"},
+        "bt-b": {"id": "bt-b", "owner_id": "same-user", "tenant_id": "tenant-b"},
+    }
+
+    result = await svc.list_runs()
+
+    assert result.success
+    assert [run["id"] for run in result.value] == ["bt-a"]
+
+
+@pytest.mark.asyncio
+async def test_in_memory_backtest_cancel_cannot_cross_tenant() -> None:
+    svc = _make_service(owner_id="same-user", tenant_id="tenant-a")
+    svc._runs["bt-b"] = {
+        "id": "bt-b",
+        "owner_id": "same-user",
+        "tenant_id": "tenant-b",
+        "status": "completed",
+    }
+
+    result = await svc.cancel_run("bt-b")
+
+    assert result.success is False
+    assert svc._runs["bt-b"]["status"] == "completed"
 
 
 # ════════════════════════════════════════════════════════════════
@@ -117,6 +162,54 @@ class TestRun:
         assert result.success
 
 
+@pytest.mark.asyncio
+async def test_optimize_uses_persisted_data_and_walk_forward_optimizer(monkeypatch) -> None:
+    svc = _make_service()
+    bars = [{"timestamp": "2024-01-01T09:00:00", "close": 100, "instrument_id": "فولاد"}]
+    svc._load_historical_data = AsyncMock(return_value=bars)
+    optimizer = MagicMock()
+    optimizer.optimize = AsyncMock(return_value={"best_params": {"fast": 5}, "n_windows": 2})
+    monkeypatch.setattr("backtesting.optimization.walk_forward.WalkForwardOptimizer", lambda **_: optimizer)
+
+    result = await svc.optimize(
+        strategy_name="moving_average_cross",
+        param_grid={"fast": [5, 10]},
+        symbol="فولاد",
+        start_date=date(2024, 1, 1),
+        end_date=date(2024, 12, 31),
+        capital=2_000_000,
+        data_source="historical",
+        windows=2,
+        train_ratio=0.7,
+    )
+
+    assert result.success is True
+    assert result.value["best_params"] == {"fast": 5}
+    svc._load_historical_data.assert_awaited_once()
+    optimizer.optimize.assert_awaited_once_with(
+        strategy_name="moving_average_cross",
+        param_grid={"fast": [5, 10]},
+        data=bars,
+        capital=2_000_000,
+        simulator=svc.simulator,
+    )
+
+
+@pytest.mark.asyncio
+async def test_optimize_fails_closed_when_historical_data_is_missing() -> None:
+    svc = _make_service()
+    svc._load_historical_data = AsyncMock(return_value=[])
+
+    result = await svc.optimize(
+        strategy_name="moving_average_cross",
+        param_grid={"fast": [5, 10]},
+        symbol="فولاد",
+    )
+
+    assert result.success is False
+    assert "No historical data" in result.error
+
+
 # ════════════════════════════════════════════════════════════════
 # 4. list_runs, get_result, cancel_run
 # ════════════════════════════════════════════════════════════════
@@ -176,11 +269,16 @@ class TestRunBacktest:
                     pass
 
             mock_cls.return_value = FakeStrategy
-            result = await svc.run_backtest(
-                name="test", symbols=["فولاد"],
-                strategy_type="moving_average_cross",
-                data_source="auto",
-            )
+            # Keep this unit test hermetic.  ``data_source=auto`` is allowed
+            # to read the developer database, so an unpatched loader makes a
+            # "no data" assertion depend on whatever rows happen to exist in
+            # the local environment.
+            with patch.object(svc, "_load_historical_data", new_callable=AsyncMock, return_value=[]):
+                result = await svc.run_backtest(
+                    name="test", symbols=["فولاد"],
+                    strategy_type="moving_average_cross",
+                    data_source="auto",
+                )
             # Should fail because _load_historical_data returns empty
             assert not result.success
             assert "No historical data" in result.error
@@ -207,3 +305,74 @@ class TestRunBacktest:
                     strategy_type="moving_average_cross",
                 )
                 assert result.success
+                call = svc.simulator.run.call_args
+                assert isinstance(call.kwargs["cancel_event"], threading.Event)
+                assert svc._cancel_events == {}
+
+    async def test_simulator_cancellation_is_persisted_as_cancelled_status(self):
+        svc = _make_service()
+        mock_bt_result = _make_result()
+        mock_bt_result.metadata = {"cancelled": True}
+        svc.simulator.run = MagicMock(return_value=Result.ok(mock_bt_result))
+
+        with patch("services.backtest_service._get_strategy_class") as mock_cls:
+
+            class FakeStrategy:
+                def __init__(self, instrument_id: str = "test", sizing_method: str = "fixed", sizing_value: float = 1000.0):
+                    pass
+
+            mock_cls.return_value = FakeStrategy
+
+            with patch.object(svc, "_load_historical_data", new_callable=AsyncMock, return_value=[
+                {"open": 100, "close": 110, "volume": 1000, "timestamp": "2024-01-01T09:00:00"},
+                {"open": 110, "close": 105, "volume": 1200, "timestamp": "2024-01-02T09:00:00"},
+            ]):
+                result = await svc.run_backtest(
+                    name="cancelled", symbols=["فولاد"], strategy_type="moving_average_cross",
+                )
+
+        assert result.success
+        assert result.value.status == "cancelled"
+
+    async def test_cancel_run_signals_worker_thread_and_releases_handle(self):
+        class BlockingSimulator:
+            def run(self, _strategy, _capital, _data, *, cancel_event):
+                assert cancel_event.wait(timeout=2.0)
+                cancelled_result = _make_result()
+                cancelled_result.metadata = {"cancelled": True}
+                return Result.ok(cancelled_result)
+
+        repository = MagicMock()
+        repository.get = AsyncMock(return_value=Result.ok(None))
+        repository.save = AsyncMock(return_value=Result.ok(None))
+        repository.save_trade = AsyncMock(return_value=Result.ok(None))
+        svc = BacktestService(simulator=BlockingSimulator(), repository=repository)
+
+        with patch("services.backtest_service._get_strategy_class") as mock_cls:
+
+            class FakeStrategy:
+                def __init__(self, instrument_id: str = "test", sizing_method: str = "fixed", sizing_value: float = 1000.0):
+                    pass
+
+            mock_cls.return_value = FakeStrategy
+
+            with patch.object(svc, "_load_historical_data", new_callable=AsyncMock, return_value=[
+                {"open": 100, "close": 110, "volume": 1000, "timestamp": "2024-01-01T09:00:00"},
+                {"open": 110, "close": 105, "volume": 1200, "timestamp": "2024-01-02T09:00:00"},
+            ]):
+                task = asyncio.create_task(svc.run_backtest(
+                    name="cancel-live", symbols=["فولاد"], strategy_type="moving_average_cross",
+                ))
+                for _ in range(100):
+                    if svc._cancel_events:
+                        break
+                    await asyncio.sleep(0.01)
+                assert svc._cancel_events
+                run_id = next(iter(svc._cancel_events))
+
+                cancelled = await svc.cancel_run(run_id)
+                result = await task
+
+        assert cancelled.success and cancelled.value is True
+        assert result.success and result.value.status == "cancelled"
+        assert svc._cancel_events == {}

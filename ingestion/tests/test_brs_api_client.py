@@ -29,7 +29,7 @@ class FakeGovernor:
             "governor": {"backend": "redis"},
             "global": {
                 "daily_count": self._used,
-                "daily_limit": 10_000,
+                "daily_limit": 1_500,
                 "5min_count": 3,
                 "5min_limit": 300,
             },
@@ -63,8 +63,8 @@ def test_browser_headers_are_installed() -> None:
 def test_client_uses_ingestion_profile() -> None:
     client = _client()
     assert client.profile is INGESTION_QUOTA_PROFILE
-    assert client.profile.daily_limit == 10_000
-    assert client.profile.five_min_limit == 300
+    assert client.profile.daily_limit == 5_000
+    assert client.profile.five_min_limit == 1000
 
 
 async def test_fetch_all_symbols_parses_rows(monkeypatch) -> None:

@@ -11,6 +11,9 @@ from threading import Lock
 import jdatetime
 from dotenv import load_dotenv
 
+from brsapi.legacy_guard import LegacyRequestBudget, require_live_enabled
+from brsapi.rate_limiter import DEFAULT_GLOBAL_5MIN_LIMIT
+
 load_dotenv()
 
 # ========== تنظیمات ==========
@@ -19,7 +22,7 @@ BASE_URL = "https://Api.BrsApi.ir/Tsetmc/History.php"
 SYMBOLS_FILE = "all_symbols_data.json"   # لیست کامل همه نمادها
 OUTPUT_DIR = "backtest_data_all"         # پوشه خروجی جداگانه
 MAX_WORKERS = 8
-RATE_LIMIT = 500
+RATE_LIMIT = DEFAULT_GLOBAL_5MIN_LIMIT
 RATE_WINDOW = 300
 DAYS_BACK =  1200                  # تعداد روزهای گذشته
 # ===================================
@@ -58,6 +61,7 @@ class RateLimiter:
                 time.sleep(wait_time)
 
 rate_limiter = RateLimiter(RATE_LIMIT, RATE_WINDOW)
+legacy_budget = LegacyRequestBudget()
 
 # ============================================================
 # توابع کمکی
@@ -79,8 +83,10 @@ def load_all_symbols():
 
 def fetch_history(symbol):
     """دریافت داده‌های تاریخی برای یک نماد"""
+    require_live_enabled()
     url = f"{BASE_URL}?key={API_KEY}&type=0&l18={symbol}"
     rate_limiter.wait_if_needed()
+    legacy_budget.reserve()
 
     curl_path = "C:\\Windows\\System32\\curl.exe"
     user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
@@ -144,6 +150,7 @@ def save_symbol_data(symbol, data):
         json.dump(unique, f, ensure_ascii=False, indent=2)
 
 def main():
+    require_live_enabled()
     print("=" * 60)
     print("🚀 شروع دریافت تاریخچه قیمت‌ها برای همه نمادها")
     print("=" * 60)

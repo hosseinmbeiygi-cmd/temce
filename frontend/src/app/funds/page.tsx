@@ -21,6 +21,7 @@ import FundDiscoveryBanner from "@/components/FundDiscoveryBanner";
 import FundMarketSyncButton from "@/components/FundMarketSyncButton";
 import { TabPanel, TabStrip, useTabController, type TabGroup } from "@/components/ui/Tabs";
 import { useFundCoverage, useFundList, useFundMonitoring, useFundOverview, useFundRankings, usePortfolioDiffs, rankNum, type FundRow } from "@/lib/fund-queries";
+import { getFundAlertEntry } from "@/app/funds/funds-view";
 import { apiGet } from "@/lib/api";
 import { useQuery } from "@tanstack/react-query";
 import { ActionGroup } from "@/components/funds/FundForms";
@@ -381,7 +382,7 @@ function ShelfTab({
                 >
                   <Star className={`w-3.5 h-3.5 ${watch.includes(f.symbol) ? "fill-current" : ""}`} />
                 </button>
-                <AddAlertButton compact symbol={f.symbol} market="fund" entry={typeof f.nav === "number" ? f.nav : undefined} />
+                <AddAlertButton compact symbol={f.symbol} market="fund" entry={getFundAlertEntry(f)} />
                 <div className="shrink-0 w-[84px] hidden sm:block">
                   {spark[f.symbol]?.length > 1 ? (
                     <FundNavMiniChart points={spark[f.symbol]} width={84} height={28} />

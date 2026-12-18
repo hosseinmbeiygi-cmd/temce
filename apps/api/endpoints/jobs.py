@@ -30,16 +30,43 @@ def _get_brsapi_registry():
     return get_brsapi_job_registry()
 
 
+async def _read_scheduler_heartbeat() -> dict[str, dict[str, Any]]:
+    """Return the live APScheduler catalogue published by the scheduler process.
+
+    The scheduler writes ``scheduler:jobs`` (name/trigger/next_run_time) every
+    30s. Reading it here is what makes every APScheduler job visible to the
+    Data Admin Jobs tab, not just the in-process BrsApi registry entries.
+    """
+    with contextlib.suppress(Exception):
+        from core.cache import get_cache
+
+        client = get_cache().client
+        if client is not None:
+            raw = await client.get("scheduler:jobs")
+            if raw:
+                import json
+
+                items = json.loads(raw)
+                if isinstance(items, list):
+                    return {
+                        str(item["name"]): item
+                        for item in items
+                        if isinstance(item, dict) and item.get("name")
+                    }
+    return {}
+
+
 @router.get(
     "/scheduler",
-    summary="List BrsApi scheduler jobs",
-    description="List all BrsApi scheduler jobs with their enabled/disabled status, cron schedule, and description",
+    summary="List scheduler jobs",
+    description="List all scheduler jobs (BrsApi + APScheduler) with status and next run time",
 )
 async def list_scheduler_jobs() -> ApiResponse[dict[str, Any]]:
-    """List all BrsApi sync jobs with their status."""
+    """List every registered scheduler job with its status."""
     try:
         registry = _get_brsapi_registry()
         jobs = registry.list_all_jobs()
+        heartbeat = await _read_scheduler_heartbeat()
 
         # Augment with APScheduler runtime info if available
         if registry.scheduler:
@@ -55,6 +82,29 @@ async def list_scheduler_jobs() -> ApiResponse[dict[str, Any]]:
             for job_info in jobs:
                 job_info["next_run_time"] = None
 
+        # Merge the definition jobs (SyncCodalJob, IndicatorPrecomputeJob, …)
+        # published by the dedicated scheduler process.
+        by_name = {str(j["name"]): j for j in jobs}
+        for name, info in heartbeat.items():
+            known = by_name.get(name)
+            if known is not None:
+                known["next_run_time"] = info.get("next_run_time")
+                known["source"] = known.get("source", "brsapi")
+                continue
+            entry = {
+                "name": name,
+                "enabled": True,
+                "cron": str(info.get("trigger") or ""),
+                "description": "APScheduler job (dedicated scheduler process)",
+                "next_run_time": info.get("next_run_time"),
+                "source": "apscheduler",
+            }
+            jobs.append(entry)
+            by_name[name] = entry
+        for job_info in jobs:
+            job_info.setdefault("source", "brsapi")
+        jobs.sort(key=lambda j: str(j.get("name", "")))
+
         enabled_count = sum(1 for j in jobs if j["enabled"])
         return ApiResponse(
             success=True,
@@ -63,6 +113,9 @@ async def list_scheduler_jobs() -> ApiResponse[dict[str, Any]]:
                 "total": len(jobs),
                 "enabled": enabled_count,
                 "disabled": len(jobs) - enabled_count,
+                # false → the dedicated scheduler process is not publishing;
+                # the definition jobs below are then missing from the list.
+                "scheduler_online": bool(heartbeat),
             },
         )
     except Exception as exc:

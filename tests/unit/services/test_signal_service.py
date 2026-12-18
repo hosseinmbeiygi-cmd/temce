@@ -52,6 +52,22 @@ class TestCreate:
         result = await svc.create("inst_001", "bullish", score=70.0)
         assert result.success
 
+    async def test_legacy_directional_create_is_explicitly_non_actionable(self):
+        svc = _make_service()
+        saved = MagicMock()
+        svc.signal_repo.save = AsyncMock(return_value=Result.ok(saved))
+
+        result = await svc.create(
+            "inst_001",
+            SignalType.BULLISH,
+            extra={"is_actionable": True, "decision_verdict": "release"},
+        )
+
+        assert result.success
+        persisted = svc.signal_repo.save.await_args.args[0]
+        assert persisted.extra["is_actionable"] is False
+        assert persisted.extra["lifecycle_status"] == "manual_unconfirmed"
+
 
 # ════════════════════════════════════════════════════════════════
 # 2. get / get_signal
@@ -109,6 +125,19 @@ class TestGetLatest:
         assert result.success
         assert result.value == mock_signal
 
+    async def test_symbol_identifier_falls_back_when_internal_id_has_no_match(self):
+        svc = _make_service()
+        mock_signal = MagicMock(symbol="فولاد")
+        svc.signal_repo.get_latest = AsyncMock(return_value=Result.ok(None))
+        svc.signal_repo.get_by_symbol = AsyncMock(return_value=Result.ok(
+            PaginatedResult(items=[mock_signal], total=1, page=1, page_size=1, total_pages=1)
+        ))
+
+        result = await svc.get_latest_by_identifier("فولاد")
+
+        assert result.success
+        assert result.value is mock_signal
+
 
 # ════════════════════════════════════════════════════════════════
 # 4. list / list_signals
@@ -132,12 +161,26 @@ class TestList:
         result = await svc.list(instrument_id="inst_001")
         assert result.success
 
+    async def test_symbol_identifier_falls_back_when_internal_id_has_no_match(self):
+        svc = _make_service()
+        mock_signal = MagicMock(symbol="فولاد")
+        empty = PaginatedResult(items=[], total=0, page=1, page_size=20, total_pages=1)
+        by_symbol = PaginatedResult(items=[mock_signal], total=1, page=1, page_size=20, total_pages=1)
+        svc.signal_repo.get_by_instrument = AsyncMock(return_value=Result.ok(empty))
+        svc.signal_repo.get_by_symbol = AsyncMock(return_value=Result.ok(by_symbol))
+
+        result = await svc.list_by_identifier("فولاد", page=1, page_size=20)
+
+        assert result.success
+        assert result.value.total == 1
+        assert result.value.items[0]["symbol"] == "فولاد"
+
     async def test_list_repo_failure(self):
         svc = _make_service()
         svc.signal_repo.list = AsyncMock(return_value=Result.fail("DB error"))
         result = await svc.list()
-        assert result.success  # gracefully returns empty
-        assert result.value.total == 0
+        assert not result.success
+        assert result.error == "DB error"
 
     async def test_list_signals_delegates_to_list(self):
         svc = _make_service()
@@ -158,14 +201,14 @@ class TestGetBySymbol:
         svc = _make_service()
         mock_signals = [MagicMock(), MagicMock()]
         mock_result = PaginatedResult(items=mock_signals, total=2, page=1, page_size=100, total_pages=1)
-        svc.signal_repo.get_by_instrument = AsyncMock(return_value=Result.ok(mock_result))
+        svc.signal_repo.get_by_symbol = AsyncMock(return_value=Result.ok(mock_result))
         result = await svc.get_by_symbol("فولاد")
         assert result.success
         assert len(result.value) == 2
 
     async def test_not_found(self):
         svc = _make_service()
-        svc.signal_repo.get_by_instrument = AsyncMock(return_value=Result.ok(PaginatedResult(items=[], total=0, page=1, page_size=100, total_pages=1)))
+        svc.signal_repo.get_by_symbol = AsyncMock(return_value=Result.ok(PaginatedResult(items=[], total=0, page=1, page_size=100, total_pages=1)))
         result = await svc.get_by_symbol("نماد_ناموجود")
         assert result.success
         assert result.value == []

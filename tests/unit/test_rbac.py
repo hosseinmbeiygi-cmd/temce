@@ -329,6 +329,7 @@ class TestFirstUserGetsAdmin:
         mock_session.execute = mock_execute
         mock_session.scalar = AsyncMock(return_value=0)  # no users yet
         mock_session.flush = AsyncMock()
+        mock_session.add = MagicMock()
 
         from services.user_service import UserService
         svc = UserService(mock_session)
@@ -353,6 +354,7 @@ class TestFirstUserGetsAdmin:
         mock_session.execute = mock_execute
         mock_session.scalar = AsyncMock(return_value=1)  # one existing user
         mock_session.flush = AsyncMock()
+        mock_session.add = MagicMock()
 
         from services.user_service import UserService
         svc = UserService(mock_session)

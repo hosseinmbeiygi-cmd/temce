@@ -44,14 +44,19 @@ class IranTransactionCosts:
     clearing_fee_pct: float = CLEARING_FEE_PCT
     min_commission: float = 0.0
     market: str = DEFAULT_MARKET
+    # Per-instance overrides keep sensitivity runs isolated from global rates.
+    buy_pct_override: float | None = None
+    sell_pct_override: float | None = None
 
     def buy_cost(self, price: float, quantity: int) -> float:
         principal = max(float(price), 0.0) * max(int(quantity), 0)
-        return max(principal * buy_rate(self.market), self.min_commission)
+        rate = buy_rate(self.market) if self.buy_pct_override is None else self.buy_pct_override
+        return max(principal * rate, self.min_commission) if principal > 0 else 0.0
 
     def sell_cost(self, price: float, quantity: int) -> float:
         principal = max(float(price), 0.0) * max(int(quantity), 0)
-        return max(principal * sell_rate(self.market), self.min_commission)
+        rate = sell_rate(self.market) if self.sell_pct_override is None else self.sell_pct_override
+        return max(principal * rate, self.min_commission) if principal > 0 else 0.0
 
     def compute(self, side: Any, price: float, quantity: int) -> float:
         """Total transaction cost for a single fill (tax inside sell rate)."""
@@ -90,18 +95,14 @@ class IranTransactionCosts:
             market=market,
         )
         if buy is not None or sell is not None:
-            import domain.trading.iran_costs as _m
-
-            b = float(buy) if buy is not None else _m.buy_rate(market)
-            s = float(sell) if sell is not None else _m.sell_rate(market)
-            t = _m.sell_tax(market)  # explicit tax param preserved, never re-added
-            _m.MARKET_RATES[f"config:{market}"] = (b, s, t)
             obj = cls(
                 broker_pct=obj.broker_pct,
                 sell_tax_pct=obj.sell_tax_pct,
                 clearing_fee_pct=obj.clearing_fee_pct,
                 min_commission=obj.min_commission,
-                market=f"config:{market}",
+                market=market,
+                buy_pct_override=float(buy) if buy is not None else None,
+                sell_pct_override=float(sell) if sell is not None else None,
             )
         return obj
 

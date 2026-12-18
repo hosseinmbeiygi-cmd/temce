@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import httpx
 
+from brsapi.client import BrsApiClient
 from brsapi.config import BrsApiEndpoints
 from brsapi.config import settings as brsapi_settings
 from brsapi.parsers.commodity import GoldCurrencyProParser
@@ -55,6 +57,43 @@ class BrsApiGoldSpotProvider(GoldSpotProvider):
             raise GoldSpotProviderError("BrsApi API key is not configured")
 
         base_url = (self._base_url or brsapi_settings.base_url).rstrip("/")
+        if self._client is None:
+            return self._fetch_with_shared_client(api_key, base_url)
+
+        return self._fetch_with_injected_client(api_key, base_url)
+
+    def _fetch_with_shared_client(self, api_key: str, base_url: str) -> dict[str, Any]:
+        """Use the production client so budget/circuit rules cannot be bypassed."""
+
+        async def _run() -> dict[str, Any]:
+            kwargs: dict[str, Any] = {"api_key": api_key}
+            if self._base_url:
+                kwargs["base_url"] = base_url
+            client = BrsApiClient(**kwargs)
+            await client.start()
+            try:
+                result = await client.fetch(
+                    BrsApiEndpoints.GOLD_CURRENCY_PRO,
+                    params={"section": "gold"},
+                )
+                if not result.success or result.value is None:
+                    raise GoldSpotProviderError(
+                        result.error or "BrsApi gold spot request failed"
+                    )
+                return self._parse_payload(result.value.data)
+            finally:
+                await client.stop()
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(_run())
+        raise GoldSpotProviderError(
+            "BrsApi gold spot provider must run outside the event-loop thread"
+        )
+
+    def _fetch_with_injected_client(self, api_key: str, base_url: str) -> dict[str, Any]:
+        """Use an explicitly injected transport (test/dedicated adapter hook)."""
         url = f"{base_url}{BrsApiEndpoints.GOLD_CURRENCY_PRO.path}"
         client, owned = self._get_client()
         try:
@@ -69,6 +108,10 @@ class BrsApiGoldSpotProvider(GoldSpotProvider):
             if owned:
                 client.close()
 
+        return self._parse_payload(payload)
+
+    @staticmethod
+    def _parse_payload(payload: Any) -> dict[str, Any]:
         rows = GoldCurrencyProParser.parse_gold(payload)
         row = next(
             (item for item in rows if str(item.get("symbol", "")).upper() == "XAUUSD"),
@@ -90,4 +133,4 @@ class BrsApiGoldSpotProvider(GoldSpotProvider):
     def _get_client(self) -> tuple[httpx.Client, bool]:
         if self._client is not None:
             return self._client, False
-        return httpx.Client(timeout=self._timeout_seconds, follow_redirects=True), True
+        return httpx.Client(timeout=self._timeout_seconds, follow_redirects=False), True

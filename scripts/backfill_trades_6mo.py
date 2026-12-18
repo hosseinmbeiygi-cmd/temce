@@ -1,8 +1,8 @@
 """Backfill intraday trades (ریز معاملات) for the last 6 months, whole market.
 
 Usage:
-    python scripts/backfill_trades_6mo.py --max-requests 2500
-    python scripts/backfill_trades_6mo.py --max-requests 2500 --months 6 --symbols ETF1,ETF2
+    python scripts/backfill_trades_6mo.py --max-requests 1500
+    python scripts/backfill_trades_6mo.py --max-requests 1500 --months 6 --symbols ETF1,ETF2
 
 Design (quota-safe):
 - 1 request per (symbol x trading day); TRANSACTION limit is 2 req/10s -> ~6s pause.
@@ -26,7 +26,18 @@ from sqlalchemy import text
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from brsapi.rate_limiter import DEFAULT_GLOBAL_DAILY_LIMIT
+
 PROGRESS_FILE = Path("data/backfill_trades_progress.json")
+
+
+def validate_request_cap(max_requests: int, *, daily_limit: int = DEFAULT_GLOBAL_DAILY_LIMIT) -> int:
+    """Reject a local cap that could exceed the shared provider daily ceiling."""
+    if max_requests < 1:
+        raise ValueError("max_requests must be positive")
+    if max_requests > daily_limit:
+        raise ValueError(f"max_requests cannot exceed the configured daily limit ({daily_limit})")
+    return max_requests
 
 
 def trading_days(months: int) -> list[date]:
@@ -39,11 +50,12 @@ def trading_days(months: int) -> list[date]:
 
 async def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--max-requests", type=int, default=2500)
+    ap.add_argument("--max-requests", type=int, default=DEFAULT_GLOBAL_DAILY_LIMIT)
     ap.add_argument("--months", type=int, default=6)
     ap.add_argument("--symbols", type=str, default="")
     ap.add_argument("--pause", type=float, default=6.0)
     args = ap.parse_args()
+    validate_request_cap(args.max_requests)
 
     from core.database import init_database
     await init_database()

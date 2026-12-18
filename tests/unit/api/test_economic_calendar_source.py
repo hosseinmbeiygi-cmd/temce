@@ -106,3 +106,26 @@ async def test_empty_table_is_explicit_empty_without_a_timestamp(monkeypatch) ->
     assert resp.data["events"] == []
     assert resp.data["total"] == 0
     assert resp.data_as_of is None
+
+
+@pytest.mark.parametrize("field", ["start", "end"])
+async def test_invalid_date_is_reported_instead_of_silently_replaced(field: str, stored_rows) -> None:
+    kwargs = {"start": None, "end": None, "category": None, "min_importance": 1, "session": None}
+    kwargs[field] = "not-a-date"
+
+    resp = await endpoint.get_economic_calendar(**kwargs)  # type: ignore[arg-type]
+
+    assert resp.success is False
+    assert resp.data is None
+    assert resp.error == {"message": f"Invalid {field} date; expected YYYY-MM-DD", "code": "invalid_date"}
+
+
+async def test_reversed_date_range_is_rejected(stored_rows) -> None:
+    resp = await endpoint.get_economic_calendar(
+        start="2026-11-30", end="2026-11-01", category=None,
+        min_importance=1, session=None,  # type: ignore[arg-type]
+    )
+
+    assert resp.success is False
+    assert resp.data is None
+    assert resp.error == {"message": "Economic calendar start must not be after end", "code": "invalid_range"}

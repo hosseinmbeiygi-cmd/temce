@@ -19,14 +19,17 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from math import isfinite
 from typing import Any
 
+from brsapi.nav_policy import fund_nav_symbol
 from core.config import settings
 from core.database import AsyncSession, text
 from core.logging import get_logger
 from core.time import now_tehran, utc_now_naive
 from services.fund_api_adapter import (
     FundApiAdapter,
+    normalize_date,
 )
 
 logger = get_logger(__name__)
@@ -52,6 +55,14 @@ class StaleResult:
     freshness: str = "live"        # live | estimated | stale
     fetched_from: str = "db"       # db | api | db+api
     age_seconds: float = 0.0
+
+
+def _valid_nav_price(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if number > 0 and isfinite(number) else None
 
 
 def _is_market_open() -> bool:
@@ -283,14 +294,46 @@ class FundReadThroughService:
     # ۲) NAV History — پر کردن تاریخچه غایب از API
     # ════════════════════════════════════════════════════════════════
 
+    async def _exact_instrument_id_for_fund(self, fund_id: str) -> str | None:
+        """Resolve a fund to one canonical provider id using strong evidence only.
+
+        A reviewed identity link or a unique ISIN match is acceptable.  A
+        symbol-only match is deliberately excluded because symbols can change
+        or collide across markets.
+        """
+        result = await self.session.execute(
+            text(
+                """
+                SELECT instrument_id
+                  FROM instrument_identity_links
+                 WHERE legacy_table = 'funds'
+                   AND legacy_key = :fid
+                   AND status = 'active'
+                UNION ALL
+                SELECT im.id
+                  FROM funds f
+                  JOIN instrument_master im ON im.isin = f.isin
+                 WHERE f.id = :fid AND f.isin IS NOT NULL
+                """
+            ),
+            {"fid": fund_id},
+        )
+        ids = {str(row[0]).strip() for row in result.fetchall() if row and row[0]}
+        return next(iter(ids)) if len(ids) == 1 else None
+
     async def get_fund_nav_history(
         self,
         fund_id: str,
         start_date: date | None = None,
         end_date: date | None = None,
     ) -> StaleResult:
-        start_date = start_date or (date.today() - timedelta(days=365))
-        end_date = end_date or date.today()
+        symbol = fund_id.split(":", 1)[-1]
+        if not await fund_nav_symbol(self.session, symbol):
+            return StaleResult([], "stale", "not_applicable", 0.0)
+
+        today = now_tehran().date()
+        start_date = start_date or (today - timedelta(days=365))
+        end_date = end_date or today
 
         rows = (
             await self.session.execute(
@@ -310,17 +353,45 @@ class FundReadThroughService:
         points = [
             {
                 "date": str(r[0]),
-                "nav_issue": r[1],
-                "nav_redemption": r[2],
-                "nav_statistical": r[3],
+                "nav_issue": _valid_nav_price(r[1]),
+                "nav_redemption": _valid_nav_price(r[2]),
+                "nav_statistical": _valid_nav_price(r[3]),
                 "total_asset_value": r[4],
                 "units_outstanding": r[5],
             }
             for r in rows
+            if any(_valid_nav_price(value) is not None for value in r[1:4])
         ]
 
-        # امروز در DB هست؟ (NAV بعد از ۱۶:۰۰ منتشر می‌شود)
-        has_today = any(p["date"] == str(date.today()) for p in points)
+        # Older verified provider rows, including intraday issue/redemption
+        # observations already archived by the app, are genuine local NAV.
+        # Never make a fresh upstream call just because only the legacy table
+        # currently holds today's observation.
+        if not any(p["date"] == str(today) for p in points):
+            legacy = await self.session.execute(
+                text("""
+                    SELECT date, nav_issue, nav_redemption
+                    FROM brsapi_nav_records
+                    WHERE symbol = :symbol AND (nav_issue > 0 OR nav_redemption > 0)
+                    ORDER BY id DESC
+                    LIMIT 400
+                """),
+                {"symbol": symbol},
+            )
+            dates = {p["date"] for p in points}
+            for day, issue, redeem in legacy.fetchall():
+                d = normalize_date(day)
+                issue, redeem = _valid_nav_price(issue), _valid_nav_price(redeem)
+                if d is None or not start_date <= d <= end_date or str(d) in dates or (issue is None and redeem is None):
+                    continue
+                points.append({
+                    "date": str(d), "nav_issue": issue, "nav_redemption": redeem,
+                    "nav_statistical": None, "total_asset_value": None, "units_outstanding": None,
+                })
+                dates.add(str(d))
+            points.sort(key=lambda p: p["date"])
+
+        has_today = any(p["date"] == str(today) for p in points)
         fresh_enough = has_today or (_hours_since_last(points) < (TTL_NAV_DAILY / 3600.0))
 
         if points and fresh_enough:
@@ -333,11 +404,15 @@ class FundReadThroughService:
             return StaleResult(points, "stale", "db", 0.0)
         async with self._guarded(f"nav:{fund_id}"):
             try:
-                nav = await self.adapter.fetch_nav(symbol)
+                instrument_id = await self._exact_instrument_id_for_fund(fund_id)
+                nav = await self.adapter.fetch_nav(symbol, ins_id=instrument_id)
             except Exception:
                 await self._breaker.record_failure(fund_id, "nav fetch exception")
                 raise
-            if nav is not None and nav.get("nav_date") is not None:
+            if (
+                nav is not None and nav.get("nav_date") is not None
+                and any(_valid_nav_price(nav.get(k)) is not None for k in ("nav_issue", "nav_redemption"))
+            ):
                 await self._upsert_nav(fund_id, nav)
                 await self._breaker.record_success(fund_id)
                 point = {
@@ -358,6 +433,10 @@ class FundReadThroughService:
 
     async def _upsert_nav(self, fund_id: str, nav: dict[str, Any]) -> None:
         nav_date = nav.get("nav_date")
+        issue = _valid_nav_price(nav.get("nav_issue"))
+        redemption = _valid_nav_price(nav.get("nav_redemption"))
+        if issue is None and redemption is None:
+            return
         if isinstance(nav_date, datetime):
             nav_date = nav_date.date()
         if not isinstance(nav_date, date):
@@ -366,23 +445,28 @@ class FundReadThroughService:
             text(
                 """
                 INSERT INTO fund_nav_history
-                    (fund_id, isin, nav_date, nav_date_greg, nav_issue,
-                     nav_redemption, data_source, updated_at)
-                VALUES (:fid, :isin, :nd, :nd, :ni, :nr, 'brsapi_nav', now())
+                    (fund_id, instrument_id, isin, nav_date, nav_date_greg,
+                     nav_issue, nav_redemption, data_source, updated_at)
+                VALUES (:fid, :iid, :isin, :nd, :nd, :ni, :nr, 'brsapi_nav', now())
                 ON CONFLICT (fund_id, nav_date) DO UPDATE SET
-                    nav_issue = EXCLUDED.nav_issue,
-                    nav_redemption = EXCLUDED.nav_redemption,
+                    instrument_id = COALESCE(EXCLUDED.instrument_id,
+                                            fund_nav_history.instrument_id),
+                    nav_issue = COALESCE(EXCLUDED.nav_issue, fund_nav_history.nav_issue),
+                    nav_redemption = COALESCE(EXCLUDED.nav_redemption, fund_nav_history.nav_redemption),
                     updated_at = now()
-                WHERE fund_nav_history.nav_issue IS DISTINCT FROM EXCLUDED.nav_issue
-                   OR fund_nav_history.nav_redemption IS DISTINCT FROM EXCLUDED.nav_redemption
+                WHERE (EXCLUDED.nav_issue IS NOT NULL
+                       AND fund_nav_history.nav_issue IS DISTINCT FROM EXCLUDED.nav_issue)
+                   OR (EXCLUDED.nav_redemption IS NOT NULL
+                       AND fund_nav_history.nav_redemption IS DISTINCT FROM EXCLUDED.nav_redemption)
                 """
             ),
             {
                 "fid": fund_id,
+                "iid": nav.get("ins_id") or None,
                 "isin": None,
                 "nd": nav_date,
-                "ni": nav.get("nav_issue"),
-                "nr": nav.get("nav_redemption"),
+                "ni": issue,
+                "nr": redemption,
             },
         )
         await self.session.commit()

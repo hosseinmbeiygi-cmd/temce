@@ -244,6 +244,17 @@ class _FakeSession:
     async def rollback(self) -> None:
         return None
 
+    async def scalar(self, stmt):
+        return None
+
+    async def execute(self, stmt, params=None):
+        return SimpleNamespace(
+            fetchall=lambda: [],
+            fetchone=lambda: None,
+            scalar=lambda: None,
+            rowcount=0,
+        )
+
 
 class _FakeClient:
     def __init__(self, data) -> None:

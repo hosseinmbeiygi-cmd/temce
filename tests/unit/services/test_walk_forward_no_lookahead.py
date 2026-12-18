@@ -385,6 +385,28 @@ class TestWalkForwardValidatorNoLookahead:
         assert result.success is False
         assert "Not enough data" in (result.error or "")
 
+    async def test_missing_closes_fails_acceptance_without_synthetic_oos_trades(
+        self, window_model
+    ) -> None:
+        """Accuracy labels alone must not fabricate financial OOS returns."""
+        closes = _closes()
+        features = await _feature_sequence(closes)
+        targets = [1.0] * len(features)
+
+        result = await WalkForwardValidator().validate_model(
+            "gold",
+            window_model,
+            features,
+            targets=targets,
+            closes=None,
+            num_windows=NUM_WINDOWS,
+        )
+
+        assert result.success is True, result.error
+        assert result.value.oos_trade_count == 0
+        assert result.value.acceptance_passed is False
+        assert any("real close prices" in reason for reason in result.value.acceptance_reasons)
+
     async def test_every_window_failing_fails_cleanly(self, window_model) -> None:
         """Regression for the same missing ``Result.err`` on the empty path."""
         closes = _closes()

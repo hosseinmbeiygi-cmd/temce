@@ -39,7 +39,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 COPY requirements.lock ./
-RUN pip install --no-cache-dir --user --no-deps -r requirements.lock
+RUN for attempt in 1 2 3; do \
+      python -m pip install --no-cache-dir --retries 10 --timeout 120 --user --no-deps -r requirements.lock && exit 0; \
+      echo "pip install attempt ${attempt} failed; retrying"; \
+      sleep $((attempt * 5)); \
+    done; \
+    exit 1
 
 FROM python:3.11-slim@sha256:e88e9763f943ec1834f992a4b51e0f24500486803e8bc534e5767af9ea65f6ce
 
@@ -51,9 +56,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-COPY --from=builder /root/.local /home/app/.local
-ENV PATH=/home/app/.local/bin:$PATH \
-    PYTHONUNBUFFERED=1 \
+COPY --from=builder /root/.local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
+COPY --from=builder /root/.local/bin /usr/local/bin
+ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
 # App code is copied explicitly (never `COPY . .`), so tests, local databases
@@ -62,6 +67,9 @@ COPY --chown=app:app pyproject.toml alembic.ini ./
 COPY --chown=app:app json/*.json ./json/
 COPY --chown=app:app api/ ./api/
 COPY --chown=app:app apps/ ./apps/
+# product_platform is imported at module scope by apps/api/dependencies.py; without
+# this COPY the image fails at import time.
+COPY --chown=app:app product_platform/ ./product_platform/
 COPY --chown=app:app backtesting/ ./backtesting/
 COPY --chown=app:app brsapi/ ./brsapi/
 COPY --chown=app:app bulk_importer/ ./bulk_importer/

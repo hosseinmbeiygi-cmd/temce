@@ -151,11 +151,11 @@ class _RecordingPortfolioService:
     def __init__(self) -> None:
         self.scopes: list[object] = []
 
-    async def list_portfolios(self, owner_id: str | None = None):
+    async def list_portfolios(self, owner_id: str | None = None, tenant_id: str | None = None):
         from core.result import Result
 
-        self.scopes.append(owner_id)
-        return Result.ok({"items": [], "total": 0})
+        self.scopes.append((owner_id, tenant_id))
+        return Result.ok([])
 
 
 @pytest.mark.needs_db
@@ -168,7 +168,7 @@ async def test_http_list_scopes_a_regular_user_to_their_own_id(user_client, app)
     response = await user_client.get("/api/v1/portfolios/")
 
     assert response.status_code == 200, response.text
-    assert fake.scopes == ["2"]  # tests/unit/conftest.py::_MOCK_USER
+    assert fake.scopes == [("2", None)]  # tests/unit/conftest.py::_MOCK_USER
 
 
 @pytest.mark.needs_db
@@ -181,4 +181,37 @@ async def test_http_list_does_not_filter_for_an_admin(admin_client, app) -> None
     response = await admin_client.get("/api/v1/portfolios/")
 
     assert response.status_code == 200, response.text
-    assert fake.scopes == [None]
+    assert fake.scopes == [(None, None)]
+
+
+@pytest.mark.needs_db
+async def test_http_list_uses_trusted_membership_tenant(user_client, app) -> None:
+    from apps.api.dependencies import get_portfolio_service, get_tenant_context
+    from product_platform.tenancy.context import TenantContext
+
+    fake = _RecordingPortfolioService()
+    app.dependency_overrides[get_portfolio_service] = lambda: fake
+    app.dependency_overrides[get_tenant_context] = lambda: TenantContext(
+        "tenant-from-membership", "2", frozenset({"user"})
+    )
+
+    response = await user_client.get("/api/v1/portfolios/")
+
+    assert response.status_code == 200, response.text
+    assert fake.scopes == [("2", "tenant-from-membership")]
+
+
+@pytest.mark.asyncio
+async def test_portfolio_handler_uses_trusted_context_tenant() -> None:
+    from apps.api.endpoints.portfolios import list_portfolios
+    from product_platform.tenancy.context import TenantContext
+
+    fake = _RecordingPortfolioService()
+    response = await list_portfolios(
+        current_user={"sub": "user-2", "tenant_id": "forged-claim"},
+        service=fake,
+        context=TenantContext("tenant-from-membership", "user-2", frozenset({"user"})),
+    )
+
+    assert response.success is True
+    assert fake.scopes == [("user-2", "tenant-from-membership")]

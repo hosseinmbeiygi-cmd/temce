@@ -6,9 +6,10 @@ Each signal includes 6 mandatory + 5 professional fields per user spec.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -22,14 +23,68 @@ from brsapi.models.commodity import (
 )
 from brsapi.models.crypto import CryptoDailyHistoryModel, CryptoPriceModel
 from brsapi.models.ime import ImeFutureModel
-from brsapi.models.tsetmc import HistoricalDailyModel, OptionSnapshotModel, SymbolSnapshotModel
+from brsapi.models.tsetmc import (
+    CandlestickModel,
+    HistoricalDailyModel,
+    OptionSnapshotModel,
+    SymbolDetailModel,
+    SymbolSnapshotModel,
+)
 from core.database import func, select
 from core.indicators import compute_atr, compute_rsi
 from core.logging import get_logger
 from core.time import utc_now_naive
 from models.codal import CodalAuditSummaryModel
+from services.signal_market_safety import classify_execution_state
+from services.signal_market_sessions import signal_session_profile_for
 
 logger = get_logger(__name__)
+
+
+def _latest_per_key_select(
+    *,
+    columns: tuple[Any, ...],
+    key_column: Any,
+    order_columns: tuple[Any, ...],
+    predicate: Any,
+    per_key_limit: int = 1,
+    latest_id_column: Any | None = None,
+) -> Any:
+    """Select one newest valid provider row per instrument key.
+
+    BrsApi tables are append-only snapshots.  Reading them directly makes the
+    signal engine score every historical fetch for the same symbol, which can
+    both duplicate signals and turn a two-minute job into an unbounded scan.
+    The windowed query keeps the provider's newest point-in-time row only;
+    callers still decide whether its timestamp is fresh enough for execution.
+    """
+    ranked = select(
+        *columns,
+        func.row_number().over(
+            partition_by=key_column,
+            order_by=order_columns,
+        ).label("_rn"),
+    ).where(predicate).subquery()
+    if per_key_limit < 1:
+        raise ValueError("per_key_limit must be positive")
+    if per_key_limit == 1 and latest_id_column is not None:
+        latest_ids = (
+            select(
+                key_column,
+                func.max(latest_id_column).label("_latest_id"),
+            )
+            .where(predicate)
+            .group_by(key_column)
+            .subquery()
+        )
+        return select(*columns).join(
+            latest_ids,
+            (key_column == latest_ids.c[key_column.key])
+            & (latest_id_column == latest_ids.c._latest_id),
+        )
+    return select(
+        *(getattr(ranked.c, column.key) for column in columns),
+    ).where(ranked.c._rn <= per_key_limit)
 
 
 # ── Signal Data Structure ────────────────────────────────────────────────────
@@ -42,7 +97,7 @@ class MarketSignal:
     # ── 6 Mandatory Fields ──
     symbol: str                           # 1. نماد
     direction: str                        # 1. جهت معامله: buy / sell / hold / wait
-    timeframe: str                        # 2. بازه زمانی: daily / 2day / 3day / weekly / monthly / quarterly
+    timeframe: str                        # 2. بازه زمانی: daily / 5m / 15m / 2day / weekly / monthly / quarterly
     entry_zone: str                       # 3. نقطه ورود: "price" or "min-max"
     stop_loss: str                        # 4. حد ضرر
     targets: str                          # 5. اهداف سود: "target1 | target2"
@@ -65,10 +120,32 @@ class MarketSignal:
     confidence: float = 0.0              # اطمینان (0-1)
     source: str = ""                     # منبع تولید سیگنال
     created_at: str = ""
+    # A producer must explicitly assert that the source candle is closed.
+    # Missing confirmation is intentionally pending/fail-closed.
+    bar_confirmed: bool = False
+    bar_close_at: str | None = None
+    execution_status: str | None = None
+    # ``stock`` contains both equities and ETFs/funds; keep the execution
+    # session profile at instrument level instead of inferring it from market.
+    session_profile: str = "tse_equity"
 
     def to_dict(self) -> dict[str, Any]:
         """Plain-dict view of the signal (all fields), used by the API layer."""
-        return asdict(self)
+        from services.signal_lifecycle import (
+            confirmation_status,
+            is_definitive_signal,
+            is_execution_allowed,
+        )
+
+        payload = asdict(self)
+        payload["confirmation_status"] = confirmation_status(
+            self.bar_confirmed, self.bar_close_at
+        )
+        payload["is_actionable"] = (
+            is_definitive_signal(self.direction, self.bar_confirmed, self.bar_close_at)
+            and is_execution_allowed(self.direction, self.execution_status)
+        )
+        return payload
 
     def to_standard(self) -> dict[str, Any]:
         """Return the 7-field standard signal schema required by the platform spec.
@@ -319,6 +396,7 @@ def _timeframe_label(tf: str) -> str:
     labels = {
         "daily": "روزانه", "2day": "۲ روزه", "3day": "۳ روزه",
         "weekly": "هفتگی", "monthly": "ماهانه", "quarterly": "سه‌ماهه",
+        "5m": "۵ دقیقه‌ای", "15m": "۱۵ دقیقه‌ای",
     }
     return labels.get(tf, tf)
 
@@ -338,6 +416,12 @@ class MultiMarketSignalEngine:
         "daily": 1, "2day": 2, "3day": 3,
         "weekly": 5, "monthly": 22, "quarterly": 66,
     }
+    # Candlestick.php type=1 is a live 2-minute feed.  These are the
+    # intraday resolutions that can be derived from that source without
+    # pretending that a daily history row is an intraday bar.  Longer
+    # resolutions remain a documented gap until a multi-day intraday source
+    # is available.
+    INTRADAY_TIMEFRAMES = {"5m": 5, "15m": 15}
 
     def __init__(self, session: Any = None) -> None:
         self._session = session
@@ -418,6 +502,18 @@ class MultiMarketSignalEngine:
 
         return diversified[:limit], reports
 
+    async def _compute_in_worker(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        """Run one per-symbol scoring pass off the event loop.
+
+        The scoring helpers (RSI/momentum/ATR over full price histories) are
+        pure-Python CPU. Sweeping hundreds of symbols × timeframes inline held
+        the event loop for minutes on cold start — startup signal-cache warm-up
+        froze every other endpoint (health checks included) until it finished.
+        The helpers are pure (no shared mutable state), so a worker thread is
+        safe; the GIL switch interval keeps loop latency bounded.
+        """
+        return await asyncio.to_thread(fn, *args, **kwargs)
+
     # ── Stocks ──────────────────────────────────────────────────────────────
 
     async def _signals_stocks(self) -> list[MarketSignal]:
@@ -473,6 +569,14 @@ class MultiMarketSignalEngine:
                         SymbolSnapshotModel.buy_legal_volume,
                         SymbolSnapshotModel.sell_real_volume,
                         SymbolSnapshotModel.sell_legal_volume,
+                        SymbolSnapshotModel.bid_price_1,
+                        SymbolSnapshotModel.bid_volume_1,
+                        SymbolSnapshotModel.ask_price_1,
+                        SymbolSnapshotModel.ask_volume_1,
+                        # ``stock`` includes ETFs/funds.  Keep the sector in
+                        # the same point-in-time row so the orchestrator can
+                        # choose the instrument's actual Tehran session.
+                        SymbolSnapshotModel.sector,
                     )
                     .join(latest, SymbolSnapshotModel.id == latest.c.max_id)
                     .where(
@@ -489,6 +593,47 @@ class MultiMarketSignalEngine:
 
                 # Get historical daily data for these symbols
                 syms = [row[0] for row in stocks]
+                state_by_symbol: dict[str, str | None] = {}
+                sector_by_symbol: dict[str, str | None] = {
+                    row[0]: row[20] if len(row) > 20 else None
+                    for row in stocks
+                }
+                fund_type_by_symbol: dict[str, str | None] = {}
+                try:
+                    from models.fund import FundModel
+
+                    fund_rows = await session.execute(
+                        select(FundModel.symbol, FundModel.fund_type).where(
+                            FundModel.symbol.in_(syms),
+                        )
+                    )
+                    fund_type_by_symbol = {
+                        row[0]: row[1] for row in fund_rows.fetchall() if row[0]
+                    }
+                except Exception as exc:  # noqa: BLE001 — optional evidence path
+                    logger.warning("Fund identity unavailable for session gating: %s", exc)
+                try:
+                    detail_stmt = select(
+                        SymbolDetailModel.symbol,
+                        SymbolDetailModel.state,
+                        SymbolDetailModel.sector,
+                    ).where(
+                        SymbolDetailModel.symbol.in_(syms),
+                    ).distinct(
+                        SymbolDetailModel.symbol,
+                    ).order_by(
+                        SymbolDetailModel.symbol,
+                        SymbolDetailModel.updated_at.desc(),
+                        SymbolDetailModel.ins_id.desc(),
+                    )
+                    detail_rows = (await session.execute(detail_stmt)).fetchall()
+                    state_by_symbol = {detail_row[0]: detail_row[1] for detail_row in detail_rows}
+                    for detail_row in detail_rows:
+                        if not sector_by_symbol.get(detail_row[0]) and len(detail_row) > 2:
+                            sector_by_symbol[detail_row[0]] = detail_row[2]
+                except Exception as exc:  # noqa: BLE001 — safety context is optional at read time
+                    logger.warning("Symbol execution status unavailable: %s", exc)
+
                 hist_stmt = (
                     select(
                         HistoricalDailyModel.symbol,
@@ -506,11 +651,11 @@ class MultiMarketSignalEngine:
 
                 # Group history by symbol
                 history_by_sym: dict[str, list] = {}
-                for row in history_rows:
-                    sym = row[0]
+                for history_row in history_rows:
+                    sym = history_row[0]
                     if sym not in history_by_sym:
                         history_by_sym[sym] = []
-                    history_by_sym[sym].append(row)
+                    history_by_sym[sym].append(history_row)
 
                 # Fetch codal fundamental data for all symbols
                 codal_data: dict[str, dict] = {}
@@ -564,7 +709,8 @@ class MultiMarketSignalEngine:
 
                     # Compute multi-timeframe signals
                     for tf_name, tf_days in self.TIMEFRAMES.items():
-                        sig = self._compute_stock_signal(
+                        sig = await self._compute_in_worker(
+                            self._compute_stock_signal,
                             sym, name, price, change_pct, volume, value,
                             closes, volumes, highs, lows, tf_name, tf_days,
                             codal=codal_data.get(sym),
@@ -572,9 +718,193 @@ class MultiMarketSignalEngine:
                         if sig:
                             signals.append(sig)
 
+                # The daily history above cannot produce a valid 5m/15m
+                # signal.  Read the provider's realtime 2-minute candles
+                # separately and only publish bars confirmed by a following
+                # source bucket.  A provider outage therefore removes the
+                # intraday contribution rather than creating a synthetic bar.
+                signals.extend(await self._signals_stocks_intraday(session, stocks))
+                self._attach_execution_status(signals, stocks, state_by_symbol)
+                try:
+                    from brsapi.fund_nav_schedule import load_fund_nav_sessions
+
+                    fund_sessions = load_fund_nav_sessions()
+                except Exception as exc:  # noqa: BLE001 — invalid schedule fails closed downstream
+                    logger.warning("Fund session configuration unavailable: %s", exc)
+                    fund_sessions = None
+                self._attach_session_profiles(
+                    signals,
+                    sector_by_symbol,
+                    fund_sessions=fund_sessions,
+                    fund_type_by_symbol=fund_type_by_symbol,
+                )
+
         except Exception as e:
             logger.warning("Stock signal generation failed: %s", e, exc_info=True)
 
+        return signals
+
+    @staticmethod
+    def _attach_execution_status(
+        signals: list[MarketSignal],
+        stocks: Sequence[Any],
+        state_by_symbol: dict[str, str | None],
+    ) -> None:
+        """Attach fail-closed order-book/state context to stock signals.
+
+        The four order-book values are appended to the stock query so existing
+        positional consumers remain compatible.  A missing market state is
+        deliberately classified as ``unknown`` and is rejected by the stock
+        execution gate for directional signals.
+        """
+        stock_by_symbol = {row[0]: row for row in stocks}
+        for signal in signals:
+            if signal.market != "stock" or signal.direction not in {"buy", "sell"}:
+                signal.execution_status = "not_directional"
+                continue
+            row = stock_by_symbol.get(signal.symbol)
+            if row is None:
+                signal.execution_status = "unknown"
+                continue
+            signal.execution_status = classify_execution_state(
+                signal.direction,
+                state=state_by_symbol.get(signal.symbol),
+                bid_price=row[16] if len(row) > 16 else None,
+                bid_volume=row[17] if len(row) > 17 else None,
+                ask_price=row[18] if len(row) > 18 else None,
+                ask_volume=row[19] if len(row) > 19 else None,
+            )
+
+    @staticmethod
+    def _attach_session_profiles(
+        signals: list[MarketSignal],
+        sector_by_symbol: dict[str, str | None],
+        *,
+        fund_sessions: Mapping[str, Any] | None = None,
+        fund_type_by_symbol: Mapping[str, str | None] | None = None,
+        fund_symbols: set[str] | frozenset[str] | None = None,
+    ) -> None:
+        """Assign a Tehran session profile from instrument-level evidence.
+
+        The producer label remains ``stock`` for compatibility with existing
+        consumers, while the session profile is the authoritative distinction
+        between an equity and a fund/ETF.  This is important because the
+        provider's type-1 universe also contains fixed-income funds.
+        """
+        for signal in signals:
+            signal.session_profile = signal_session_profile_for(
+                signal.symbol,
+                sector=sector_by_symbol.get(signal.symbol),
+                fund_type=(fund_type_by_symbol or {}).get(signal.symbol),
+                fund_sessions=fund_sessions,
+                fund_symbols=fund_symbols,
+            )
+
+    async def _signals_stocks_intraday(self, session: Any, stocks: Sequence[Any]) -> list[MarketSignal]:
+        """Generate confirmed intraday stock signals from Candlestick.php type=1.
+
+        The source is a current-session 2-minute feed.  It is deliberately
+        constrained to today's Tehran date and the supported 5m/15m
+        resolutions.  No signal is emitted when the feed is stale, malformed,
+        or too short for the indicator contract.
+        """
+        from datetime import datetime
+        from datetime import time as datetime_time
+        from zoneinfo import ZoneInfo
+
+        from services.intraday_candles import resample_intraday_bars
+
+        if not stocks:
+            return []
+
+        tehran = ZoneInfo("Asia/Tehran")
+        tehran_today = datetime.now(tehran).date()
+        symbols = [row[0] for row in stocks if row[0]]
+        try:
+            stmt = (
+                select(
+                    CandlestickModel.symbol,
+                    CandlestickModel.gregorian_date,
+                    CandlestickModel.time,
+                    CandlestickModel.open,
+                    CandlestickModel.high,
+                    CandlestickModel.low,
+                    CandlestickModel.close,
+                    CandlestickModel.volume,
+                )
+                .where(
+                    CandlestickModel.symbol.in_(symbols),
+                    CandlestickModel.candle_type == "1",
+                    CandlestickModel.gregorian_date == tehran_today,
+                    CandlestickModel.close > 0,
+                )
+                .order_by(
+                    CandlestickModel.symbol,
+                    CandlestickModel.gregorian_date,
+                    CandlestickModel.time,
+                )
+            )
+            rows = (await session.execute(stmt)).fetchall()
+        except Exception as exc:  # noqa: BLE001 — intraday feed is optional
+            logger.warning("Intraday candlestick signal input unavailable: %s", exc)
+            return []
+
+        rows_by_symbol: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            try:
+                raw_time = str(row[2] or "")
+                parsed_time = datetime_time.fromisoformat(raw_time[:8])
+                timestamp = datetime.combine(
+                    row[1], parsed_time, tzinfo=tehran,
+                )
+            except (TypeError, ValueError):
+                continue
+            rows_by_symbol.setdefault(row[0], []).append({
+                "timestamp": timestamp,
+                "open": row[3],
+                "high": row[4],
+                "low": row[5],
+                "close": row[6],
+                "volume": row[7],
+            })
+
+        stock_by_symbol = {row[0]: row for row in stocks}
+        signals: list[MarketSignal] = []
+        for symbol, candle_rows in rows_by_symbol.items():
+            stock = stock_by_symbol.get(symbol)
+            if stock is None:
+                continue
+            name = stock[1]
+            price = stock[2] or stock[3] or 0
+            if price <= 0:
+                continue
+            change_pct = stock[11] or 0
+            volume = stock[8] or 0
+            value = stock[9] or 0
+
+            for timeframe, interval_minutes in self.INTRADAY_TIMEFRAMES.items():
+                bars = resample_intraday_bars(
+                    candle_rows, interval_minutes=interval_minutes,
+                )
+                # _compute_stock_signal requires fourteen observations for
+                # RSI; fewer bars are not a weak signal, they are no signal.
+                if len(bars) < 14:
+                    continue
+                closes = [bar.close for bar in bars]
+                volumes = [bar.volume for bar in bars]
+                highs = [bar.high for bar in bars]
+                lows = [bar.low for bar in bars]
+                signal = await self._compute_in_worker(
+                    self._compute_stock_signal,
+                    symbol, name, price, change_pct, volume, value,
+                    closes, volumes, highs, lows, timeframe, 3,
+                )
+                if signal is None:
+                    continue
+                signal.source = "intraday_candlestick_analysis"
+                signal.bar_confirmed = True
+                signal.bar_close_at = bars[-1].confirmed_at.isoformat()
+                signals.append(signal)
         return signals
 
     def _minimal_stock_signal(
@@ -790,30 +1120,42 @@ class MultiMarketSignalEngine:
 
             async with _db.async_session_factory() as session:
                 # Current gold coin prices
-                coins_stmt = (
-                    select(
+                coins_stmt = _latest_per_key_select(
+                    columns=(
                         GoldCoinPriceModel.symbol,
                         GoldCoinPriceModel.name,
                         GoldCoinPriceModel.price,
                         GoldCoinPriceModel.change_value,
                         GoldCoinPriceModel.change_percent,
-                    )
-                    .where(GoldCoinPriceModel.price > 0)
-                    .order_by(GoldCoinPriceModel.change_percent.desc())
+                    ),
+                    key_column=GoldCoinPriceModel.symbol,
+                    order_columns=(
+                        GoldCoinPriceModel.time_unix.desc().nulls_last(),
+                        GoldCoinPriceModel.fetched_at.desc().nulls_last(),
+                        GoldCoinPriceModel.id.desc(),
+                    ),
+                    predicate=GoldCoinPriceModel.price > 0,
+                    latest_id_column=GoldCoinPriceModel.id,
+                )
+                coins_stmt = coins_stmt.order_by(
+                    coins_stmt.selected_columns.change_percent.desc().nulls_last()
                 )
                 coins = (await session.execute(coins_stmt)).fetchall()
 
                 # Gold 24h - fallback to gold_coin_prices if gold_24h is empty
-                gold24_stmt = (
-                    select(
+                gold24_stmt = _latest_per_key_select(
+                    columns=(
                         Gold24hModel.symbol,
                         Gold24hModel.name,
                         Gold24hModel.price_now,
                         Gold24hModel.change_percent,
                         Gold24hModel.high_24h,
                         Gold24hModel.low_24h,
-                    )
-                    .where(Gold24hModel.price_now > 0)
+                    ),
+                    key_column=Gold24hModel.symbol,
+                    order_columns=(Gold24hModel.created_at.desc(), Gold24hModel.id.desc()),
+                    predicate=Gold24hModel.price_now > 0,
+                    latest_id_column=Gold24hModel.id,
                 )
                 gold24: Sequence[Any] = (await session.execute(gold24_stmt)).fetchall()
                 if not gold24:
@@ -874,7 +1216,8 @@ class MultiMarketSignalEngine:
                     lows = list(reversed(lows))
 
                     for tf_name, tf_days in self.TIMEFRAMES.items():
-                        sig = self._compute_commodity_signal(
+                        sig = await self._compute_in_worker(
+                            self._compute_commodity_signal,
                             sym, name or sym, price, chg_pct or 0,
                             closes, highs, lows, tf_name, tf_days, "gold",
                         )
@@ -901,7 +1244,8 @@ class MultiMarketSignalEngine:
                     lows = [row[3] for row in hist if row[3] and row[3] > 0]
 
                     if len(closes) >= 2:
-                        sig = self._compute_commodity_signal(
+                        sig = await self._compute_in_worker(
+                            self._compute_commodity_signal,
                             sym, name or sym, price, chg_pct or 0,
                             list(reversed(closes)), list(reversed(highs)), list(reversed(lows)),
                             "daily", 1, "gold",
@@ -971,15 +1315,22 @@ class MultiMarketSignalEngine:
                 return signals
 
             async with _db.async_session_factory() as session:
-                cur_stmt = (
-                    select(
+                cur_stmt = _latest_per_key_select(
+                    columns=(
                         CurrencyPriceModel.symbol,
                         CurrencyPriceModel.name,
                         CurrencyPriceModel.price,
                         CurrencyPriceModel.change_value,
                         CurrencyPriceModel.change_percent,
-                    )
-                    .where(CurrencyPriceModel.price > 0)
+                    ),
+                    key_column=CurrencyPriceModel.symbol,
+                    order_columns=(
+                        CurrencyPriceModel.time_unix.desc().nulls_last(),
+                        CurrencyPriceModel.fetched_at.desc().nulls_last(),
+                        CurrencyPriceModel.id.desc(),
+                    ),
+                    predicate=CurrencyPriceModel.price > 0,
+                    latest_id_column=CurrencyPriceModel.id,
                 )
                 currencies = (await session.execute(cur_stmt)).fetchall()
 
@@ -1026,7 +1377,8 @@ class MultiMarketSignalEngine:
                     if hist and len(hist["closes"]) >= 2:
                         # Composite RSI + volume + momentum across all timeframes
                         for tf_name, tf_days in self.TIMEFRAMES.items():
-                            sig = self._compute_commodity_signal(
+                            sig = await self._compute_in_worker(
+                                self._compute_commodity_signal,
                                 sym, name or sym, price, chg_pct or 0,
                                 hist["closes"], hist["highs"], hist["lows"],
                                 tf_name, tf_days, "currency",
@@ -1091,8 +1443,8 @@ class MultiMarketSignalEngine:
                 return signals
 
             async with _db.async_session_factory() as session:
-                crypto_stmt = (
-                    select(
+                crypto_stmt = _latest_per_key_select(
+                    columns=(
                         CryptoPriceModel.symbol,
                         CryptoPriceModel.name,
                         CryptoPriceModel.price_usd,
@@ -1101,15 +1453,55 @@ class MultiMarketSignalEngine:
                         CryptoPriceModel.market_cap,
                         CryptoPriceModel.volume_24h,
                         CryptoPriceModel.rank,
-                    )
-                    .where(
-                        CryptoPriceModel.price_usd > 0,
-                        CryptoPriceModel.rank <= 50,
-                    )
-                    .order_by(CryptoPriceModel.market_cap.desc())
-                    .limit(30)
+                    ),
+                    key_column=CryptoPriceModel.symbol,
+                    order_columns=(
+                        CryptoPriceModel.time_unix.desc().nulls_last(),
+                        CryptoPriceModel.fetched_at.desc().nulls_last(),
+                        CryptoPriceModel.id.desc(),
+                    ),
+                    predicate=(
+                        (CryptoPriceModel.price_usd > 0)
+                        & (CryptoPriceModel.rank <= 50)
+                    ),
+                    latest_id_column=CryptoPriceModel.id,
                 )
+                crypto_stmt = crypto_stmt.order_by(
+                    crypto_stmt.selected_columns.market_cap.desc().nulls_last()
+                ).limit(30)
                 cryptos = (await session.execute(crypto_stmt)).fetchall()
+
+                # One bounded history query for all selected symbols.  The old
+                # loop issued one query per symbol, which dominated the signal
+                # cycle on the local dataset and could exceed the two-minute
+                # scheduler interval.
+                crypto_symbols = [row[0] for row in cryptos if row[0]]
+                crypto_hist_by_sym: dict[str, list[float]] = {}
+                if crypto_symbols:
+                    crypto_hist_stmt = _latest_per_key_select(
+                        columns=(
+                            CryptoDailyHistoryModel.symbol,
+                            CryptoDailyHistoryModel.date,
+                            CryptoDailyHistoryModel.price_close,
+                        ),
+                        key_column=CryptoDailyHistoryModel.symbol,
+                        order_columns=(
+                            CryptoDailyHistoryModel.date.desc(),
+                            CryptoDailyHistoryModel.id.desc(),
+                        ),
+                        predicate=(
+                            (CryptoDailyHistoryModel.symbol.in_(crypto_symbols))
+                            & (CryptoDailyHistoryModel.price_close > 0)
+                        ),
+                        per_key_limit=100,
+                    )
+                    crypto_hist_stmt = crypto_hist_stmt.order_by(
+                        crypto_hist_stmt.selected_columns.symbol,
+                        crypto_hist_stmt.selected_columns.date.desc(),
+                    )
+                    history_rows = (await session.execute(crypto_hist_stmt)).fetchall()
+                    for hist_row in history_rows:
+                        crypto_hist_by_sym.setdefault(hist_row[0], []).append(hist_row[2])
 
                 for crypto in cryptos:
                     sym, name, price_usd, price_toman, chg_pct, mcap, vol24h, rank = crypto
@@ -1119,18 +1511,9 @@ class MultiMarketSignalEngine:
                     price = price_usd
                     atr_est = price * abs(chg_pct or 0) / 100 * 2 if chg_pct else price * 0.03
 
-                    # Multi-timeframe via daily history
-                    crypto_hist_stmt = (
-                        select(CryptoDailyHistoryModel.price_close)
-                        .where(
-                            CryptoDailyHistoryModel.symbol == sym,
-                            CryptoDailyHistoryModel.price_close > 0,
-                        )
-                        .order_by(CryptoDailyHistoryModel.date.desc())
-                        .limit(100)
-                    )
-                    hist = (await session.execute(crypto_hist_stmt)).fetchall()
-                    closes = list(reversed([row[0] for row in hist if row[0]]))
+                    # Multi-timeframe via the one batched, per-symbol history
+                    # query above; reverse newest-first rows into chronology.
+                    closes = list(reversed(crypto_hist_by_sym.get(sym, [])))
 
                     # If no history, generate basic signal from current data only
                     if not closes:
@@ -1160,76 +1543,89 @@ class MultiMarketSignalEngine:
                         ))
                         continue
 
-                    for tf_name, tf_days in self.TIMEFRAMES.items():
-                        if len(closes) < tf_days + 1:
-                            continue
-
-                        momentum = _momentum_score(closes, tf_days)
-                        rsi = _compute_rsi(closes, 14)
-                        if rsi is None:
-                            rsi = 50  # not "or 50": RSI=0 (extreme oversold) is valid
-                        trend = _trend_direction(closes)
-
-                        buy_score = 0.0
-                        reasons = []
-
-                        if momentum > 0.55:
-                            buy_score += 0.3
-                            reasons.append(f"مومنتوم {tf_name} مثبت")
-                        elif momentum < 0.45:
-                            buy_score -= 0.3
-                            reasons.append(f"مومنتوم {tf_name} منفی")
-
-                        if rsi < 30:
-                            buy_score += 0.3
-                            reasons.append(f"RSI اشباع فروش ({rsi:.0f})")
-                        elif rsi > 70:
-                            buy_score -= 0.3
-                            reasons.append(f"RSI اشباع خرید ({rsi:.0f})")
-
-                        if trend == "up":
-                            buy_score += 0.15
-                            reasons.append("روند صعودی")
-                        elif trend == "down":
-                            buy_score -= 0.15
-                            reasons.append("روند نزولی")
-
-                        if vol24h and mcap and mcap > 0:
-                            vol_ratio = vol24h / mcap
-                            if vol_ratio > 0.05:
-                                buy_score += 0.1
-                                reasons.append("حجم بالا نسبت به ارزش بازار")
-
-                        # Require ≥2 confirming signals (threshold 0.35)
-                        direction = "buy" if buy_score > 0.35 else "sell" if buy_score < -0.35 else "hold"
-                        strength = min(1.0, max(0.0, abs(buy_score)))
-                        score = 50 + buy_score * 50
-
-                        sl = price - atr_est * 1.5
-                        t1 = price + atr_est * 2
-                        t2 = price + atr_est * 3.5
-                        rr = abs(t1 - price) / max(abs(price - sl), 1)
-
-                        signals.append(MarketSignal(
-                            symbol=sym, name=name or sym, market="crypto",
-                            direction=direction, timeframe=tf_name,
-                            entry_zone=f"${price:,.2f} (تومان: {_fmt_price(price_toman or 0)})",
-                            stop_loss=f"${sl:,.2f} (کاهش {abs(price - sl) / price * 100:.1f}٪)",
-                            targets=f"هدف اول: ${t1:,.2f} | هدف دوم: ${t2:,.2f}",
-                            risk_reward=f"۱ به {rr:.1f}",
-                            position_sizing="حداکثر ۲٪ سرمایه",
-                            reason=" | ".join(reasons[:2]) if reasons else f"رتبه #{rank}",
-                            price=price, change_pct=chg_pct or 0,
-                            score=max(0, min(100, score)),
-                            strength=strength, confidence=0.3 + strength * 0.3,
-                            source="crypto_analysis",
-                            created_at=utc_now_naive().isoformat(),
-                        ))
+                    signals.extend(await self._compute_in_worker(
+                        self._crypto_tf_signals,
+                        sym, name, price, price_toman, chg_pct, rank, atr_est,
+                        vol24h, mcap, closes,
+                    ))
 
         except Exception as e:
             logger.warning("Crypto signal generation failed: %s", e, exc_info=True)
 
         return signals
+
+    def _crypto_tf_signals(self, sym: str, name: str | None, price: float,
+                           price_toman: float | None, chg_pct: float | None, rank: int,
+                           atr_est: float, vol24h: float | None, mcap: float | None,
+                           closes: list[float]) -> list[MarketSignal]:
+        """Multi-timeframe crypto scoring for one symbol — pure CPU, runs in a worker thread."""
+        out: list[MarketSignal] = []
+        for tf_name, tf_days in self.TIMEFRAMES.items():
+            if len(closes) < tf_days + 1:
+                continue
+
+            momentum = _momentum_score(closes, tf_days)
+            rsi = _compute_rsi(closes, 14)
+            if rsi is None:
+                rsi = 50  # not "or 50": RSI=0 (extreme oversold) is valid
+            trend = _trend_direction(closes)
+
+            buy_score = 0.0
+            reasons: list[str] = []
+
+            if momentum > 0.55:
+                buy_score += 0.3
+                reasons.append(f"مومنتوم {tf_name} مثبت")
+            elif momentum < 0.45:
+                buy_score -= 0.3
+                reasons.append(f"مومنتوم {tf_name} منفی")
+
+            if rsi < 30:
+                buy_score += 0.3
+                reasons.append(f"RSI اشباع فروش ({rsi:.0f})")
+            elif rsi > 70:
+                buy_score -= 0.3
+                reasons.append(f"RSI اشباع خرید ({rsi:.0f})")
+
+            if trend == "up":
+                buy_score += 0.15
+                reasons.append("روند صعودی")
+            elif trend == "down":
+                buy_score -= 0.15
+                reasons.append("روند نزولی")
+
+            if vol24h and mcap and mcap > 0:
+                vol_ratio = vol24h / mcap
+                if vol_ratio > 0.05:
+                    buy_score += 0.1
+                    reasons.append("حجم بالا نسبت به ارزش بازار")
+
+            # Require ≥2 confirming signals (threshold 0.35)
+            direction = "buy" if buy_score > 0.35 else "sell" if buy_score < -0.35 else "hold"
+            strength = min(1.0, max(0.0, abs(buy_score)))
+            score = 50 + buy_score * 50
+
+            sl = price - atr_est * 1.5
+            t1 = price + atr_est * 2
+            t2 = price + atr_est * 3.5
+            rr = abs(t1 - price) / max(abs(price - sl), 1)
+
+            out.append(MarketSignal(
+                symbol=sym, name=name or sym, market="crypto",
+                direction=direction, timeframe=tf_name,
+                entry_zone=f"${price:,.2f} (تومان: {_fmt_price(price_toman or 0)})",
+                stop_loss=f"${sl:,.2f} (کاهش {abs(price - sl) / price * 100:.1f}٪)",
+                targets=f"هدف اول: ${t1:,.2f} | هدف دوم: ${t2:,.2f}",
+                risk_reward=f"۱ به {rr:.1f}",
+                position_sizing="حداکثر ۲٪ سرمایه",
+                reason=" | ".join(reasons[:2]) if reasons else f"رتبه #{rank}",
+                price=price, change_pct=chg_pct or 0,
+                score=max(0, min(100, score)),
+                strength=strength, confidence=0.3 + strength * 0.3,
+                source="crypto_analysis",
+                created_at=utc_now_naive().isoformat(),
+            ))
+        return out
 
     # ── Options ─────────────────────────────────────────────────────────────
 
@@ -1311,7 +1707,11 @@ class MultiMarketSignalEngine:
                         _pain = sum(max(_test_p - (c[2] or 0), 0.0) * (c[5] or 0) for c in calls)
                         _pain += sum(max((p[2] or 0) - _test_p, 0.0) * (p[5] or 0) for p in puts)
                         payout_by_strike[_test_p] = _pain
-                    max_pain = min(payout_by_strike, key=payout_by_strike.get) if payout_by_strike else und_price
+                    max_pain = (
+                        min(payout_by_strike, key=lambda strike: payout_by_strike[strike])
+                        if payout_by_strike
+                        else und_price
+                    )
 
                     # Signal logic
                     reasons = []
@@ -1400,8 +1800,8 @@ class MultiMarketSignalEngine:
                 return signals
 
             async with _db.async_session_factory() as session:
-                comm_stmt = (
-                    select(
+                comm_stmt = _latest_per_key_select(
+                    columns=(
                         CommodityPriceModel.symbol,
                         CommodityPriceModel.name,
                         CommodityPriceModel.price,
@@ -1409,9 +1809,18 @@ class MultiMarketSignalEngine:
                         CommodityPriceModel.change_percent,
                         CommodityPriceModel.unit,
                         CommodityPriceModel.category,
-                    )
-                    .where(CommodityPriceModel.price > 0)
-                    .order_by(func.abs(CommodityPriceModel.change_percent).desc())
+                    ),
+                    key_column=CommodityPriceModel.symbol,
+                    order_columns=(
+                        CommodityPriceModel.time_unix.desc().nulls_last(),
+                        CommodityPriceModel.fetched_at.desc().nulls_last(),
+                        CommodityPriceModel.id.desc(),
+                    ),
+                    predicate=CommodityPriceModel.price > 0,
+                    latest_id_column=CommodityPriceModel.id,
+                )
+                comm_stmt = comm_stmt.order_by(
+                    func.abs(comm_stmt.selected_columns.change_percent).desc().nulls_last()
                 )
                 commodities = (await session.execute(comm_stmt)).fetchall()
 
@@ -1469,8 +1878,8 @@ class MultiMarketSignalEngine:
 
             async with _db.async_session_factory() as session:
                 # IME Futures
-                ime_stmt = (
-                    select(
+                ime_stmt = _latest_per_key_select(
+                    columns=(
                         ImeFutureModel.contract_code,
                         ImeFutureModel.contract_description,
                         ImeFutureModel.price_last,
@@ -1480,18 +1889,23 @@ class MultiMarketSignalEngine:
                         ImeFutureModel.days_remaining,
                         ImeFutureModel.contract_size,
                         ImeFutureModel.contract_size_unit,
-                    )
-                    .where(
-                        ImeFutureModel.price_last > 0,
-                        ImeFutureModel.trade_volume > 0,
-                    )
-                    .order_by(ImeFutureModel.trade_value.desc())
-                    .limit(30)
+                        ImeFutureModel.trade_value,
+                    ),
+                    key_column=ImeFutureModel.contract_code,
+                    order_columns=(ImeFutureModel.created_at.desc(), ImeFutureModel.id.desc()),
+                    predicate=(
+                        (ImeFutureModel.price_last > 0)
+                        & (ImeFutureModel.trade_volume > 0)
+                    ),
+                    latest_id_column=ImeFutureModel.id,
                 )
+                ime_stmt = ime_stmt.order_by(
+                    ime_stmt.selected_columns.trade_value.desc().nulls_last()
+                ).limit(30)
                 futures = (await session.execute(ime_stmt)).fetchall()
 
                 for f in futures:
-                    code, desc, price, prev, vol, oi, days, size, unit = f
+                    code, desc, price, prev, vol, oi, days, size, unit, _trade_value = f
                     if not price or not prev or prev <= 0:
                         continue
 

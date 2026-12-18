@@ -29,21 +29,39 @@ from jobs.definitions.gold_macro_jobs import (
     GoldTokenizedGoldSyncJob,
 )
 from jobs.definitions.gold_options_jobs import GoldOptionIvSnapshotJob
-from jobs.definitions.monitoring_snapshot_job import MonitoringSnapshotJob
-from jobs.definitions.options_normalize_job import OptionsNormalizeJob
-from jobs.definitions.housekeeping_jobs import CacheWarmupJob, DataRetentionJob, DatabaseRetentionJob, DeadQueueMonitorJob, HealthCheckJob
+from jobs.definitions.housekeeping_jobs import (
+    CacheWarmupJob,
+    DatabaseRetentionJob,
+    DataRetentionJob,
+    DeadQueueMonitorJob,
+    HealthCheckJob,
+)
 from jobs.definitions.macro_jobs import GoldPriceJob, MacroDataJob, MetalsPriceJob
 from jobs.definitions.market_data_jobs import HistoricalDataJob, QuoteIngestionJob, RealtimeQuoteJob
-from jobs.definitions.ml_jobs import BatchInferenceJob, MlArtifactLifecycleJob, ModelEvaluationJob, ModelTrainingJob
+from jobs.definitions.ml_jobs import (
+    BatchInferenceJob,
+    MlArtifactLifecycleJob,
+    ModelDriftObservationJob,
+    ModelEvaluationJob,
+    ModelTrainingJob,
+)
+from jobs.definitions.monitoring_snapshot_job import MonitoringSnapshotJob
 from jobs.definitions.news_jobs import NewsIngestionJob, NewsReadPathHalterJob, NewsSentimentJob, NewsSourceHealthJob
+from jobs.definitions.options_normalize_job import OptionsNormalizeJob
 from jobs.definitions.paper_trading_job import PaperTradingJob
+from jobs.definitions.post_market_backup_job import PostMarketBackupJob
+from jobs.definitions.post_market_integrity_job import PostMarketIntegrityJob
+from jobs.definitions.product_signal_outcome_job import ProductSignalOutcomeJob
 from jobs.definitions.recommendation_jobs import RecommendationEvaluationJob, RecommendationGenerationJob
 from jobs.definitions.reference_jobs import AliasResolutionJob, InstrumentSyncJob
 from jobs.definitions.screener_jobs import Screener110RunCycleJob
+from jobs.definitions.signal_insights_jobs import SignalInsightsBacktestJob, SignalInsightsWalkForwardJob
 from jobs.definitions.signal_jobs import SignalEvaluationJob, SignalGenerationJob
 from jobs.definitions.sync_jobs import (
+    SyncAlertedSymbolsJob,
     SyncCodalJob,
     SyncInstrumentsJob,
+    SyncNavAlertedFundsJob,
     SyncNavAllJob,
     SyncQuotesJob,
     SyncSnapshotsToQuotesJob,
@@ -89,11 +107,16 @@ __all__ = [
     "InstrumentSyncJob",
     "AliasResolutionJob",
     "Screener110RunCycleJob",
+    "ModelDriftObservationJob",
     "SignalGenerationJob",
     "SignalEvaluationJob",
+    "SignalInsightsBacktestJob",
+    "SignalInsightsWalkForwardJob",
     "SyncCodalJob",
     "SyncInstrumentsJob",
+    "SyncAlertedSymbolsJob",
     "SyncNavAllJob",
+    "SyncNavAlertedFundsJob",
     "SyncQuotesJob",
     "SyncSnapshotsToQuotesJob",
     "RecommendationGenerationJob",
@@ -122,4 +145,7 @@ __all__ = [
     "CacheWarmupJob",
     "HealthCheckJob",
     "MonitoringSnapshotJob",
+    "PostMarketIntegrityJob",
+    "PostMarketBackupJob",
+    "ProductSignalOutcomeJob",
 ]

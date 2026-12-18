@@ -17,6 +17,9 @@ _SECURE_KWARGS = {
     "otlp_endpoint": "http://collector:4317",
     "cors_origins": ["https://example.com"],
     "database_url": "postgresql+asyncpg://user:pw@db:5432/market",
+    # Do not inherit the repository's local private-first .env setting in a
+    # production-safety test; the private-mode rejection is tested separately.
+    "private_mode": False,
 }
 
 
@@ -29,6 +32,13 @@ def test_production_rejects_auth_disabled() -> None:
     with pytest.raises(RuntimeError) as excinfo:
         settings.validate_production()
     assert "AUTH_DISABLED" in str(excinfo.value)
+
+
+def test_production_rejects_private_mode() -> None:
+    settings = _settings(environment="staging", private_mode=True)
+    with pytest.raises(RuntimeError) as excinfo:
+        settings.validate_production()
+    assert "PRIVATE_MODE" in str(excinfo.value)
 
 
 def test_production_rejects_default_secret() -> None:

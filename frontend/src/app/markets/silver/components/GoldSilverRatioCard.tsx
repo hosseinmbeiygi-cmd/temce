@@ -4,12 +4,6 @@ import { useMemo } from "react";
 import { Coins, TrendingUp, Activity, Calculator } from "lucide-react";
 import { fa } from "./helpers";
 
-interface PreciousItem {
-  symbol?: string;
-  name?: string;
-  price?: number;
-}
-
 interface RatioState {
   gold: number | null;
   silver: number | null;

@@ -18,6 +18,7 @@ class SignalAccuracyModel(TimestampMixin, Base):
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
     signal_id: Mapped[str | None] = mapped_column(String(50), index=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbol: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
     market: Mapped[str] = mapped_column(String(30), nullable=False, index=True)  # stock / gold / currency / crypto / option / commodity / ime
     source: Mapped[str] = mapped_column(String(100), index=True)  # rule_based / ml_model_name / ensemble

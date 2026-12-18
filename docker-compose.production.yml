@@ -1,5 +1,24 @@
+# Standalone release stack. Do not merge with the development compose file:
+# Compose merges port lists and retains development-only services and volumes.
+x-runtime-dependencies: &runtime-dependencies
+  postgres:
+    condition: service_healthy
+  redis:
+    condition: service_healthy
+
+x-runtime-connections: &runtime-connections
+  # Percent-encode credentials in URLs. Use postgres:5432 and redis:6379;
+  # validate the two endpoints and the existing volume identity before rollout.
+  DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must target the production postgres service}
+  REDIS_URL: ${REDIS_URL:?REDIS_URL must target the authenticated production redis service}
+  BRSAPI_BUDGET_BACKEND: redis
+  # Currency positions validate the same platform JWTs as the main API.
+  SECRET_KEY: ${SECRET_KEY:?Set the existing shared platform JWT signing key}
+  JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+
 x-app-prod: &app-prod
   env_file: .env.production
+  depends_on: *runtime-dependencies
   restart: always
   networks:
     - internal
@@ -17,9 +36,12 @@ x-app-prod: &app-prod
   # explicit mapping also lets Swarm-only env injection override it:
   #   docker stack deploy ... (env comes from env_file above)
   environment:
+    <<: *runtime-connections
     # CFG-01: must be set so validate_production() fires its 7 security gates
     # and settings.is_production=True enables fail-closed guards throughout.
     ENV: production
+    PRIVATE_MODE: "false"
+    AUTH_DISABLED: "false"
     SENTRY_DSN: ${SENTRY_DSN:-}
     SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0.1}
     GOLD_API_TOKEN_SALT: ${GOLD_API_TOKEN_SALT:?GOLD_API_TOKEN_SALT must be set}
@@ -32,8 +54,8 @@ x-app-prod: &app-prod
     # 29+ jobs, multiplying every trigger by (replica_count + 1).
     DISABLE_SCHEDULER_IN_API: "1"
     # JOB-01: queue must be enabled in production so the 2 worker replicas
-    # actually process jobs via BRPOP and all queue guarantees (dedup, retry,
-    # dead-letter, semaphore) are active.  JOB_QUEUE_TOKEN is required via
+    # process the same Redis job queue with its dedup and retry guarantees,
+    # including dead-letter handling. JOB_QUEUE_TOKEN is required via
     # validate_production() gate added alongside this fix.
     JOB_QUEUE_ENABLED: "true"
     JOB_QUEUE_TOKEN: ${JOB_QUEUE_TOKEN:?JOB_QUEUE_TOKEN must be set for production queue auth}
@@ -53,7 +75,8 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     deploy:
-      replicas: 2
+      # Compose cannot assign the same fixed host port to two replicas.
+      replicas: 1
       resources:
         limits:
           cpus: "1.0"
@@ -105,9 +128,7 @@ services:
   scheduler:
     <<: *app-prod
     image: ghcr.io/${REPOSITORY:-iran-market-platform}/scheduler:${VERSION:-latest}
-    # Note: depends_on intentionally omitted — this file is used with
-    # 'docker stack deploy' (Swarm) which ignores depends_on.
-    # Startup ordering handled by application-level retry logic.
+    # The standalone release uses shared PostgreSQL and Redis health gates.
     deploy:
       resources:
         limits:
@@ -117,6 +138,14 @@ services:
   redis:
     image: redis:7.2-alpine
     restart: always
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD must be set}"]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --raw ping | grep -qx PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     networks:
       - internal
     volumes:
@@ -135,7 +164,7 @@ services:
     environment:
       POSTGRES_DB: market
       POSTGRES_USER: market
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./backups:/backups
@@ -148,12 +177,52 @@ services:
           cpus: "0.5"
           memory: "512M"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U market"]
+      test: ["CMD-SHELL", "pg_isready -U market -d market"]
       interval: 10s
       timeout: 5s
       retries: 5
 
   # ── Reverse proxy / TLS termination ──────────────────────────────
+  ingestion:
+    image: ghcr.io/${REPOSITORY:-iran-market-platform}/ingestion:${VERSION:-latest}
+    restart: always
+    depends_on: *runtime-dependencies
+    networks:
+      - internal
+    environment:
+      ENV: production
+      # asyncpg expects a bare postgresql:// DSN, not SQLAlchemy's scheme.
+      INGESTION_DB_DSN: ${INGESTION_DB_DSN:?Set a bare postgresql DSN for production ingestion}
+      BRSAPI_BUDGET_BACKEND: redis
+      REDIS_URL: ${REDIS_URL:?REDIS_URL must target the authenticated production redis service}
+      INGESTION_REDIS_URL: ${REDIS_URL:?REDIS_URL must target the authenticated production redis service}
+      INGESTION_LAKE_ENDPOINT: ${INGESTION_LAKE_ENDPOINT:?Set the production S3-compatible lake endpoint}
+      INGESTION_LAKE_ACCESS_KEY: ${INGESTION_LAKE_ACCESS_KEY:?Set a non-default credential for the production lake}
+      INGESTION_LAKE_SECRET_KEY: ${INGESTION_LAKE_SECRET_KEY:?Set a non-default credential for the production lake}
+      BRSAPI_ENABLED: ${BRSAPI_ENABLED:-false}
+      BRSAPI_API_KEY: ${BRSAPI_API_KEY:-}
+      BRSAPI_BASE_URL: ${BRSAPI_BASE_URL:-https://api.brsapi.ir}
+      BRSAPI_GLOBAL_DAILY_LIMIT: ${BRSAPI_GLOBAL_DAILY_LIMIT:-5000}
+      BRSAPI_GLOBAL_5MIN_LIMIT: ${BRSAPI_GLOBAL_5MIN_LIMIT:-1000}
+      BRSAPI_VERIFY_SSL: ${BRSAPI_VERIFY_SSL:-true}
+
+  currency:
+    image: ghcr.io/${REPOSITORY:-iran-market-platform}/currency:${VERSION:-latest}
+    restart: always
+    depends_on: *runtime-dependencies
+    networks:
+      - internal
+    environment:
+      <<: *runtime-connections
+      ENV: production
+      CURRENCY_USE_LIVE: ${CURRENCY_USE_LIVE:-true}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/api/v1/currency/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
   nginx:
     image: nginx:1.27-alpine
     restart: always
@@ -165,7 +234,12 @@ services:
       - ./deploy/nginx/certs:/etc/nginx/certs:ro
       - ./deploy/nginx/logs:/var/log/nginx
     depends_on:
-      - api
+      api:
+        condition: service_healthy
+      frontend:
+        condition: service_started
+      currency:
+        condition: service_healthy
     networks:
       - internal
     deploy:
@@ -181,6 +255,11 @@ services:
 
   frontend:
     image: ghcr.io/${REPOSITORY:-iran-market-platform}/frontend:${VERSION:-latest}
+    depends_on:
+      api:
+        condition: service_healthy
+      currency:
+        condition: service_healthy
     build:
       context: .
       dockerfile: Dockerfile.frontend
@@ -197,6 +276,8 @@ services:
       # them into the client bundle at `npm run build`.  Set them in `build.args`
       # above, not here.  The runtime var is intentionally removed to prevent the
       # false impression that it configures the deployed frontend.
+      API_URL: http://api:8000
+      CURRENCY_API_URL: http://currency:8002
       # Server-side Sentry (instrumentation.ts). Browser-side vars must be
       # inlined at build time (build args) — see frontend/.env.sentry.example.
       SENTRY_DSN: ${SENTRY_DSN:-}
@@ -212,6 +293,9 @@ services:
 networks:
   internal:
     driver: overlay
+    # The release command runs Compose on the Swarm-enabled production host.
+    # Existing overlays must already be attachable; do not silently replace them.
+    attachable: true
   observability:
     external: true
 

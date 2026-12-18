@@ -16,7 +16,7 @@ from typing import Any
 
 from fastapi import APIRouter, Body, Depends, Query
 
-from apps.api.dependencies import get_db_session, get_optional_user
+from apps.api.dependencies import get_current_user, get_db_session, get_tenant_context, require_roles
 from core.logging import get_logger
 from core.result import PaginatedResult
 from schemas.common.responses import ApiResponse
@@ -25,20 +25,21 @@ from services.paper_trading_service import PaperTradingService
 logger = get_logger(__name__)
 
 router = APIRouter()
+_require_admin = require_roles("admin")
 
 
-def _svc(session=Depends(get_db_session)) -> PaperTradingService:
-    return PaperTradingService(session=session)
+def _svc(session=Depends(get_db_session), context=Depends(get_tenant_context)) -> PaperTradingService:
+    return PaperTradingService(session=session, tenant_id=context.tenant_id)
 
 
-def _user_id(user: dict | None) -> str | None:
-    """JWT ``sub`` (the user id) or None for anonymous callers."""
-    return str(user.get("sub")) if user and user.get("sub") else None
+def _user_id(user: dict) -> str:
+    """Return the authenticated JWT subject used for owner scoping."""
+    return str(user["sub"])
 
 
 @router.get("/dashboard", summary="داشبورد سود/زیان صندوق آزمایشی")
 async def get_dashboard(
-    user: dict | None = Depends(get_optional_user),
+    user: dict = Depends(get_current_user),
     svc: PaperTradingService = Depends(_svc),
 ) -> ApiResponse[dict[str, Any]]:
     try:
@@ -51,10 +52,14 @@ async def get_dashboard(
 @router.get("/equity", summary="منحنی سرمایه روزانه")
 async def get_equity(
     limit: int = Query(90, ge=1, le=365),
+    user: dict = Depends(get_current_user),
     svc: PaperTradingService = Depends(_svc),
 ) -> ApiResponse[list[dict[str, Any]]]:
     try:
-        return ApiResponse(success=True, data=await svc.get_equity_history(limit=limit))
+        return ApiResponse(
+            success=True,
+            data=await svc.get_equity_history(limit=limit, user_id=_user_id(user)),
+        )
     except Exception:
         logger.exception("Paper equity failed")
         return ApiResponse(success=False, data=[], error={"message": "Internal error"})
@@ -66,7 +71,7 @@ async def list_trades(
     symbol: str | None = Query(None),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
-    user: dict | None = Depends(get_optional_user),
+    user: dict = Depends(get_current_user),
     svc: PaperTradingService = Depends(_svc),
 ) -> ApiResponse[PaginatedResult[dict[str, Any]]]:
     try:
@@ -84,7 +89,7 @@ async def list_trades(
 @router.post("/trades", summary="باز کردن معامله از سیگنال ذخیره‌شده")
 async def open_trade(
     body: dict[str, Any] = Body(...),
-    user: dict | None = Depends(get_optional_user),
+    user: dict = Depends(get_current_user),
     svc: PaperTradingService = Depends(_svc),
 ) -> ApiResponse[dict[str, Any]]:
     try:
@@ -110,7 +115,7 @@ async def open_trade(
 async def close_trade(
     trade_id: str,
     body: dict[str, Any] | None = Body(default=None),
-    user: dict | None = Depends(get_optional_user),
+    user: dict = Depends(get_current_user),
     svc: PaperTradingService = Depends(_svc),
 ) -> ApiResponse[dict[str, Any]]:
     body = body or {}
@@ -133,7 +138,10 @@ async def close_trade(
 
 
 @router.post("/auto-close", summary="بستن خودکار معاملات سررسیدشده")
-async def auto_close(svc: PaperTradingService = Depends(_svc)) -> ApiResponse[dict[str, Any]]:
+async def auto_close(
+    _: dict = Depends(_require_admin),
+    svc: PaperTradingService = Depends(_svc),
+) -> ApiResponse[dict[str, Any]]:
     try:
         result = await svc.auto_close_due_trades()
         return ApiResponse(success=True, data={"closed": result.value})
@@ -149,11 +157,17 @@ async def list_signals(
     symbol: str | None = Query(None),
     market: str | None = Query(None),
     direction: str | None = Query(None),
+    user: dict = Depends(get_current_user),
     svc: PaperTradingService = Depends(_svc),
 ) -> ApiResponse[PaginatedResult[dict[str, Any]]]:
     try:
         result = await svc.list_snapshots(
-            page=page, page_size=page_size, symbol=symbol, market=market, direction=direction
+            page=page,
+            page_size=page_size,
+            symbol=symbol,
+            market=market,
+            direction=direction,
+            user_id=_user_id(user),
         )
         return ApiResponse(success=result.success, data=result.value)
     except Exception:

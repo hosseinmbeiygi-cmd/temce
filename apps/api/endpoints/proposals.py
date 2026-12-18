@@ -13,7 +13,13 @@ from typing import Any
 
 from fastapi import APIRouter, Body, Depends, Query
 
-from apps.api.dependencies import get_current_user, get_db_session
+from apps.api.dependencies import (
+    current_user_id,
+    get_current_user,
+    get_db_session,
+    get_tenant_context,
+    owned_scope,
+)
 from core.logging import get_logger
 from core.result import PaginatedResult
 from schemas.common.responses import ApiResponse
@@ -23,8 +29,11 @@ logger = get_logger(__name__)
 router = APIRouter()
 
 
-def _svc(session=Depends(get_db_session)) -> ProposalService:
-    return ProposalService(session=session)
+def _svc(
+    session=Depends(get_db_session),
+    context=Depends(get_tenant_context),
+) -> ProposalService:
+    return ProposalService(session=session, tenant_id=context.tenant_id)
 
 
 def _user(dep=Depends(get_current_user)) -> dict[str, Any]:
@@ -36,10 +45,11 @@ async def create_proposal(
     body: dict[str, Any] = Body(...),
     svc: ProposalService = Depends(_svc),
     user: dict[str, Any] = Depends(_user),
+    _context=Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
     try:
         result = await svc.create_proposal(
-            user_id=user.get("id", "anonymous"),
+            user_id=current_user_id(user),
             strategy_name=body.get("strategy_name", "Untitled"),
             legs=body.get("legs"),
             price=body.get("price"),
@@ -59,14 +69,20 @@ async def create_proposal(
 
 @router.get("", summary="لیست پیشنهادها")
 async def list_proposals(
-    status: str = Query("pending", regex="^(pending|approved|rejected|expired)$"),
+    status: str = Query("pending", pattern="^(pending|approved|rejected|expired)$"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     svc: ProposalService = Depends(_svc),
     user: dict[str, Any] = Depends(_user),
+    _context=Depends(get_tenant_context),
 ) -> ApiResponse[PaginatedResult[dict[str, Any]]]:
     try:
-        result = await svc.list_proposals(status=status, page=page, page_size=page_size)
+        result = await svc.list_proposals(
+            status=status,
+            page=page,
+            page_size=page_size,
+            owner_id=owned_scope(user),
+        )
         return ApiResponse(success=True, data=result)
     except Exception as exc:
         logger.exception("Proposal listing failed")
@@ -78,12 +94,14 @@ async def approve_proposal(
     proposal_id: str,
     svc: ProposalService = Depends(_svc),
     user: dict[str, Any] = Depends(_user),
+    _context=Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
     try:
         result = await svc.approve_proposal(
             proposal_id=proposal_id,
-            approver_id=user.get("id", "unknown"),
+            approver_id=current_user_id(user),
             calc_version="v1",
+            owner_id=owned_scope(user),
         )
         return ApiResponse(success=True, data=result)
     except Exception as exc:
@@ -97,12 +115,14 @@ async def reject_proposal(
     body: dict[str, Any] = Body(...),
     svc: ProposalService = Depends(_svc),
     user: dict[str, Any] = Depends(_user),
+    _context=Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
     try:
         result = await svc.reject_proposal(
             proposal_id=proposal_id,
-            rejector_id=user.get("id", "unknown"),
+            rejector_id=current_user_id(user),
             reason=body.get("reason", "No reason given"),
+            owner_id=owned_scope(user),
         )
         return ApiResponse(success=True, data=result)
     except Exception as exc:

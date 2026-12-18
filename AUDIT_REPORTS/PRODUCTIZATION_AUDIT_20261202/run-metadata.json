@@ -1,0 +1,31 @@
+{
+  "audit": "TEMCE productization and security read-only audit",
+  "started_at_client": "2026-12-02T00:00:00+03:30",
+  "source_ref": "d19e4b10",
+  "branch": "main",
+  "working_tree": "dirty",
+  "profile": "standard",
+  "execution_policy": "source-read-only; no target tests or services executed",
+  "scope": [
+    "apps",
+    "core",
+    "domain",
+    "services",
+    "models",
+    "repositories",
+    "ingestion",
+    "brsapi",
+    "backtesting",
+    "ml",
+    "jobs",
+    "integrations",
+    "migrations",
+    "frontend/src",
+    "tests",
+    "compose and Docker files",
+    "DE-03-market-status.patch"
+  ],
+  "status": "incomplete",
+  "status_reason": "Static evidence is complete for the scoped architecture pass; runtime, fault-injection, dependency-install, and fresh test proof were intentionally not run.",
+  "artifacts_written": "Only this audit-report directory was added; source code and DE-03 were not changed."
+}

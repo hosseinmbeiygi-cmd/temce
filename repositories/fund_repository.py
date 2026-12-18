@@ -10,6 +10,7 @@ Follows the same pattern as InstrumentRepository.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -226,7 +227,7 @@ class _FundDbRepo(DbRepository[Fund, FundModel]):
             symbol=orm.symbol,
             isin=orm.isin or "",
             fund_type=orm.fund_type or "",
-            nav=orm.nav or 0.0,
+            nav=orm.nav,
             total_units=orm.shares_count or 0,
             status="active",
             extra={
@@ -248,6 +249,9 @@ class _FundDbRepo(DbRepository[Fund, FundModel]):
                 "sell_legal_volume": orm.sell_legal_volume,
                 "time": orm.time or "",
                 "data_source": orm.data_source or "tsetmc",
+                "snapshot_date": orm.snapshot_date or (
+                    orm.gregorian_date.isoformat() if orm.gregorian_date else None
+                ),
                 "nav_basis": _stored_nav_basis(orm.extra),
             },
             created_at=orm.created_at,
@@ -263,6 +267,10 @@ class _FundDbRepo(DbRepository[Fund, FundModel]):
             isin=domain.isin or None,
             fund_type=domain.fund_type or None,
             nav=domain.nav,
+            # Rotation order for the fund sync is "oldest update first"; without
+            # stamping it here the upsert never advances and the same funds are
+            # refreshed every cycle.
+            updated_at=datetime.now(UTC).replace(tzinfo=None),
             nav_change=extra.get("nav_change"),
             nav_change_pct=extra.get("nav_change_pct"),
             price_last=extra.get("price_last"),

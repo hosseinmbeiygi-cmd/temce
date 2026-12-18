@@ -43,6 +43,7 @@ interface MoneyFlowItem {
   name: string;
   symbol?: string;
   value: number;
+  price?: number | null;
 }
 
 interface MarketWatchData {
@@ -100,7 +101,6 @@ function FlowList({ title, items, color }: {
   items: MoneyFlowItem[];
   color: "emerald" | "rose";
 }) {
-  const bg = color === "emerald" ? "bg-accent-emerald/10" : "bg-accent-rose/10";
   const text = color === "emerald" ? "text-accent-emerald" : "text-accent-rose";
   return (
     <div className="bg-surface-800/50 rounded-xl p-4 border border-surface-700/50">
@@ -117,8 +117,13 @@ function FlowList({ title, items, color }: {
               <span className={`font-mono font-bold ${text}`}>
                 {item.value.toLocaleString("en-US")}
               </span>
-              {(item.symbol || item.name) && (
-                <AddAlertButton compact symbol={item.symbol || item.name || ""} market="stock" />
+              {(item.symbol || item.name) && item.price != null && item.price > 0 && (
+                <AddAlertButton
+                  compact
+                  symbol={item.symbol || item.name || ""}
+                  market="stock"
+                  entry={item.price}
+                />
               )}
             </div>
           ))

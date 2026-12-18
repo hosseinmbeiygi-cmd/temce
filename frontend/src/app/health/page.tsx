@@ -5,34 +5,9 @@ import { useQuery } from "@tanstack/react-query";
 import AppLayout from "@/components/layout/AppLayout";
 import Skeleton from "@/components/Skeleton";
 import { apiGet } from "@/lib/api";
+import { normalizeHealthData, type FullHealthPayload } from "@/lib/health";
 
 // ── Types ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-
-interface ServiceCheck {
-  status: string;
-  latency_ms: number;
-  detail: string;
-  total_gb?: number;
-  used_gb?: number;
-  free_gb?: number;
-  used_pct?: number;
-}
-
-interface HealthData {
-  status: string;
-  timestamp: string;
-  service: string;
-  version: string;
-  checks: Record<string, ServiceCheck>;
-  summary: {
-    total: number;
-    ok: number;
-    degraded: number;
-    down: number;
-    degraded_services: string[];
-    down_services: string[];
-  };
-}
 
 // ── Status helpers ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -87,8 +62,8 @@ export default function HealthPage() {
   const { data, isLoading, isError, refetch, dataUpdatedAt } = useQuery({
     queryKey: ["health"],
     queryFn: async () => {
-      const res = await apiGet<{ success: boolean; data: HealthData }>("/dashboard/health");
-      return res.data;
+      const res = await apiGet<{ success: boolean; data: FullHealthPayload }>("/health/full");
+      return normalizeHealthData(res.data);
     },
     refetchInterval: autoRefresh ? 10_000 : false,
   });

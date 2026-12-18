@@ -39,6 +39,13 @@ async def stock_assistant_query(
     brsapi=Depends(get_brsapi_query_service),
 ) -> ApiResponse[AssistantResponse]:
     try:
+        from services.single_symbol_report import build_single_symbol_report, explicit_analysis_symbol
+
+        symbol = explicit_analysis_symbol(body.message)
+        if symbol:
+            report = await build_single_symbol_report(symbol)
+            return ApiResponse[AssistantResponse](success=True, data=AssistantResponse(**report))
+
         # Priority 1: Unified assistant (includes the 110-column AI reports)
         try:
             from services.unified_assistant_service import UnifiedAssistantService

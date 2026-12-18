@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { apiPost } from "@/lib/api";
 
 interface AddAlertButtonProps {
@@ -35,65 +35,90 @@ export default function AddAlertButton({
   instrumentId = "",
   compact = false,
 }: AddAlertButtonProps) {
-  const [state, setState] = useState<"idle" | "saving" | "done" | "error">("idle");
+  const [state, setState] = useState<"idle" | "saving" | "done" | "partial" | "error">("idle");
+
+  const completedLegs = useRef(new Set<string>());
+  const isSubmitting = useRef(false);
 
   async function handleClick(e: React.MouseEvent) {
     e.stopPropagation();
-    if (state === "saving" || state === "done") return;
+    if (isSubmitting.current || state === "done") return;
+    isSubmitting.current = true;
     setState("saving");
     try {
       if (signalId) {
         await apiPost("/alerts/from-signal", { signal_id: signalId, channels: ["console"] });
       } else {
-        const jobs: Promise<unknown>[] = [];
+        const jobs: { key: string; submit: () => Promise<unknown> }[] = [];
         const base = { symbol, instrument_id: instrumentId, market, timeframe, channels: ["console"] };
+        const legKey = (kind: string, threshold: number) =>
+          JSON.stringify([symbol, instrumentId, market, timeframe, direction, kind, threshold]);
         if (takeProfit && takeProfit > 0) {
-          jobs.push(
-            apiPost("/alerts/", {
+          jobs.push({
+            key: legKey("take-profit", takeProfit),
+            submit: () => apiPost("/alerts/", {
               ...base,
               alert_type: direction === "sell" ? "price_below" : "price_above",
               condition: { field: "price", operator: direction === "sell" ? "lte" : "gte", threshold: takeProfit, cooldown_minutes: 30 },
               description: `هدف ${symbol}`,
-            })
-          );
+            }),
+          });
         }
         if (stopLoss && stopLoss > 0) {
-          jobs.push(
-            apiPost("/alerts/", {
+          jobs.push({
+            key: legKey("stop-loss", stopLoss),
+            submit: () => apiPost("/alerts/", {
               ...base,
               alert_type: direction === "sell" ? "price_above" : "price_below",
               condition: { field: "price", operator: direction === "sell" ? "gte" : "lte", threshold: stopLoss, cooldown_minutes: 30 },
               description: `حد ضرر ${symbol}`,
-            })
-          );
+            }),
+          });
         }
         if (jobs.length === 0) {
           const ref = entry && entry > 0 ? entry : undefined;
           if (ref === undefined) throw new Error("no-level");
-          jobs.push(
-            apiPost("/alerts/", {
+          jobs.push({
+            key: legKey("entry", ref),
+            submit: () => apiPost("/alerts/", {
               ...base,
               alert_type: "price_above",
               condition: { field: "price", operator: "gte", threshold: ref, cooldown_minutes: 30 },
               description: `هشدار قیمت ${symbol}`,
-            })
-          );
+            }),
+          });
         }
-        const results = await Promise.allSettled(jobs);
-        const anyFailed = results.some((r) => r.status === "rejected");
-        const anySucceeded = results.some((r) => r.status === "fulfilled");
-        if (anyFailed && !anySucceeded) throw new Error("all-failed");
-        // partial failure: at least one alert was created — treat as done
+        const pending = jobs.filter(({ key }) => !completedLegs.current.has(key));
+        await Promise.allSettled(pending.map(async ({ key, submit }) => {
+          await submit();
+          completedLegs.current.add(key);
+        }));
+        const completed = jobs.filter(({ key }) => completedLegs.current.has(key)).length;
+        if (!completed) throw new Error("all-failed");
+        if (completed < jobs.length) {
+          setState("partial");
+          return;
+        }
       }
       setState("done");
     } catch {
       setState("error");
-      setTimeout(() => setState("idle"), 2500);
+      setTimeout(() => setState((current) => current === "error" ? "idle" : current), 2500);
+    } finally {
+      isSubmitting.current = false;
     }
   }
 
   const label =
-    state === "done" ? "✓ در هشدارها" : state === "saving" ? "..." : state === "error" ? "خطا! مجدد" : "+ هشدار";
+    state === "done"
+      ? "✓ در هشدارها"
+      : state === "saving"
+        ? "..."
+        : state === "partial"
+          ? "⚠ بخشی ثبت شد"
+          : state === "error"
+            ? "خطا! مجدد"
+            : "+ هشدار";
 
   return (
     <button

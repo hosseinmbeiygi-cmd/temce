@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Float, Index, Integer, String, Text, func
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from models.base import Base
@@ -24,6 +24,13 @@ class TabdealOrderModel(Base):
     __tablename__ = "tabdeal_orders"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str | None] = mapped_column(
+        String(50), ForeignKey("instrument_master.id"), nullable=True, index=True
+    )
+    # Nullable for legacy rows; new writes require an authenticated owner.
+    owner_id: Mapped[str | None] = mapped_column(String(50), index=True)
+    # Nullable for legacy rows whose tenant cannot be inferred safely.
+    tenant_id: Mapped[str | None] = mapped_column(String(50), index=True)
     order_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
     client_order_id: Mapped[str | None] = mapped_column(String(100))
     symbol: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
@@ -49,6 +56,7 @@ class TabdealOrderModel(Base):
     __table_args__ = (
         Index("idx_tabdeal_order_symbol_status", "symbol", "status"),
         Index("idx_tabdeal_order_time", "transact_time"),
+        Index("idx_tabdeal_order_owner_order", "owner_id", "order_id", "is_spot"),
     )
 
 
@@ -60,6 +68,11 @@ class TabdealTradeModel(Base):
     __tablename__ = "tabdeal_trades"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str | None] = mapped_column(
+        String(50), ForeignKey("instrument_master.id"), nullable=True, index=True
+    )
+    owner_id: Mapped[str | None] = mapped_column(String(50), index=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(50), index=True)
     trade_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
     order_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
     symbol: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
@@ -78,6 +91,7 @@ class TabdealTradeModel(Base):
 
     __table_args__ = (
         Index("idx_tabdeal_trade_symbol_time", "symbol", "trade_time"),
+        Index("idx_tabdeal_trade_owner_trade", "owner_id", "trade_id", "is_spot"),
     )
 
 
@@ -89,6 +103,8 @@ class TabdealAccountModel(Base):
     __tablename__ = "tabdeal_accounts"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    owner_id: Mapped[str | None] = mapped_column(String(50), index=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(50), index=True)
     account_type: Mapped[str | None] = mapped_column(String(20))
     can_trade: Mapped[bool | None] = mapped_column(Boolean)
     can_withdraw: Mapped[bool | None] = mapped_column(Boolean)
@@ -110,6 +126,8 @@ class TabdealBalanceModel(Base):
     __tablename__ = "tabdeal_balances"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    owner_id: Mapped[str | None] = mapped_column(String(50), index=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(50), index=True)
     account_id: Mapped[int | None] = mapped_column(BigInteger, index=True)
     asset: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
     free: Mapped[float] = mapped_column(Float, default=0.0)
@@ -126,6 +144,9 @@ class TabdealMarketInfoModel(Base):
     __tablename__ = "tabdeal_markets"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str | None] = mapped_column(
+        String(50), ForeignKey("instrument_master.id"), nullable=True, index=True
+    )
     symbol: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
     tabdeal_symbol: Mapped[str | None] = mapped_column(String(30))
     status: Mapped[str | None] = mapped_column(String(20))
@@ -157,6 +178,8 @@ class TabdealListenKeyModel(Base):
     __tablename__ = "tabdeal_listen_keys"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    owner_id: Mapped[str | None] = mapped_column(String(50), index=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(50), index=True)
     listen_key: Mapped[str] = mapped_column(String(200), nullable=False, index=True)
     ws_type: Mapped[str] = mapped_column(String(20), default="spot", comment="spot / futures")
     expires_at: Mapped[datetime | None] = mapped_column(DateTime)

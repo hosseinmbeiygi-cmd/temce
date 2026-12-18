@@ -156,6 +156,22 @@ def test_daily_loss_includes_unrealised_and_carried_positions() -> None:
     assert state["positions"][0]["quantity"] == 20_000  # still shown; no exit is assumed
 
 
+def test_start_of_day_cutoff_is_tehran_midnight_not_the_utc_date() -> None:
+    # 01:00 Tehran on TODAY is 21:30 UTC the *previous* day: a date-only cutoff files the
+    # entry into the start-of-day book, so its deposit inflates the daily loss-stop base.
+    import pytz
+
+    tehran = pytz.timezone("Asia/Tehran")
+    local_midnight = tehran.normalize(datetime(2026, 11, 14, 0, 0, tzinfo=tehran))
+    early = datetime(2026, 11, 13, 21, 30, tzinfo=UTC)  # 01:00 Tehran on the 14th
+    entries = [entry("deposit", early, amount_toman=400_000_000)]
+    state = risk.portfolio_state(RiskSettings(), entries, {}, today=TODAY, sod_cutoff=local_midnight)
+    assert state["daily"]["start_of_day_equity_toman"] == 500_000_000  # the deposit is today's flow
+    assert state["daily"]["external_flows_today_toman"] == 400_000_000
+    assert state["daily"]["pnl_toman"] == 0
+    assert state["daily"]["loss_stop_toman"] == pytest.approx(7_500_000)  # 1.5% of 500M, not of 900M
+
+
 def test_deposits_are_not_performance_and_drawdown_is_flow_adjusted() -> None:
     entries = [entry("deposit", T0, amount_toman=100_000_000)]
     state = risk.portfolio_state(RiskSettings(), entries, {}, today=TODAY, hwm_toman=500_000_000, hwm_flows_toman=0)

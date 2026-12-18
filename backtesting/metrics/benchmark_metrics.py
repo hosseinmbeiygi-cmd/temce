@@ -17,8 +17,10 @@ class BenchmarkMetrics:
         bm_returns = np.array(benchmark_returns[: len(strat_returns)])
         if len(bm_returns) < 2:
             return {"alpha": 0.0, "beta": 0.0, "tracking_error": 0.0}
-        cov = np.cov(strat_returns, bm_returns)
-        bm_var = np.var(bm_returns)
+        # Use the same sample convention for covariance and benchmark
+        # variance. Mixing np.cov(ddof=1) with np.var(ddof=0) inflated beta.
+        cov = np.cov(strat_returns, bm_returns, ddof=1)
+        bm_var = np.var(bm_returns, ddof=1)
         metrics["beta"] = float(cov[0, 1] / bm_var) if bm_var > 0 else 1.0
         metrics["alpha"] = float(np.mean(strat_returns) - metrics["beta"] * np.mean(bm_returns)) * TRADING_DAYS_PER_YEAR_GLOBAL
         active = strat_returns - bm_returns
@@ -30,4 +32,5 @@ class BenchmarkMetrics:
             else 0.0
         )
         metrics["excess_return"] = float((np.prod(1 + strat_returns) - 1) - (np.prod(1 + bm_returns) - 1))
+        metrics["observations"] = float(len(bm_returns))
         return metrics

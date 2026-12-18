@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings
@@ -36,6 +37,12 @@ class SyncInterval:
     HOURLY = 3600
     DAILY = 86400
     WEEKLY = 604800
+
+
+# BrsApi's free AllSymbols contract exposes these five TSETMC instrument
+# groups. Keep the values explicit so a scheduled run cannot silently omit
+# debt, futures, commodities or housing-facility instruments.
+ALL_SYMBOLS_MARKET_TYPES: tuple[str, ...] = ("1", "2", "3", "4", "5")
 
 
 @dataclass
@@ -107,6 +114,7 @@ class BrsApiEndpoints:
         rate_limit_per_minute=1,
         sync_interval_seconds=120,
         required_params=("key", "type"),
+        default_params={"type": "1"},
         ttl_cache_seconds=60,
     )
 
@@ -193,17 +201,23 @@ class BrsApiEndpoints:
     )
 
     # ─── CODAL ────────────────────────────────
-    # Announcement: 2 req / 10s → 12 req/min
+    # v2 Announcement API (documented):
+    #   GET /Codal/v2/Announcement.php?key=...
+    # Params: l18 (exact symbol), l30 (company name contains), title,
+    # date_start/date_end (Jalali YYYY-MM-DD), date_field
+    # (date_send|date_publish|date_title), page (20 announcements per page).
+    # Response: successful/status/message_error/count_announcement/count_page/
+    # account/request/data[].
     CODAL_ANNOUNCEMENT = EndpointConfig(
-        path="/Codal/Announcement.php",
+        path="/Codal/v2/Announcement.php",
         category=EndpointCategory.CODAL,
         rate_limit_per_minute=12,
         sync_interval_seconds=SyncInterval.MODERATE,
         required_params=("key",),
         optional_params=(
-            "l18", "category", "period", "audited", "unaudited",
-            "only_main_company", "only_subsidiaries",
-            "date_start", "date_end", "page",
+            "l18", "l30", "title",
+            "date_start", "date_end", "date_field",
+            "page",
         ),
         ttl_cache_seconds=240,
     )
@@ -393,8 +407,11 @@ class BrsApiSettings(BaseSettings):
     # (returns a clear error instead). Use this while the API key is blocked
     # or over quota: the platform keeps working from the database only.
     enabled: bool = Field(
-        default=True,
-        description="Master switch — False = DB-only mode, no live BrsApi HTTP calls",
+        default=False,
+        description=(
+            "Master switch — False = DB-only mode, no live BrsApi HTTP calls; "
+            "live traffic requires explicit BRSAPI_ENABLED=true"
+        ),
     )
     request_timeout: float = Field(default=30.0, ge=1.0)
     max_retries: int = Field(default=3, ge=0)
@@ -409,14 +426,28 @@ class BrsApiSettings(BaseSettings):
     cache_ttl_default: int = Field(default=55, ge=1)
     cache_enabled: bool = Field(default=True)
 
+    all_symbols_request_types: str = Field(
+        default="1,2,3,4,5",
+        description="Comma-separated AllSymbols type values fetched by the free market batch",
+    )
+    job_intervals: str = Field(
+        default="",
+        description=(
+            "Optional JSON mapping of provider-backed job names (including "
+            "scheduler-owned NAV/alert jobs) to interval seconds; "
+            "allowed range is 60..86400 and empty keeps code defaults"
+        ),
+    )
+
     market_timezone: str = Field(default="Asia/Tehran")
-    market_open: str = Field(default="08:30")
-    market_close: str = Field(default="15:30")
+    # TSETMC synchronization follows the Tehran pre-open/session window.
+    # Decision/alert code has its own 09:00 continuous-trading gate.
+    market_open: str = Field(default="08:45")
+    market_close: str = Field(default="12:30")
     only_during_market_hours: bool = Field(default=True)
 
-    # Per-category buckets. tsetmc was raised to 60/min to match the
-    # upgraded plan (1,000 req/5min) so the candlestick backfill and the
-    # other TSETMC jobs are not throttled by the category bucket.
+    # Per-category buckets. The shared global budget below remains the
+    # authoritative safety cap; these buckets only shape each category.
     rate_limit_tsetmc: int = Field(default=60, ge=0)
     rate_limit_codal: int = Field(default=12, ge=0)
     rate_limit_ime: int = Field(default=12, ge=0)
@@ -431,20 +462,21 @@ class BrsApiSettings(BaseSettings):
     raw_payload_sink_enabled: bool = Field(default=False)
     max_raw_payload_age_days: int = Field(default=30)
 
-    # Global rate limits (must not be exceeded)
-    # ING-08: BrsApi plan tiers differ — base AIO plan allows 500 req/5-min,
-    # upgraded plans allow 1000 req/5-min.  The default below (1000) assumes
-    # the upgraded plan.  If your key is on the base AIO plan, set
-    # BRSAPI_GLOBAL_5MIN_LIMIT=500 in .env or the governor will permit 2× the
-    # actual provider cap and risk a 302 block.
-    # IMPORTANT: set BRSAPI_GLOBAL_DAILY_LIMIT in .env to the EXACT plan quota.
-    # The confirmed paid-plan cap is 10,000 requests/day; the default here matches
-    # that cap so the budget governor is a hard enforcement layer, not just a
-    # conservative safety margin. Never raise this above the plan's actual limit —
-    # the governor blocks all live calls for budget_block_cooldown_seconds after
-    # any HTTP 302 heavy-file redirect (the server's over-quota signal).
-    global_daily_limit: int = Field(default=10000, ge=1, description="Max requests per day across all endpoints (hard cap — the rate limiter blocks until midnight Tehran when reached)")
-    global_5min_limit: int = Field(default=1000, ge=1, description="Max requests per 5-minute window (1000 for upgraded plan; set to 500 for base AIO plan — see ING-08)")
+    # One Tehran-day budget shared by every BrsApi endpoint. A stricter
+    # deployment may lower this value; environment overrides cannot raise it
+    # past the account owner's absolute ceiling.
+    global_daily_limit: int = Field(
+        default=5000,
+        ge=1,
+        le=5000,
+        description="Hard maximum across all BrsApi endpoints per Tehran day",
+    )
+    global_5min_limit: int = Field(
+        default=1000,
+        ge=1,
+        le=1000,
+        description="Hard maximum across all BrsApi endpoints in any rolling five minutes",
+    )
     # When True and the daily budget is exhausted, ``acquire()`` rejects the
     # request immediately instead of sleeping until midnight. Prevents a
     # blocked-key cascade when multiple jobs pile up past the quota.
@@ -469,6 +501,10 @@ class BrsApiSettings(BaseSettings):
         default="brsapi:budget",
         description="Redis key prefix for the persistent budget governor counters (daily, 5min, block)",
     )
+    budget_backend: Literal["auto", "redis", "file"] = Field(
+        default="auto",
+        description="Persistent quota backend; use redis for multiple application hosts",
+    )
     budget_state_file: str = Field(
         default="",
         description="JSON file used by the budget governor when Redis is unavailable (empty = json/brsapi/budget_state.json)",
@@ -479,16 +515,15 @@ class BrsApiSettings(BaseSettings):
     )
 
     # Candlestick full-market backfill (brsapi_candlesticks_all job)
-    # The global rate limiter (1000 req/5min, 4000/day default) is the only
-    # real gate — the artificial per-request delay is kept near zero (0.2s
-    # politeness) so a full-market run completes as fast as the plan allows.
+    # The shared global budget and persistent governor remain authoritative;
+    # these settings only bound one scheduled run.
     candle_daily_max_symbols: int = Field(
         default=1000, ge=0,
         description="Max symbols processed per candlestick backfill run (0 = all)",
     )
     candle_req_delay: float = Field(
         default=0.2, ge=0,
-        description="Seconds between Candlestick API requests — total rate is still bounded by the global 5-min (1000) and daily (4000) caps",
+        description="Seconds between Candlestick API requests; global caps remain authoritative",
     )
 
     # Shareholder full-market backfill (brsapi_shareholders_all job)
@@ -501,7 +536,7 @@ class BrsApiSettings(BaseSettings):
     )
     shareholder_req_delay: float = Field(
         default=5.0, ge=0,
-        description="Seconds between Shareholder API requests — total rate is still bounded by the global 5-min (1000) and daily (4000) caps",
+        description="Seconds between Shareholder API requests; global caps remain authoritative",
     )
 
     # History price full-market backfill (brsapi_history_price_all job)
@@ -513,7 +548,7 @@ class BrsApiSettings(BaseSettings):
     )
     history_price_req_delay: float = Field(
         default=5.0, ge=0,
-        description="Seconds between History-Price API requests — total rate is still bounded by the global 5-min (1000) and daily (4000) caps",
+        description="Seconds between History-Price API requests; global caps remain authoritative",
     )
 
     # History real/legal full-market backfill (brsapi_history_real_legal_all job)
@@ -523,7 +558,17 @@ class BrsApiSettings(BaseSettings):
     )
     history_real_legal_req_delay: float = Field(
         default=5.0, ge=0,
-        description="Seconds between History-RealLegal API requests — total rate is still bounded by the global 5-min (1000) and daily (4000) caps",
+        description="Seconds between History-RealLegal API requests; global caps remain authoritative",
+    )
+
+    # Transaction full-market backfill (brsapi_transactions_all job)
+    transaction_daily_max_symbols: int = Field(
+        default=500, ge=0,
+        description="Max symbols processed per transaction backfill run (0 = all)",
+    )
+    transaction_req_delay: float = Field(
+        default=5.0, ge=0,
+        description="Seconds between Transaction.php requests",
     )
 
     # Symbol detail full-market refresh (brsapi_symbol_details_all job)
@@ -537,7 +582,7 @@ class BrsApiSettings(BaseSettings):
     )
     symbol_detail_req_delay: float = Field(
         default=4.0, ge=0,
-        description="Seconds between Symbol.php API requests — total rate is still bounded by the global 5-min (1000) and daily (4000) caps",
+        description="Seconds between Symbol.php API requests; global caps remain authoritative",
     )
 
 

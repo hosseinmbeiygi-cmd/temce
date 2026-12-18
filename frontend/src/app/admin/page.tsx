@@ -209,7 +209,6 @@ export function AdminUnifiedPage() {
 
   const okCount = overviewEntries.filter(([, i]) => i.status === "ok").length;
   const staleCount = overviewEntries.filter(([, i]) => i.status === "stale").length;
-  const outdatedCount = overviewEntries.filter(([, i]) => i.status === "outdated").length;
   const healthScore = overviewEntries.length > 0 ? Math.round((okCount / overviewEntries.length) * 100) : 0;
   const healthColor = healthScore >= 80 ? "text-accent-emerald" : healthScore >= 50 ? "text-accent-amber" : "text-accent-rose";
 
@@ -220,10 +219,6 @@ export function AdminUnifiedPage() {
   const handleRunJob = useCallback(async (name: string) => {
     setToast({ message: `🔄 اجرا: ${name}...`, type: "warning" });
     try { const r = await apiPost<{ success: boolean; data: { success: boolean; items_count?: number; duration_ms?: number; message?: string } }>(`/jobs/scheduler/${name}/run`); if (r?.success && r.data?.success) setToast({ message: `✅ ${name}: ${r.data.items_count ?? 0} آیتم در ${fmtDur(r.data.duration_ms ?? 0)}`, type: "success" }); else setToast({ message: `❌ ${r?.data?.message || "خطا"}`, type: "error" }); qc.invalidateQueries({ queryKey: ["admin-scheduler"] }); } catch { setToast({ message: `❌ خطا`, type: "error" }); }
-  }, [qc]);
-
-  const handleToggleJob = useCallback(async (name: string) => {
-    try { const r = await apiPost<{ success: boolean; data: { enabled: boolean } }>(`/jobs/scheduler/${name}/toggle`); if (r?.success) { setToast({ message: `${r.data.enabled ? "✅ فعال" : "⏸️ غیرفعال"}: ${name}`, type: "success" }); qc.invalidateQueries({ queryKey: ["admin-scheduler"] }); } } catch { setToast({ message: `❌ خطا`, type: "error" }); }
   }, [qc]);
 
   const handleSyncNow = useCallback(async (key: string) => {
@@ -393,25 +388,28 @@ function Tabs({ tab, setTab }: { tab: TabKey; setTab: (t: TabKey) => void }) {
   </div>);
 }
 
-function SyncAllButton() {
+export function SyncAllButton() {
   const qc = useQueryClient();
   const [syncing, setSyncing] = useState(false);
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" | "warning" } | null>(null);
   const handle = useCallback(async () => {
     setSyncing(true); let ok = 0, fail = 0; const keys = Object.keys(SECTION_ID_MAP);
     for (let i = 0; i < keys.length; i++) { const id = SECTION_ID_MAP[keys[i]]; try { const r = await apiPost<{ success: boolean }>(`/brsapi/manage/sync/${id}`); if (r?.success) ok++; else fail++; } catch { fail++; } }
-    qc.invalidateQueries({ queryKey: ["admin-sync-status"] }); setSyncing(false);
+    qc.invalidateQueries({ queryKey: ["admin-sync-status"] });
+    const type = fail === 0 ? "success" : ok === 0 ? "error" : "warning";
+    setToast({ message: `همگام‌سازی کامل شد: ${ok} موفق، ${fail} خطا`, type });
+    setSyncing(false);
   }, [qc]);
-  return (<><button onClick={handle} disabled={syncing} className={`inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-bold ${syncing ? "bg-primary-600/20 text-primary-300 animate-pulse" : "bg-primary-600/15 text-primary-400 border border-primary-600/30 hover:bg-primary-600/25"}`}><span className={`material-icons text-sm ${syncing ? "animate-spin" : ""}`}>sync</span>{syncing ? "در حال sync..." : "🔄 Sync All — همه بخش‌ها"}</button></>);
+  return (<>{toast && <Toast message={toast.message} type={toast.type} onClose={() => setToast(null)} />}<button onClick={handle} disabled={syncing} className={`inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-bold ${syncing ? "bg-primary-600/20 text-primary-300 animate-pulse" : "bg-primary-600/15 text-primary-400 border border-primary-600/30 hover:bg-primary-600/25"}`}><span className={`material-icons text-sm ${syncing ? "animate-spin" : ""}`}>sync</span>{syncing ? "در حال sync..." : "🔄 Sync All — همه بخش‌ها"}</button></>);
 }
 
-function SyncChart() {
+export function SyncChart() {
   const [tr, setTr] = useState("48h");
   const hrs = tr === "24h" ? 24 : tr === "48h" ? 48 : tr === "7d" ? 168 : 720;
   const { data: hist, isLoading } = useQuery({ queryKey: ["admin-sync-hist", tr], queryFn: async (): Promise<SyncLogEntry[]> => { const r = await apiGet<{ success: boolean; data: SyncLogEntry[] }>(`/brsapi/sync-history?hours=${hrs}&limit=300`); return r?.data ?? []; }, refetchInterval: 120_000 });
   const chartData = useMemo(() => { if (!hist) return []; const b: Record<string, { time: string; success: number; error: number }> = {}; for (const e of hist) { if (!e.time) continue; const k = new Date(e.time).toISOString().slice(0, 13) + ":00"; if (!b[k]) b[k] = { time: k, success: 0, error: 0 }; if (e.status === "success") b[k].success++; else b[k].error++; } return Object.values(b).sort((a, c) => a.time.localeCompare(c.time)); }, [hist]);
   const tl = { "24h": "۲۴h", "48h": "۴۸h", "7d": "۷d", "30d": "۳۰d" }[tr];
-  return (<Card title={`تاریخچه Freshness (${tl})`} actions={<div className="flex gap-1">{["24h","48h","7d","30d"].map(r => (<button key={r} onClick={() => setTr(r)} className={`text-[10px] px-2 py-1 rounded-lg font-bold ${tr === r ? "bg-primary-600/30 text-primary-300" : "text-surface-500 hover:text-surface-300"}`}>{tl}</button>))}</div>}>
+   return (<Card title={`تاریخچه Freshness (${tl})`} actions={<div className="flex gap-1">{["24h","48h","7d","30d"].map(r => { const label = { "24h": "۲۴h", "48h": "۴۸h", "7d": "۷d", "30d": "۳۰d" }[r]; return (<button key={r} onClick={() => setTr(r)} className={`text-[10px] px-2 py-1 rounded-lg font-bold ${tr === r ? "bg-primary-600/30 text-primary-300" : "text-surface-500 hover:text-surface-300"}`}>{label}</button>); })}</div>}>
     {isLoading ? <Skeleton className="h-[200px] w-full rounded-xl" /> : chartData.length === 0 ? <div className="flex items-center justify-center h-[180px] text-surface-500 text-sm">داده‌ای موجود نیست</div> : (
       <AreaChartCard title="" data={chartData.map(d => ({ date: d.time.slice(11, 16), time: d.time.slice(11, 16), value: d.success, error: d.error }))} dataKey="success" height={240} strokeColor="#10b981" gradientId="freshGrad" showAverage showMinMax crosshair animate primaryLabel="موفق" yAxisLabel="تعداد" additionalSeries={[{ dataKey: "error", strokeColor: "#FF5252", gradientId: "errGrad", label: "خطا", asBar: true, barFill: "#ef4444" }]} />
     )}
@@ -524,15 +522,15 @@ function ImportTab() {
   </div>);
 }
 
-function TablesTab() {
+export function TablesTab() {
   const [sel, setSel] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
   const [globalQ, setGlobalQ] = useState("");
   const [activeGlobalQ, setActiveGlobalQ] = useState("");
   const [page, setPage] = useState(1);
-  const { data: tblResp, isLoading } = useQuery({ queryKey: ["tables-list"], queryFn: async () => apiGet<unknown>("/tables") });
+  const { data: tblResp } = useQuery({ queryKey: ["tables-list"], queryFn: async () => apiGet<unknown>("/tables") });
   const tables: TableInfo[] = (tblResp && typeof tblResp === "object" && "data" in tblResp) ? ((tblResp as { data?: { tables?: TableInfo[] } }).data?.tables ?? []) : [];
-  const { data: dResp, isLoading: dLoading } = useQuery({ queryKey: ["table-data", sel], queryFn: async () => apiGet<unknown>(`/tables/${sel}?page=1&page_size=50`), enabled: !!sel });
+  const { data: dResp, isLoading: dLoading } = useQuery({ queryKey: ["table-data", sel, page], queryFn: async () => apiGet<unknown>(`/tables/${sel}?page=${page}&page_size=50`), enabled: !!sel });
   const tblData: TableData | null = (dResp && typeof dResp === "object" && "data" in dResp) ? ((dResp as { data?: TableData }).data ?? null) : null;
 
   return (<div className="space-y-4">
@@ -554,7 +552,7 @@ function TablesTab() {
           <h3 className="font-bold text-sm text-surface-200 mb-3">جداول ({tables.length})</h3>
           <input type="text" value={filter} onChange={e => setFilter(e.target.value)} placeholder="فیلتر..." className="w-full px-3 py-2 bg-surface-800 border border-surface-700 rounded-lg text-sm text-surface-200 focus:outline-none focus:border-primary-500 mb-3" />
           <div className="space-y-1 max-h-[calc(100vh-320px)] overflow-y-auto">
-            {(filter ? tables.filter(t => t.name.includes(filter)) : tables).map(t => (<button key={`${t.name}-${t.row_count}`} onClick={() => { setSel(t.name); setFilter(""); }} className={`w-full text-right px-3 py-2 rounded-lg text-xs font-mono transition-colors flex items-center justify-between ${sel === t.name ? "bg-primary-600/20 text-primary-300 border border-primary-600/30" : "text-surface-300 hover:bg-surface-800"}`}><span>{t.name}</span><span className="text-[10px] text-surface-500">{t.row_count.toLocaleString("en-US")}</span></button>))}
+             {(filter ? tables.filter(t => t.name.includes(filter)) : tables).map(t => (<button key={`${t.name}-${t.row_count}`} onClick={() => { setSel(t.name); setFilter(""); setPage(1); }} className={`w-full text-right px-3 py-2 rounded-lg text-xs font-mono transition-colors flex items-center justify-between ${sel === t.name ? "bg-primary-600/20 text-primary-300 border border-primary-600/30" : "text-surface-300 hover:bg-surface-800"}`}><span>{t.name}</span><span className="text-[10px] text-surface-500">{t.row_count.toLocaleString("en-US")}</span></button>))}
           </div>
         </div></div>
         {/* Main */}
@@ -563,7 +561,7 @@ function TablesTab() {
             <div><div className="flex items-center justify-between mb-4"><h3 className="font-bold text-surface-200">{tblData.table}</h3><span className="text-xs text-surface-500 font-mono">{tblData.total.toLocaleString("en-US")} rows | Page {tblData.page}/{tblData.total_pages}</span></div>
               <div className="overflow-x-auto rounded-xl border border-surface-700/50"><table className="w-full text-right text-xs"><thead><tr className="bg-surface-800/80 border-b border-surface-700"><th className="py-2.5 px-3 text-surface-400 w-10">#</th>{tblData.columns.map((col, ci) => (<th key={`${col.name}-${ci}`} className="py-2.5 px-3 text-surface-400"><div>{col.name}</div><div className="text-[9px] text-surface-600 font-mono">{col.type}</div></th>))}</tr></thead>
                 <tbody>{tblData.rows.map((row, i) => (<tr key={i} className="border-b border-surface-800/30 hover:bg-surface-800/20"><td className="py-2 px-3 text-surface-600 font-mono">{(tblData.page - 1) * tblData.page_size + i + 1}</td>{tblData.columns.map((col, ci) => { const val = row[col.name]; const sv = val == null ? "—" : typeof val === "object" ? JSON.stringify(val) : String(val); return <td key={`${col.name}-${ci}`} className="py-2 px-3 font-mono text-surface-200 max-w-[200px] truncate" title={sv.length > 50 ? sv : undefined}>{sv.length > 50 ? sv.slice(0, 50) + "..." : sv}</td>; })}</tr>))}</tbody></table></div>
-              {tblData.total_pages > 1 && (<div className="flex justify-center gap-1 mt-4"><button onClick={() => setPage(p => Math.max(1, p - 1))} disabled={tblData.page <= 1} className="px-3 py-1.5 rounded-lg bg-surface-800 text-surface-300 text-xs disabled:opacity-40">قبلی</button>{Array.from({ length: Math.min(5, tblData.total_pages) }, (_, i) => { const p = Math.max(1, Math.min(tblData.page - 2, tblData.total_pages - 4)) + i; if (p > tblData.total_pages) return null; return <button key={p} className={`px-3 py-1.5 rounded-lg text-xs ${p === tblData.page ? "bg-primary-600 text-white" : "bg-surface-800 text-surface-300"}`}>{p}</button>; })}<button onClick={() => setPage(p => Math.min(tblData.total_pages, p + 1))} disabled={tblData.page >= tblData.total_pages} className="px-3 py-1.5 rounded-lg bg-surface-800 text-surface-300 text-xs disabled:opacity-40">بعدی</button></div>)}
+               {tblData.total_pages > 1 && (<div className="flex justify-center gap-1 mt-4"><button onClick={() => setPage(p => Math.max(1, p - 1))} disabled={tblData.page <= 1} className="px-3 py-1.5 rounded-lg bg-surface-800 text-surface-300 text-xs disabled:opacity-40">قبلی</button>{Array.from({ length: Math.min(5, tblData.total_pages) }, (_, i) => { const p = Math.max(1, Math.min(tblData.page - 2, tblData.total_pages - 4)) + i; if (p > tblData.total_pages) return null; return <button key={p} onClick={() => setPage(p)} className={`px-3 py-1.5 rounded-lg text-xs ${p === tblData.page ? "bg-primary-600 text-white" : "bg-surface-800 text-surface-300"}`}>{p}</button>; })}<button onClick={() => setPage(p => Math.min(tblData.total_pages, p + 1))} disabled={tblData.page >= tblData.total_pages} className="px-3 py-1.5 rounded-lg bg-surface-800 text-surface-300 text-xs disabled:opacity-40">بعدی</button></div>)}
             </div>
           ) : <div className="text-center py-20 text-surface-500"><div className="text-4xl mb-3">🗃️</div><p className="text-sm">یک جدول را از لیست انتخاب کنید</p></div>}
         </div></div>

@@ -1,7 +1,8 @@
 "use client";
-import React from "react";
+import React, { useState } from "react";
 import type { AlertEvent } from "@/types/gold";
 import { ackAlert } from "@/lib/goldApi";
+import { describeApiError } from "@/lib/api-errors";
 
 interface Props {
   events: AlertEvent[];
@@ -10,17 +11,25 @@ interface Props {
 }
 
 export function AlertEventList({ events, onAck, className = "" }: Props) {
+  const [ackError, setAckError] = useState("");
+
   if (events.length === 0) {
     return <div className={`text-zinc-500 text-sm ${className}`}>رویدادی ثبت نشده</div>;
   }
 
   const handleAck = async (id: number) => {
-    await ackAlert(id);
-    onAck?.();
+    setAckError("");
+    try {
+      await ackAlert(id);
+      onAck?.();
+    } catch (err) {
+      setAckError(describeApiError(err, "علامت‌گذاری رویداد ناموفق بود — دوباره تلاش کنید."));
+    }
   };
 
   return (
     <div className={`space-y-2 ${className}`}>
+      {ackError && <div role="alert" className="text-xs text-rose-400">{ackError}</div>}
       {events.map((e) => (
         <div
           key={e.id}

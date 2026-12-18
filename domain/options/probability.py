@@ -13,12 +13,12 @@ Uses:
 """
 from __future__ import annotations
 
-from core.trading_constants import TRADING_DAYS_PER_YEAR_GLOBAL
-
 import math
 
 import numpy as np
 from scipy import stats
+
+from core.trading_constants import TRADING_DAYS_PER_YEAR_GLOBAL
 
 
 def probability_of_touch_brownian(

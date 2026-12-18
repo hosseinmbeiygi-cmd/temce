@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -19,6 +20,35 @@ class SchedulerApp:
         self.scheduler = AsyncIOScheduler(timezone=settings.scheduler_timezone)
         self._queue_enabled = settings.job_queue_enabled
         self._publisher: Any = None
+        self._heartbeat_task: asyncio.Task[None] | None = None
+
+    async def _schema_is_current(self) -> bool:
+        """Return whether the scheduler database is at the repository head.
+
+        The dedicated scheduler has no HTTP readiness probe in front of it.
+        It therefore must perform the same fail-closed schema check before it
+        registers jobs; otherwise a stale database can receive writes from
+        models that reference columns introduced by unapplied migrations.
+        """
+
+        try:
+            from alembic.config import Config
+            from alembic.script import ScriptDirectory
+            from sqlalchemy import text
+
+            from core.database import session_scope
+
+            project_root = Path(__file__).resolve().parents[2]
+            config = Config(str(project_root / "alembic.ini"))
+            config.set_main_option("script_location", str(project_root / "migrations"))
+            heads = tuple(ScriptDirectory.from_config(config).get_heads())
+            async with session_scope(readonly=True) as session:
+                result = await session.execute(text("SELECT version_num FROM alembic_version"))
+                revision = result.scalar_one_or_none()
+            return len(heads) == 1 and isinstance(revision, str) and revision == heads[0]
+        except Exception as exc:  # noqa: BLE001 — stale/unavailable schema blocks jobs
+            logger.warning("Scheduler schema check failed: %s", type(exc).__name__)
+            return False
 
     # ── Execution strategy ────────────────────────────────────────────
     # Queue mode (multi-replica): push the job to Redis — a worker executes it
@@ -37,6 +67,17 @@ class SchedulerApp:
             published = await self._get_publisher().publish(job_name)
             if published is not None:
                 logger.info("Scheduler queued job: %s", job_name)
+                return
+            # Signal generation persists externally visible decisions. When
+            # Redis is unavailable, allowing every scheduler replica to fall
+            # back to in-process execution can generate duplicate snapshots
+            # because the distributed lock backend is unavailable too. Other
+            # jobs retain the historical fallback; signals fail closed.
+            if job_name == "SignalGenerationJob":
+                logger.error(
+                    "Signal generation not run: queue unavailable; refusing "
+                    "multi-replica in-process fallback"
+                )
                 return
             # JOB-11: Redis publish failed — fail-open by design.  In-process
             # dispatch means this scheduler replica runs the job directly instead
@@ -118,8 +159,12 @@ class SchedulerApp:
         # ── Legacy sync jobs (now proper BaseJob classes with DB sessions) ──
         # JOB-10: max_instances=1 prevents overlap when a tick overruns its interval.
         # APScheduler default is 1, but explicit is clearer and defensively correct.
-        self.add_job("SyncInstrumentsJob", trigger="interval", hours=24, max_instances=1, replace_existing=True)
-        self.add_job("SyncQuotesJob", trigger="interval", minutes=2, max_instances=1, replace_existing=True)
+        # BrsApi's dedicated registry is the sole provider-fetch scheduler.
+        # SyncInstrumentsJob and SyncQuotesJob used to fetch the same
+        # AllSymbols/type-1 and Index/type-1 payloads again, consuming the
+        # shared daily budget and racing the canonical snapshot writer.
+        # SyncSnapshotsToQuotesJob below remains as the local read-model
+        # bridge and performs no provider request.
         self.add_job("SyncSnapshotsToQuotesJob", trigger="interval", minutes=2, max_instances=1, replace_existing=True)
         # Codal publishes throughout the day; the v2 page is 20 rows, so a
         # 30-minute incremental poll keeps the feed/UI current at trivial cost.
@@ -131,11 +176,48 @@ class SchedulerApp:
             max_instances=1,
             replace_existing=True,
         )
-        # NAV is published daily — sync each morning and again after market
-        # close. sync_nav is idempotent per (symbol, date), so the second run
-        # costs zero quota when the morning run already captured today's NAV
-        # and otherwise acts as a same-day retry.
-        self.add_job("SyncNavAllJob", trigger="cron", hour="9,18", minute=0, max_instances=1, replace_existing=True)
+        from brsapi.jobs.registry import configured_interval_seconds
+
+        # One complete fund NAV sweep after the latest possible fund session.
+        # The job is idempotent per (symbol, date), and skips unverified
+        # weekends/holidays. Alerted funds have their own 2-minute job below.
+        # An explicit interval override is useful for private deployments,
+        # while the safe end-of-day cron remains the default.
+        nav_all_interval = configured_interval_seconds("SyncNavAllJob")
+        if nav_all_interval is None:
+            self.add_job(
+                "SyncNavAllJob",
+                trigger="cron",
+                hour=18,
+                minute=5,
+                max_instances=1,
+                replace_existing=True,
+            )
+        else:
+            self.add_job(
+                "SyncNavAllJob",
+                trigger="interval",
+                seconds=nav_all_interval,
+                max_instances=1,
+                replace_existing=True,
+            )
+
+        nav_alert_interval = configured_interval_seconds("SyncNavAlertedFundsJob") or 120
+        self.add_job(
+            "SyncNavAlertedFundsJob",
+            trigger="interval",
+            seconds=nav_alert_interval,
+            max_instances=1,
+            replace_existing=True,
+        )
+        alerted_symbols_interval = configured_interval_seconds("SyncAlertedSymbolsJob") or 120
+        self.add_job(
+            "SyncAlertedSymbolsJob",
+            trigger="interval",
+            seconds=alerted_symbols_interval,
+            max_instances=1,
+            replace_existing=True,
+        )
         # Audit SCH-06: without max_instances a slow feed lets the next 10-minute
         # tick overlap the still-running ingest (APScheduler default is 1, but explicit is clearer).
         self.add_job(
@@ -206,6 +288,17 @@ class SchedulerApp:
         # ── Evaluate user price/volume/RSI alerts against live data ──
         # Runs every 2 minutes so alerts fire shortly after the condition holds.
         self.add_job("EvaluateAlertsJob", trigger="interval", minutes=2, max_instances=1, replace_existing=True)
+        # Live multi-timeframe signal generation.  The job itself applies the
+        # fail-closed Tehran decision gate, so the 2-minute trigger is cheap
+        # outside 09:00–12:30 and never releases a pre-open signal.
+        self.add_job(
+            "SignalGenerationJob",
+            trigger="interval",
+            minutes=2,
+            max_instances=1,
+            coalesce=True,
+            replace_existing=True,
+        )
         # ── Alert engine: analyse every instrument active in Alerts + deliver notifications ──
         # State lives in the DB (alert_monitors), so a restart resumes without duplicates.
         # The job only reads stored market data; it never calls BrsApi, so it costs no API budget.
@@ -216,6 +309,18 @@ class SchedulerApp:
         # — after the session close, before PaperTradingJob (21:00). Idempotent: only
         # signals still in status "pending" are picked up.
         self.add_job("SignalEvaluationJob", trigger="cron", hour=20, minute=0, max_instances=1, replace_existing=True)
+
+        # ── Product signal outcomes: canonical option history only ───────────
+        # Runs after options normalization and before paper trading. Missing
+        # history remains unavailable; no synthetic price is ever used.
+        self.add_job(
+            "ProductSignalOutcomeJob",
+            trigger="cron",
+            hour=20,
+            minute=15,
+            max_instances=1,
+            replace_existing=True,
+        )
 
         # ── Backfill historical data (daily, off-peak hours) ──
         self.add_job(
@@ -342,7 +447,7 @@ class SchedulerApp:
         )
 
         # ── BrsApi key-readiness probe (hourly) ─────────────────────────
-        # 1 request/hour (24/day — negligible vs the 4,000/day cap). While
+        # 1 request/hour (24/day — negligible vs the 1,500/day cap). While
         # the key is blocked (BRSAPI_ENABLED=false, DB-only mode) this
         # watches for the server-side usage counter reset (HTTP 200 instead
         # of the 302 heavy-file redirect) and notifies so the operator can
@@ -429,6 +534,31 @@ class SchedulerApp:
             replace_existing=True,
         )
 
+        # Read-only post-market integrity audit after the daily history sync
+        # windows. It writes an operator-visible JSON report and never repairs
+        # or forward-fills market data.
+        self.add_job(
+            "PostMarketIntegrityJob",
+            trigger="cron",
+            hour=15,
+            minute=0,
+            max_instances=1,
+            replace_existing=True,
+        )
+
+        # The backup job is opt-in through TEMCE_BACKUP_ENABLED=true.  Keeping
+        # the registration unconditional makes the operational schedule
+        # visible, while the job itself remains a no-op unless explicitly
+        # enabled by the operator.
+        self.add_job(
+            "PostMarketBackupJob",
+            trigger="cron",
+            hour=15,
+            minute=30,
+            max_instances=1,
+            replace_existing=True,
+        )
+
         # ── Dead-letter queue monitor: alert on job:dead build-up ─────────────
         # check_dead_queue() was defined in JobMonitor but never called, so DLQ
         # build-up was silently invisible. This hourly job surfaces it via log
@@ -471,6 +601,10 @@ class SchedulerApp:
         # In production a single scheduler replica is deployed
         # (docker-compose.production.yml), so the overlap risk is low, but
         # callers must not assume distributed locking is guaranteed at startup.
+        if not await self._schema_is_current():
+            logger.critical("Scheduler startup blocked: database schema migration mismatch")
+            raise RuntimeError("schema migration mismatch")
+
         try:
             from core.cache import get_cache
 

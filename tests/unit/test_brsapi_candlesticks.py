@@ -329,23 +329,47 @@ async def test_sync_candlesticks_no_data_envelope_stays_empty_success():
 
 
 async def test_sync_candlesticks_refreshes_realtime_series():
-    """type=1 realtime must delete the symbol's previous bars before insert
-    so repeated polls never accumulate duplicate 2-min bars."""
+    """type=1 must request an atomic scoped replacement after validation.
+
+    The service must not delete existing bars before the provider response is
+    fetched and parsed successfully; otherwise a timeout or malformed payload
+    would destroy the last valid intraday series.
+    """
     session = AsyncMock()
     svc = BrsApiSyncService(session=session)
     svc._lookup_ins_id = AsyncMock(return_value=None)
+    captured: dict = {}
 
     async def _fake_sync(**kwargs):
+        captured.update(kwargs)
         return SyncReport(endpoint="/Tsetmc/Candlestick.php", success=True)
 
     svc.sync = _fake_sync  # type: ignore[method-assign]
 
     await svc.sync_candlesticks(session, "فولاد", candle_type="1", count=120)
 
-    assert session.execute.await_count >= 1
-    del_sql = str(session.execute.await_args_list[0].args[0])
-    assert "DELETE" in del_sql.upper()
-    assert "brsapi_candlesticks" in del_sql
-    assert "candle_type" in del_sql
-    # params forwarded correctly too
-    assert session.flush.await_count >= 1
+    assert captured["truncate_first"] is True
+    assert captured["replace_filter"] == {"symbol": "فولاد", "candle_type": "1"}
+    assert session.execute.await_count == 0
+
+
+async def test_sync_candlesticks_does_not_replace_realtime_series_on_fetch_failure():
+    """A failed provider response must leave the last valid bars untouched."""
+    session = AsyncMock()
+    svc = BrsApiSyncService(session=session)
+    svc._lookup_ins_id = AsyncMock(return_value=None)
+
+    async def _fake_sync(**kwargs):
+        return SyncReport(
+            endpoint="/Tsetmc/Candlestick.php",
+            success=False,
+            outcome="network_error",
+            error="timeout",
+        )
+
+    svc.sync = _fake_sync  # type: ignore[method-assign]
+
+    report = await svc.sync_candlesticks(session, "فولاد", candle_type="1", count=120)
+
+    assert report.success is False
+    assert session.execute.await_count == 0

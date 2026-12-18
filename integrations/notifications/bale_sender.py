@@ -20,6 +20,7 @@ import httpx
 from core.config import settings
 from core.logging import get_logger
 from core.result import Result
+from integrations.notifications.bot_api_response import bot_api_error_code, require_bot_api_acceptance
 
 logger = get_logger(__name__)
 
@@ -56,15 +57,15 @@ class BaleSender:
         async with httpx.AsyncClient(timeout=15.0) as client:
             try:
                 resp = await client.post(url, json=payload)
-                resp.raise_for_status()
-                logger.info("Bale message sent")
+                require_bot_api_acceptance(resp)
+                logger.info("Bale accepted the message")
                 return Result.ok(True)
             except Exception as e:
                 # httpx embeds the request URL — which contains the bot token —
                 # in error text; never log or return it verbatim.
                 safe = redact_token(str(e), self._token)
                 logger.error("Failed to send Bale message: %s", safe)
-                return Result.fail(safe)
+                return Result.fail(safe, code=bot_api_error_code(e))
 
     async def send_photo(self, photo_url: str, caption: str = "") -> Result[bool]:
         if not self._token or not self._chat_id:
@@ -74,7 +75,7 @@ class BaleSender:
         async with httpx.AsyncClient(timeout=30.0) as client:
             try:
                 resp = await client.post(url, json=payload)
-                resp.raise_for_status()
+                require_bot_api_acceptance(resp)
                 return Result.ok(True)
             except Exception as e:
                 return Result.fail(redact_token(str(e), self._token))

@@ -22,7 +22,7 @@ import contextlib
 from datetime import datetime
 from typing import Any
 
-from core.database import AsyncSession, desc, select, text
+from core.database import AsyncSession, desc, or_, select, text
 from core.ids import new_id
 from core.logging import get_logger
 from core.result import PaginatedResult, Result
@@ -44,8 +44,20 @@ _FALLBACK_TARGET_PCT = 0.08  # 8% target when signal parsing fails
 class PaperTradingService:
     """Simulated trading service built on top of the generated signals."""
 
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(self, session: AsyncSession, tenant_id: str | None = None) -> None:
         self.session = session
+        self.tenant_id = str(tenant_id).strip() if tenant_id and str(tenant_id).strip() else None
+
+    def _scope_stmt(self, stmt: Any, model: Any, *, include_public: bool = False) -> Any:
+        """Apply trusted tenant scope; public snapshots remain reference-visible."""
+        if not self.tenant_id:
+            return stmt
+        tenant_filter = (
+            or_(model.tenant_id == self.tenant_id, model.tenant_id.is_(None))
+            if include_public
+            else model.tenant_id == self.tenant_id
+        )
+        return stmt.where(tenant_filter)
 
     # ── 1. Signal journaling ──────────────────────────────────────────────
 
@@ -53,6 +65,7 @@ class PaperTradingService:
         self,
         signals: list[dict[str, Any]],
         batch_id: str | None = None,
+        user_id: str | None = None,
     ) -> Result[int]:
         """Persist a full snapshot of each generated signal (journal entry).
 
@@ -65,11 +78,11 @@ class PaperTradingService:
         """
         batch_id = batch_id or new_id("batch")
         inserted = 0
-        existing_keys = await self._existing_snapshot_keys(signals)
+        existing_keys = await self._existing_snapshot_keys(signals, user_id=user_id)
         try:
             for sig in signals:
                 try:
-                    snap = self._signal_to_snapshot(sig, batch_id)
+                    snap = self._signal_to_snapshot(sig, batch_id, user_id=user_id)
                 except Exception:
                     logger.exception("Failed to build snapshot for signal %s", sig.get("symbol"))
                     continue
@@ -96,7 +109,13 @@ class PaperTradingService:
             logger.exception("Paper journal batch failed")
             return Result.fail(str(exc))
 
-    def _signal_to_snapshot(self, sig: dict[str, Any], batch_id: str) -> PaperSignalSnapshotModel:
+    def _signal_to_snapshot(
+        self,
+        sig: dict[str, Any],
+        batch_id: str,
+        *,
+        user_id: str | None = None,
+    ) -> PaperSignalSnapshotModel:
         """Map an enriched signal dict onto the snapshot model (full journal entry)."""
         generated = sig.get("generated_at") or sig.get("timestamp") or utc_now_naive()
         if isinstance(generated, str):
@@ -114,6 +133,8 @@ class PaperTradingService:
             id=new_id("psnap"),
             batch_id=batch_id,
             generated_at=generated,
+            user_id=user_id,
+            tenant_id=self.tenant_id,
             symbol=str(sig.get("symbol") or ""),
             name=str(sig.get("name") or sig.get("company_name") or ""),
             market=str(sig.get("market") or "stock"),
@@ -149,8 +170,20 @@ class PaperTradingService:
         user_id: str | None = None,
     ) -> Result[dict[str, Any]]:
         """Open a simulated long position from a stored buy signal snapshot."""
-        snap = await self.session.get(PaperSignalSnapshotModel, snapshot_id)
+        if self.tenant_id:
+            snap = (
+                await self.session.execute(
+                    select(PaperSignalSnapshotModel).where(
+                        PaperSignalSnapshotModel.id == snapshot_id,
+                        PaperSignalSnapshotModel.tenant_id == self.tenant_id,
+                    )
+                )
+            ).scalar_one_or_none()
+        else:
+            snap = await self.session.get(PaperSignalSnapshotModel, snapshot_id)
         if snap is None:
+            return Result.fail(f"Snapshot {snapshot_id} not found")
+        if snap.user_id is not None and snap.user_id != user_id:
             return Result.fail(f"Snapshot {snapshot_id} not found")
         if snap.direction not in ("buy", "BUY"):
             return Result.fail("Only buy signals can open a long position")
@@ -190,6 +223,7 @@ class PaperTradingService:
         trade = PaperTradeModel(
             id=new_id("ptrade"),
             user_id=user_id,
+            tenant_id=self.tenant_id,
             signal_snapshot_id=snap.id,
             symbol=snap.symbol,
             name=snap.name,
@@ -220,13 +254,15 @@ class PaperTradingService:
         exit_reason: str = "manual",
         exit_notes: str | None = None,
         user_id: str | None = None,
+        _allow_legacy: bool = False,
     ) -> Result[dict[str, Any]]:
         """Close an open paper trade and compute P&L.
 
-        With ``user_id`` set, only the owner (or a NULL-owner legacy trade) can
-        be closed — other users' trades resolve to "not found".
+        With ``user_id`` set, only the owner can close the trade. Legacy
+        NULL-owner rows are available only to internal maintenance or explicit
+        compatibility calls.
         """
-        trade = await self._get_owned_trade(trade_id, user_id)
+        trade = await self._get_owned_trade(trade_id, user_id, allow_legacy=_allow_legacy)
         if trade is None:
             return Result.fail(f"Trade {trade_id} not found")
         if trade.status != "open":
@@ -250,20 +286,38 @@ class PaperTradingService:
             "Paper trade closed: %s @ %.0f → %.0f pnl %.0f (%.2f%%)",
             trade.symbol, trade.entry_price, price, trade.pnl or 0, trade.pnl_pct or 0,
         )
-        await self._record_equity()
+        await self._record_equity(user_id=user_id)
         return Result.ok(self._trade_to_dict(trade))
 
-    async def _get_owned_trade(self, trade_id: str, user_id: str | None) -> PaperTradeModel | None:
-        """Fetch a trade scoped to ``user_id``; NULL-owner legacy rows are shared.
+    async def _get_owned_trade(
+        self,
+        trade_id: str,
+        user_id: str | None,
+        *,
+        allow_legacy: bool = False,
+    ) -> PaperTradeModel | None:
+        """Fetch a trade scoped to the authenticated owner.
 
-        Anonymous callers (no user) may only touch legacy shared rows — a user's
-        own trades stay isolated from everyone else.
+        Legacy NULL-owner rows are available only to internal maintenance or
+        compatibility calls that explicitly opt in. HTTP routes always pass a
+        concrete user id, so an authenticated user cannot see another user's
+        row or an unowned legacy row.
         """
-        trade = await self.session.get(PaperTradeModel, trade_id)
+        if self.tenant_id:
+            trade = (
+                await self.session.execute(
+                    select(PaperTradeModel).where(
+                        PaperTradeModel.id == trade_id,
+                        PaperTradeModel.tenant_id == self.tenant_id,
+                    )
+                )
+            ).scalar_one_or_none()
+        else:
+            trade = await self.session.get(PaperTradeModel, trade_id)
         if trade is None:
             return None
         if trade.user_id is None:
-            return trade
+            return trade if user_id is None or allow_legacy else None
         if user_id is not None and trade.user_id == user_id:
             return trade
         return None
@@ -276,6 +330,7 @@ class PaperTradingService:
         from core.database import select
 
         stmt = select(PaperTradeModel).where(PaperTradeModel.status == "open")
+        stmt = self._scope_stmt(stmt, PaperTradeModel)
         rows = (await self.session.execute(stmt)).scalars().all()
         closed = 0
         for trade in rows:
@@ -292,7 +347,13 @@ class PaperTradingService:
             elif (now - opened).days >= MAX_HOLDING_DAYS:
                 reason = "max_hold"
             if reason:
-                await self.close_trade(trade.id, exit_price=price, exit_reason=reason)
+                await self.close_trade(
+                    trade.id,
+                    exit_price=price,
+                    exit_reason=reason,
+                    user_id=trade.user_id,
+                    _allow_legacy=True,
+                )
                 closed += 1
         return Result.ok(closed)
 
@@ -301,24 +362,29 @@ class PaperTradingService:
     async def get_dashboard(self, user_id: str | None = None) -> dict[str, Any]:
         """Aggregate P&L stats for the paper account (owner-scoped, see list_trades)."""
         from core.database import func
-        from core.database import or_ as sa_or
 
-        owner_filter = sa_or(PaperTradeModel.user_id.is_(None), PaperTradeModel.user_id == user_id) \
-            if user_id else PaperTradeModel.user_id.is_(None)
+        # ``None`` retains compatibility for internal legacy maintenance only;
+        # authenticated HTTP routes always pass a concrete owner and therefore
+        # cannot see unowned legacy rows.
+        owner_filter = PaperTradeModel.user_id == user_id if user_id else PaperTradeModel.user_id.is_(None)
+        tenant_filter = self._scope_stmt(select(PaperTradeModel), PaperTradeModel).whereclause
 
-        total_result = await self.session.execute(
-            select(func.count()).select_from(PaperTradeModel).where(owner_filter)
-        )
+        total_stmt = select(func.count()).select_from(PaperTradeModel).where(owner_filter)
+        if tenant_filter is not None:
+            total_stmt = total_stmt.where(tenant_filter)
+        total_result = await self.session.execute(total_stmt)
         total = total_result.scalar() or 0
 
-        closed_result = await self.session.execute(
-            select(PaperTradeModel).where(PaperTradeModel.status == "closed", owner_filter)
-        )
+        closed_stmt = select(PaperTradeModel).where(PaperTradeModel.status == "closed", owner_filter)
+        if tenant_filter is not None:
+            closed_stmt = closed_stmt.where(tenant_filter)
+        closed_result = await self.session.execute(closed_stmt)
         closed = closed_result.scalars().all()
 
-        open_result = await self.session.execute(
-            select(PaperTradeModel).where(PaperTradeModel.status == "open", owner_filter)
-        )
+        open_stmt = select(PaperTradeModel).where(PaperTradeModel.status == "open", owner_filter)
+        if tenant_filter is not None:
+            open_stmt = open_stmt.where(tenant_filter)
+        open_result = await self.session.execute(open_stmt)
         open_trades = open_result.scalars().all()
 
         realized = sum(t.pnl or 0 for t in closed)
@@ -373,18 +439,18 @@ class PaperTradingService:
     ) -> Result[PaginatedResult[dict[str, Any]]]:
         """List paper trades with optional filters.
 
-        Scope: the caller's own trades + legacy NULL-owner rows. Pass
-        ``user_id=None`` only for anonymous/public views (legacy rows only).
+        Scope: the caller's own trades. ``user_id=None`` is retained only for
+        internal compatibility and selects legacy NULL-owner rows.
         """
         from core.database import func
-        from core.database import or_ as sa_or
 
         stmt = select(PaperTradeModel)
         count_stmt = select(func.count()).select_from(PaperTradeModel)
-        owner_filter = sa_or(PaperTradeModel.user_id.is_(None), PaperTradeModel.user_id == user_id) \
-            if user_id else PaperTradeModel.user_id.is_(None)
+        owner_filter = PaperTradeModel.user_id == user_id if user_id else PaperTradeModel.user_id.is_(None)
         stmt = stmt.where(owner_filter)
         count_stmt = count_stmt.where(owner_filter)
+        stmt = self._scope_stmt(stmt, PaperTradeModel)
+        count_stmt = self._scope_stmt(count_stmt, PaperTradeModel)
         if status:
             stmt = stmt.where(PaperTradeModel.status == status)
             count_stmt = count_stmt.where(PaperTradeModel.status == status)
@@ -415,12 +481,30 @@ class PaperTradingService:
         symbol: str | None = None,
         market: str | None = None,
         direction: str | None = None,
+        user_id: str | None = None,
     ) -> Result[PaginatedResult[dict[str, Any]]]:
-        """List the signal journal (daily signal snapshots)."""
+        """List the signal journal, scoped to the authenticated owner.
+
+        ``user_id=None`` remains an internal compatibility mode for legacy
+        maintenance callers; HTTP routes always pass a concrete owner so a
+        user cannot read another user's signal history.
+        """
         from core.database import func
 
         stmt = select(PaperSignalSnapshotModel)
         count_stmt = select(func.count()).select_from(PaperSignalSnapshotModel)
+        owner_filter = (
+            or_(
+                PaperSignalSnapshotModel.user_id == user_id,
+                PaperSignalSnapshotModel.user_id.is_(None),
+            )
+            if user_id
+            else PaperSignalSnapshotModel.user_id.is_(None)
+        )
+        stmt = stmt.where(owner_filter)
+        count_stmt = count_stmt.where(owner_filter)
+        stmt = self._scope_stmt(stmt, PaperSignalSnapshotModel, include_public=True)
+        count_stmt = self._scope_stmt(count_stmt, PaperSignalSnapshotModel, include_public=True)
         if symbol:
             stmt = stmt.where(PaperSignalSnapshotModel.symbol == symbol)
             count_stmt = count_stmt.where(PaperSignalSnapshotModel.symbol == symbol)
@@ -447,13 +531,13 @@ class PaperTradingService:
             )
         )
 
-    async def get_equity_history(self, limit: int = 90) -> list[dict[str, Any]]:
+    async def get_equity_history(self, limit: int = 90, user_id: str | None = None) -> list[dict[str, Any]]:
         """Return the daily equity curve (oldest → newest, last ``limit`` rows)."""
-        stmt = (
-            select(PaperEquityModel)
-            .order_by(desc(PaperEquityModel.date))
-            .limit(limit)
-        )
+        stmt = select(PaperEquityModel)
+        if user_id is not None:
+            stmt = stmt.where(PaperEquityModel.user_id == user_id)
+        stmt = self._scope_stmt(stmt, PaperEquityModel)
+        stmt = stmt.order_by(desc(PaperEquityModel.date)).limit(limit)
         rows = list((await self.session.execute(stmt)).scalars().all())
         rows.reverse()
         return [
@@ -469,15 +553,27 @@ class PaperTradingService:
             for r in rows
         ]
 
-    async def _record_equity(self) -> None:
-        """Write today's equity row (upsert by date)."""
+    async def _record_equity(self, *, user_id: str | None = None) -> None:
+        """Write today's equity row for an authenticated owner."""
+        if not user_id:
+            return
         try:
-            dashboard = await self.get_dashboard()
+            dashboard = await self.get_dashboard(user_id=user_id)
             today = utc_now_naive().strftime("%Y-%m-%d")
-            stmt = select(PaperEquityModel).where(PaperEquityModel.date == today)
+            stmt = select(PaperEquityModel).where(
+                PaperEquityModel.date == today,
+                PaperEquityModel.user_id == user_id,
+            )
+            stmt = self._scope_stmt(stmt, PaperEquityModel)
             existing = (await self.session.execute(stmt)).scalar_one_or_none()
             if existing is None:
-                existing = PaperEquityModel(id=new_id("peq"), date=today, equity=0)
+                existing = PaperEquityModel(
+                    id=new_id("peq"),
+                    user_id=user_id,
+                    tenant_id=self.tenant_id,
+                    date=today,
+                    equity=0,
+                )
             existing.equity = dashboard["equity"]
             existing.realized_pnl = dashboard["realized_pnl"]
             existing.open_value = dashboard["unrealized_pnl"]
@@ -492,7 +588,12 @@ class PaperTradingService:
 
     # ── Helpers ────────────────────────────────────────────────────────────
 
-    async def _existing_snapshot_keys(self, signals: list[dict[str, Any]]) -> set[tuple[str, str, str, str]]:
+    async def _existing_snapshot_keys(
+        self,
+        signals: list[dict[str, Any]],
+        *,
+        user_id: str | None = None,
+    ) -> set[tuple[str, str, str, str]]:
         """Return the set of (date, symbol, direction, timeframe) already journaled.
 
         Used to dedupe snapshots so the same signal isn't stored twice when the
@@ -510,7 +611,11 @@ class PaperTradingService:
                 PaperSignalSnapshotModel.symbol,
                 PaperSignalSnapshotModel.direction,
                 PaperSignalSnapshotModel.timeframe,
-            ).where(PaperSignalSnapshotModel.generated_at >= recent)
+            ).where(
+                PaperSignalSnapshotModel.generated_at >= recent,
+                PaperSignalSnapshotModel.user_id == user_id,
+            )
+            stmt = self._scope_stmt(stmt, PaperSignalSnapshotModel, include_public=True)
             rows = (await self.session.execute(stmt)).all()
             for r in rows:
                 keys.add((r[0].strftime("%Y-%m-%d"), r[1], r[2], r[3]))

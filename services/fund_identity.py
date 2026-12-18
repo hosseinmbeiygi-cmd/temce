@@ -213,8 +213,22 @@ async def resolve_matches(
         "fund_isin": None,
         "fund_national_id": None,
         "alias_symbol": None,
+        # This is deliberately separate from the fund-domain id.  It is
+        # populated only by an exact, unique ISIN match in the canonical
+        # instrument registry; symbol-only evidence never creates it.
+        "instrument_id": None,
     }
     if iso:
+        master_row = (
+            await session.execute(
+                text(
+                    "SELECT MIN(id) FROM instrument_master "
+                    "WHERE isin = :isin GROUP BY isin HAVING COUNT(*) = 1"
+                ),
+                {"isin": iso},
+            )
+        ).first()
+        out["instrument_id"] = master_row[0] if master_row else None
         row = (
             await session.execute(
                 text("SELECT id FROM funds WHERE isin = :isin LIMIT 1"), {"isin": iso}

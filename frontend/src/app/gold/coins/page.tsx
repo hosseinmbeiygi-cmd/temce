@@ -16,7 +16,6 @@ import {
 import {
   getSnapshot,
   subscribeGoldWS,
-  putWatchlist,
 } from "@/lib/goldApi";
 import { decisionView } from "@/lib/gold-decision";
 import { GOLD_FALLBACK_POLL_MS, useGoldWS } from "@/hooks/useGoldWS";
@@ -237,25 +236,6 @@ export default function GoldCoinsPage() {
     [qc],
   );
 
-  const [newSymbol, setNewSymbol] = useState("");
-
-  const [watchlistEditing, setWatchlistEditing] = useState(false);
-
-  const onAddSymbol = async () => {
-    if (!newSymbol) return;
-    const wl = await qc.fetchQuery({
-      queryKey: ["gold", "watchlist"],
-      queryFn: async () => {
-        const { symbols } = await (await import("@/lib/goldApi")).getWatchlist();
-        return { symbols };
-      },
-      staleTime: Infinity,
-    });
-    const updated: string[] = [...(wl?.symbols ?? []), newSymbol];
-    await putWatchlist({ symbols: updated });
-    qc.invalidateQueries({ queryKey: ["gold", "watchlist"] });
-    setNewSymbol("");
-  };
 
 
 

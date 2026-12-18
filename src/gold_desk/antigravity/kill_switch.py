@@ -39,11 +39,14 @@ EMERGENCY_ACTION: dict[str, str] = {
 
 @dataclass(frozen=True)
 class KillSwitchStatus:
-    status: Literal["NORMAL", "WARNING", "ACTIVE"]
+    status: Literal["NORMAL", "WARNING", "ACTIVE", "UNKNOWN"]
     directive: str | None
     triggered_rules: list[str] = field(default_factory=list)
     matched_keywords: list[str] = field(default_factory=list)
     reason: str | None = None
+    #: True when the circuit-breaker could not be evaluated because its inputs
+    #: were absent. ``status`` is then ``"UNKNOWN"``, never ``"NORMAL"``.
+    inputs_missing: bool = False
 
 
 def _contains_keyword(text: str, keywords: list[str]) -> list[str]:
@@ -75,7 +78,11 @@ def evaluate_kill_switch(
 ) -> KillSwitchStatus:
     """ارزیابی وضعیت Kill-Switch.
 
-    اولویت: ACTIVE > WARNING > NORMAL
+    اولویت: ACTIVE > WARNING > UNKNOWN > NORMAL
+
+    ``UNKNOWN`` یعنی مدارک کافی برای ارزیابی نبود. نبودِ داده «وضعیت عادی»
+    تفسیر نمی‌شود؛ فراخوان باید آن را مانند WARNING باور کند (تست‌شدن در
+    ``hard_stops.py`` با همان الگوی ``inputs_missing``).
     """
     triggered: list[str] = []
     matched: list[str] = []
@@ -104,6 +111,21 @@ def evaluate_kill_switch(
             if cat in ("war_conflict", "sanctions_shock") and not triggered:
                 # don't auto-ACTIVE on keywords alone, but WARNING
                 pass
+
+    # Nothing could be observed: no 2h price delta, no explicit margin/freeze
+    # signal and no news corpus. Returning NORMAL here would let the signal engine
+    # issue BUY during a data blackout, so the breaker reports UNKNOWN instead.
+    if not triggered and not matched and not news_texts:
+        if ounce_change_2h_pct is None and usd_change_2h_pct is None \
+                and not margin_increased and not market_frozen:
+            return KillSwitchStatus(
+                status="UNKNOWN",
+                directive="عدم ورود جدید تا زمانی که دادهٔ نوسان/مارجین/توقف در دسترس باشد",
+                triggered_rules=[],
+                matched_keywords=[],
+                reason="ورودی‌های لازم برای ارزیابی مدارک breaker فراهم نبود",
+                inputs_missing=True,
+            )
 
     # تصمیم نهایی
     if triggered:

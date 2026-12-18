@@ -8,7 +8,7 @@ import {
   Area, AreaChart, CartesianGrid, ReferenceLine,
 } from "recharts";
 import {
-  FlaskConical, Dices, FlaskRound, Cpu, Rocket, TrendingUp,
+  FlaskConical, Dices, Cpu, Rocket, TrendingUp,
 } from "lucide-react";
 import AppLayout from "@/components/layout/AppLayout";
 import Skeleton from "@/components/Skeleton";
@@ -28,6 +28,19 @@ interface CompareHistoryItem {
   avg_return_pct: number | null;
   notes: string | null;
   created_at: string | null;
+}
+
+function defaultParamsForStrategy(
+  strategies: Record<string, unknown>[] | undefined,
+  strategyName: string,
+): Record<string, unknown> {
+  const selected = (strategies ?? []).find((s) => s.name === strategyName);
+  if (!selected?.params || !Array.isArray(selected.params)) return {};
+  const defaults: Record<string, unknown> = {};
+  for (const param of selected.params as Array<{ name: string; default: unknown }>) {
+    if (param.name !== "instrument_id") defaults[param.name] = param.default ?? "";
+  }
+  return defaults;
 }
 
 interface BacktestResult {
@@ -268,32 +281,22 @@ export default function BacktestPage() {
     commission_pct: 0.35,
     slippage_bps: 10,
     sizing_method: "fixed",
+    data_source: "auto",
     sizing_value: 1000,
     stop_loss_pct: "" as string | number,
     take_profit_pct: "" as string | number,
     benchmark_symbol: "",
   });
 
-  // Get default params for a strategy from the API data
-  const getDefaultParams = (strategyName: string): Record<string, unknown> => {
-    const selected = (strategies ?? []).find((s: Record<string, unknown>) => s.name === strategyName);
-    if (!selected?.params || !Array.isArray(selected.params)) return {};
-    const defaults: Record<string, unknown> = {};
-    for (const p of selected.params as Array<{ name: string; default: unknown }>) {
-      if (p.name !== "instrument_id") defaults[p.name] = p.default ?? "";
-    }
-    return defaults;
-  };
-
   // When strategy changes, set default params from API
   const updateStrategyParams = (strategyName: string) => {
-    const defaults = getDefaultParams(strategyName);
+    const defaults = defaultParamsForStrategy(strategies, strategyName);
     setFormData(prev => ({ ...prev, strategyType: strategyName, strategyParams: defaults }));
   };
 
   // Reset strategy params to defaults
   const resetStrategyParams = () => {
-    const defaults = getDefaultParams(formData.strategyType);
+    const defaults = defaultParamsForStrategy(strategies, formData.strategyType);
     setFormData(prev => ({ ...prev, strategyParams: defaults }));
   };
 
@@ -329,7 +332,7 @@ export default function BacktestPage() {
   useEffect(() => {
     if (strategies && strategies.length > 0 && strategies !== prevStrategies) {
       setPrevStrategies(strategies);
-      setFormData(prev => ({ ...prev, strategyParams: getDefaultParams(prev.strategyType) }));
+      setFormData(prev => ({ ...prev, strategyParams: defaultParamsForStrategy(strategies, prev.strategyType) }));
     }
   }, [strategies, prevStrategies]);
 
@@ -1019,6 +1022,16 @@ export default function BacktestPage() {
             </div>
           </details>
 
+              <label className="text-xs text-surface-400 flex items-center gap-2">
+                منبع دادهٔ بک‌تست
+                <select className="bg-surface-900 border border-surface-700 rounded p-1"
+                  value={formData.data_source}
+                  onChange={e => setFormData({...formData, data_source: e.target.value})}>
+                  <option value="auto">خودکار · دادهٔ ثبت‌شده</option>
+                  <option value="offline_tsetmc">ریزمعاملهٔ تأییدشدهٔ TSETMC · بدون BRSAPI</option>
+                  <option value="official_daily">آرشیو روزانهٔ TSETMC · فقط مشاهده تا تأیید اجرا</option>
+                </select>
+              </label>
           <div className="flex gap-2">
             <button onClick={() => runMutation.mutate({
               name: formData.name,
@@ -1028,6 +1041,7 @@ export default function BacktestPage() {
               commission_pct: formData.commission_pct / 100,
               slippage_bps: formData.slippage_bps,
               sizing_method: formData.sizing_method,
+              data_source: formData.data_source,
               sizing_value: formData.sizing_value,
               stop_loss_pct: formData.stop_loss_pct !== "" ? Number(formData.stop_loss_pct) : null,
               take_profit_pct: formData.take_profit_pct !== "" ? Number(formData.take_profit_pct) : null,

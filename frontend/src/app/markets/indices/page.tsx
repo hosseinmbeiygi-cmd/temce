@@ -3,7 +3,7 @@
 import { useQuery } from "@tanstack/react-query";
 import AppLayout from "@/components/layout/AppLayout";
 import { apiGet, extractArray } from "@/lib/api";
-import { fmtInt, fmtPct } from "@/lib/market-format";
+import { fmtInt } from "@/lib/market-format";
 import { DeltaBadge } from "@/components/dashboard/primitives";
 
 interface IndexRow {

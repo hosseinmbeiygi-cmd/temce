@@ -1,9 +1,9 @@
 // FE-05 — out-of-order frames must not overwrite newer prices, and symbols
 // removed from the subscription must disappear instead of looking live.
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
 
-import { useMarketWebSocket } from "@/hooks/useWebSocket";
+import { MARKET_WS_STALE_MS, useMarketWebSocket } from "@/hooks/useWebSocket";
 
 type Handler = ((event?: { data: string }) => void) | null;
 
@@ -54,6 +54,10 @@ beforeEach(() => {
   vi.stubGlobal("WebSocket", FakeWebSocket);
 });
 
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 describe("useMarketWebSocket ordering (FE-05)", () => {
   it("keeps the newer price when an older frame arrives", () => {
     const { result } = renderHook(() => useMarketWebSocket(["AAA"]));
@@ -64,6 +68,23 @@ describe("useMarketWebSocket ordering (FE-05)", () => {
 
     expect(result.current.prices.get("AAA")?.price).toBe(10);
     expect(result.current.prices.get("AAA")?.timestamp).toBe(2000);
+  });
+
+  it("marks a connected socket stale after the freshness window", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+
+    const { result } = renderHook(() => useMarketWebSocket(["AAA"]));
+    const ws = openSocket();
+
+    push(ws, [{ symbol: "AAA", price: 10, timestamp: 2000 }]);
+    expect(result.current.stale).toBe(false);
+
+    act(() => {
+      vi.advanceTimersByTime(MARKET_WS_STALE_MS);
+    });
+
+    expect(result.current.stale).toBe(true);
   });
 
   it("drops a symbol it unsubscribes from", () => {

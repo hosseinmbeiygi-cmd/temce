@@ -1,8 +1,8 @@
 # گزارش Rate-Limit و NAV در API temce
 
-> تاریخ: ۲۰۲۶-۰۸-۲۹  
+> وضعیت مرجع: ۲۰۲۶-۱۲-۱۳ — این سند با کد فعلی همگام شده است.
 > دامنه: `apps/api/` + `brsapi/` + `core/rate_limit/`  
-> هدف: پاسخ به دو پرسش — (۱) آیا مصرف **۵۰۰ req/5min** و **۱۰۰۰۰ req/day** بلاک می‌شود؟ (۲) NAV فقط متعلق به صندوق‌ها است؟
+> هدف: پاسخ به دو پرسش — (۱) آیا مصرف **۱۰۰۰ req/5min** و **۵۰۰۰ req/day** بلاک می‌شود؟ (۲) NAV فقط متعلق به صندوق‌ها است؟
 
 ---
 
@@ -29,7 +29,7 @@ Client ──HTTP──▶ FastAPI (apps/api) ──HTTP──▶ BrsApi.ir
 | لایه | دامنه | پیش‌فرض | فایل |
 |---|---|---|---|
 | **Inbound Middleware** | per IP + path, sliding 60s | per-endpoint dict یا `300/min` | `apps/api/middleware.py:338` |
-| **Outbound BrsApi — daily** | Tehran TZ | **۴۰۰۰/day** | `brsapi/rate_limiter.py:43` |
+| **Outbound BrsApi — daily** | Tehran TZ | **۵۰۰۰/day** | `brsapi/rate_limiter.py:38` و `brsapi/config.py` |
 | **Outbound BrsApi — 5-min** | sliding 300s | **۱۰۰۰/5min** | `brsapi/rate_limiter.py:44` |
 | **Outbound BrsApi — per category** | token-bucket | ۳۰/min پیش‌فرض | `brsapi/rate_limiter.py:101-102` |
 
@@ -56,11 +56,11 @@ Client ──HTTP──▶ FastAPI (apps/api) ──HTTP──▶ BrsApi.ir
 
 هر درخواست به BrsApi.ir سه لایه را پشت سر می‌گذراند:
 
-1. **Daily counter (Tehran TZ):** ۴۰۰۰/روز. روی ۸۰/۹۰/۹۵/۱۰۰٪ نوتیف می‌فرستد. در `fail_fast=True` با `RateLimitExhaustedError` رد می‌کند.
+1. **Daily counter (Tehran TZ):** ۵۰۰۰/روز. روی ۸۰/۹۰/۹۵/۱۰۰٪ نوتیف می‌فرستد. در `fail_fast=True` با `RateLimitExhaustedError` رد می‌کند.
 2. **5-min sliding window:** ۱۰۰۰/۵min.
 3. **Per-category token-bucket:** مثلاً `tsetmc=30/min`، `codal=...`. refill 0.5/s.
 
-> **چرا daily=4000 نه 5000؟** حاشیه امن زیر سقف واقعی پلن (~5000) تا کلید بلاک نشود. این رفتار در تست `test_scenario_b_real_plan_blocks_long_before_10000` اثبات شد.
+> هر مقدار پایین‌تر مانند ۴۰۰۰ فقط یک override محافظه‌کارانهٔ محیط است و سقف سخت کد را افزایش نمی‌دهد. مقدار پیش‌فرض/حداکثر فعلی ۵۰۰۰ است؛ قرارداد حساب provider باید جداگانه تأیید شود.
 
 ---
 
@@ -101,11 +101,11 @@ Client ──HTTP──▶ FastAPI (apps/api) ──HTTP──▶ BrsApi.ir
 |---|---|---|
 | ۵۰۰ req در ۵ دقیقه (پلن فرضی بزرگ) | ✅ بله، ۵۰۱مین بلاک | `test_scenario_a_5min_cap_500_holds` |
 | ۱۰۰۰۰ req در یک روز (پلن فرضی بزرگ) | ✅ بله، ۱۰۰۰۱مین تا نیمه‌شب | `test_scenario_a_daily_cap_10000_holds` |
-| **پلن واقعی ۴۰۰۰/day** | ✅ **روز ۴۰۰۱ fail-fast می‌دهد؛ ۱۰۰۰۰/day غیرقابل دستیابی** | `test_scenario_b_real_plan_blocks_long_before_10000` |
+| **سقف سخت فعلی ۵۰۰۰/day** | ✅ درخواست فراتر از ۵۰۰۰ fail-fast می‌دهد | `tests/unit/test_brsapi_budget_governor.py::test_exact_5000_boundary_shared_across_file_workers_no_fail_fast` |
 | Status snapshot در ۵۰۰/۱۰۰۰ | `5min_used_pct=50.0` | `test_scenario_b_status_snapshot_at_500_in_5min` |
 | Status snapshot در ۴۰۰۰/۴۰۰۰ | `daily_used_pct=100.0`، `daily_remaining=0` | `test_scenario_b_status_snapshot_at_4000_in_day` |
 
-**نتیجه outbound:** در پلن واقعی، **هرگز به ۱۰۰۰۰ req/day نمی‌رسید** — limiter در ۴۰۰۰ بلاک می‌کند. این رفتار صحیح و عمدی است (safety margin).
+**نتیجه outbound:** درخواست بیشتر از ۵۰۰۰ در روز با سقف سخت داخلی fail-fast می‌شود. سقف واقعی قرارداد provider باید جداگانه از پنل حساب تأیید شود.
 
 ### ۴.۲ Inbound (FastAPI)
 
@@ -152,5 +152,5 @@ pytest tests/unit/test_brsapi_outbound_simulation.py tests/unit/test_api_inbound
 ## ۸. پاسخ کوتاه
 
 1. **۵۰۰ req/5min:** بله بلاک می‌شود (outbound از ۵۰۱، inbound از ۳۱ در ۶۰s).
-2. **۱۰۰۰۰ req/day:** outbound هرگز به آن نمی‌رسد (سقف ۴۰۰۰ fail-fast). inbound در burst مداوم، ۳۰/min × ۱۴۴۰ = ۴۳۲۰۰ سقف تئوری دارد، اما هر چه بالای ۳۰/min بفرستی ۴۲۹ می‌گیری.
+2. **بیش از ۵۰۰۰ req/day:** outbound با سقف سخت ۵۰۰۰ fail-fast می‌شود. inbound محدودیت مستقل خود را دارد و نباید با سقف outbound اشتباه شود.
 3. **NAV:** فقط در `/api/v1/funds/*`. crypto/options/stocks هیچ NAV ندارند.

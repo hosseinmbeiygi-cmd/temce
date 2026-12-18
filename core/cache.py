@@ -268,7 +268,7 @@ class CacheService:
 
         Uses ``GETDEL`` (Redis 6.2+) so concurrent consumers can never both
         read the same value — exactly one caller gets it. Falls back to a
-        plain get+delete for compatibility with older servers.
+        single atomic Lua call for compatibility with older servers.
         """
         client = self._client()
         if client is None:
@@ -277,9 +277,10 @@ class CacheService:
             val = await client.getdel(key)
         except Exception:  # noqa: BLE001 — server may not support GETDEL
             try:
-                val = await client.get(key)
-                if val is not None:
-                    await client.delete(key)
+                val = await client.eval(
+                    "local v = redis.call('GET', KEYS[1]); "
+                    "if v then redis.call('DEL', KEYS[1]) end; return v", 1, key,
+                )
             except Exception as exc:  # noqa: BLE001
                 self._record_failure(exc)
                 return None

@@ -157,6 +157,7 @@ class BatchLoader:
         yet initialised (e.g. during unit tests that pass a mock session).
         """
         import asyncio
+
         from core.database import async_session_factory
 
         t0 = time.perf_counter()

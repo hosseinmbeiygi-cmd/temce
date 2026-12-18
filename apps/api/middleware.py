@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import re
@@ -9,7 +10,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
-from urllib.parse import parse_qsl, urlencode
+from urllib.parse import parse_qsl, unquote, urlencode
 
 from fastapi import Request, Response
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -97,6 +98,19 @@ class TimingMiddleware(BaseHTTPMiddleware):
         start = time.monotonic()
         try:
             response = await call_next(request)
+        except asyncio.CancelledError:
+            # CancelledError is a BaseException: a bare ``except Exception``
+            # let client disconnects bypass this timing path entirely.
+            elapsed = time.monotonic() - start
+            trace_id = getattr(request.state, "trace_id", "-")
+            logger.info(
+                "%s %s -> cancelled (%.3fs) [trace=%s]",
+                request.method,
+                request.url.path,
+                elapsed,
+                trace_id,
+            )
+            raise
         except Exception:
             elapsed = time.monotonic() - start
             trace_id = getattr(request.state, "trace_id", "-")
@@ -257,14 +271,25 @@ class CSRFMiddleware(BaseHTTPMiddleware):
                     },
                 )
 
-            # Double-submit token for cookie-authenticated browsers: the JWT
+            # Double-submit token for cookie-authenticated browsers: the refresh
             # cookie is an ambient credential, so state-changing requests must
             # echo the CSRF cookie in a header. Bearer-only clients carry no
             # ambient credential and stay exempt.
+            #
+            # A MISSING csrf cookie is a recovery case, not an attack: the csrf
+            # cookie used to be a browser-session cookie while the refresh
+            # cookie lives for 30 days, so a browser restart left exactly that
+            # state and login deadlocked (CSRF_BLOCKED on every attempt, with
+            # nothing but a successful login able to mint the missing cookie).
+            # Cross-site browser requests are already rejected above by the
+            # Origin/Referer + Sec-Fetch-Site checks, and SameSite=Lax keeps
+            # the refresh cookie off cross-site posts — so a missing pair is
+            # minted on the response instead of deadlocking. A header that
+            # MISMATCHES an existing cookie is still a hard rejection.
             if request.cookies.get(app_settings.auth_cookie_name):
                 expected = request.cookies.get(app_settings.csrf_cookie_name)
                 provided = request.headers.get(app_settings.csrf_header_name)
-                if not expected or provided != expected:
+                if expected and provided != expected:
                     logger.warning(
                         "CSRF token missing or mismatched: %s %s",
                         request.method,
@@ -281,18 +306,25 @@ class CSRFMiddleware(BaseHTTPMiddleware):
 
         response = await call_next(request)
 
-        # Session login: issue the double-submit token alongside the auth cookie.
+        # Keep the csrf cookie paired with the session cookie: mint it on any
+        # response to a client that has (or just received) the refresh cookie
+        # but lost its csrf pair — first login, a browser restart, a cleared
+        # cookie. Lifetime mirrors the refresh cookie so the pair expires
+        # together instead of drifting into the deadlocked state.
         if (
-            request.method in self._UNSAFE_METHODS
+            not request.cookies.get(app_settings.csrf_cookie_name)
             and not exempt
-            and not request.cookies.get(app_settings.csrf_cookie_name)
-            and app_settings.auth_cookie_name in response.headers.get("set-cookie", "")
+            and (
+                request.cookies.get(app_settings.auth_cookie_name)
+                or app_settings.auth_cookie_name in response.headers.get("set-cookie", "")
+            )
         ):
             response.set_cookie(
                 app_settings.csrf_cookie_name,
                 secrets.token_urlsafe(32),
                 httponly=False,
                 samesite="lax",
+                max_age=app_settings.refresh_token_expire_days * 24 * 3600,
             )
         return response
 
@@ -576,8 +608,6 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         routes = getattr(getattr(app, "router", None), "routes", None)
         if not routes:
             # No route table to resolve against — keep the decoded raw path.
-            from urllib.parse import unquote
-
             return unquote(request.url.path)
 
         cache_key = (request.method, request.url.path)
@@ -585,6 +615,16 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if cached is not None:
             return cached
 
+        # Starlette ≥0.52 wraps include_router() in `_IncludedRouter`, which
+        # FULL-matches but carries no `.path` (audit AUTH-23: every request
+        # then resolved to "<unmatched>" and ALL endpoints shared one bucket
+        # per IP — 10 refreshes + 10 logins 429'd the 11th login). For a
+        # matched-but-pathless wrapper fall back to the raw request path so
+        # every real endpoint keeps its own bucket; only genuinely unmatched
+        # (404) paths stay on the shared bucket, preserving the anti-minting
+        # property for random-URL probing. Residual trade-off: parameterized
+        # endpoints behind wrappers get per-URL buckets instead of one
+        # per-pattern bucket.
         pattern = "<unmatched>"
         partial: str | None = None
         for candidate in routes:
@@ -593,11 +633,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             except Exception:  # noqa: BLE001 — a broken route must not break rate limiting
                 continue
             if match == Match.FULL:
-                pattern = getattr(candidate, "path", pattern)
+                pattern = getattr(candidate, "path", None) or unquote(request.url.path)
                 partial = None
                 break
             if match == Match.PARTIAL and partial is None:
-                partial = getattr(candidate, "path", None)
+                partial = getattr(candidate, "path", None) or unquote(request.url.path)
         if partial is not None:
             pattern = partial
 

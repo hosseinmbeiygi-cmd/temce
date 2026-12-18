@@ -25,6 +25,8 @@ from dotenv import load_dotenv
 from psycopg2.extras import execute_values
 from requests.adapters import HTTPAdapter
 
+from brsapi.rate_limiter import DEFAULT_GLOBAL_5MIN_LIMIT, DEFAULT_GLOBAL_DAILY_LIMIT
+
 # متغیرهای .env (DB_HOST/DB_PASSWORD/...) را قبل از ساخت PG_CONFIG بارگذاری کن
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
@@ -38,15 +40,23 @@ if not API_KEY:
         "هاردکد کردن کلید در سورس ممنوع است."
     )
 
-DAILY_LIMIT = 10000          # سقف روزانه قطعی
-# محدودیت نرخ: هدف ≈۱۰۰۰ ریکوئست در ۵ دقیقه (≈۳٫۳ ریکوئست/ثانیه).
-# نرخ مؤثر = max(1/MIN_DELAY_PER_REQ , MAX_PER_BURST/BURST_WINDOW) ⇒ اینجا ۳٫۳۳/ثانیه.
-MAX_PER_BURST = 40           # سقف ریکوئست در هر بازه ۱۰ ثانیه‌ای (سقف پشتیبان ۴/ثانیه)
+DAILY_LIMIT = DEFAULT_GLOBAL_DAILY_LIMIT  # سقف روزانه امن provider
+# سقف مرکزی ۳۰۰ درخواست در ۵ دقیقه؛ برای پنجرهٔ ۱۰ ثانیه‌ای معادل ۱۰ است.
+MAX_PER_BURST = DEFAULT_GLOBAL_5MIN_LIMIT // 30
 BURST_WINDOW = 10            # بازه ۱۰ ثانیه‌ای
-MIN_DELAY_PER_REQ = 0.3      # حداقل فاصله بین دو ریکوئست (ثانیه) — عامل تعیین‌کننده نرخ
+MIN_DELAY_PER_REQ = 1.0      # حداقل فاصله برای باقی‌ماندن زیر ۳۰۰/۵ دقیقه
 MAX_WORKERS = 16             # تعداد ترد پایدار (نرخ را در صورت تأخیر بالای پاسخ حفظ می‌کند؛ خود محدودکننده فراتر نمی‌رود)
 MAX_ATTEMPTS = 3             # تلاش برای خطاهای گذرا (شبکه/5xx) — هر تلاش سهمیه می‌خورد
 TRANSIENT_HTTP = (500, 502, 503, 504)
+
+
+def require_live_enabled() -> None:
+    """Fail closed unless a caller explicitly enables direct provider traffic."""
+    if os.environ.get("BRSAPI_ENABLED", "false").strip().lower() not in {"1", "true", "yes"}:
+        raise RuntimeError(
+            "BRSAPI_ENABLED=true is required for the legacy direct downloader; "
+            "DB-only mode remains active by default."
+        )
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "transactions_data")
@@ -244,6 +254,10 @@ class RateLimiter:
 
     def __init__(self, daily_limit=DAILY_LIMIT, burst_limit=MAX_PER_BURST, burst_window=BURST_WINDOW,
                  now_fn=time.time, mono_fn=time.monotonic, run_budget=None):
+        if daily_limit < 1 or daily_limit > DAILY_LIMIT:
+            raise ValueError(f"daily_limit must be between 1 and {DAILY_LIMIT}")
+        if burst_limit < 1:
+            raise ValueError("burst_limit must be positive")
         self.daily_limit = daily_limit
         self.burst_limit = burst_limit
         self.burst_window = burst_window
@@ -575,6 +589,8 @@ def extract_all_symbols(limiter):
     if not allowed:
         raise RuntimeError(f"سقف درخواست پیش از دریافت فهرست نمادها تکمیل شده است ({count_or_reason}).")
     try:
+        from brsapi.legacy_guard import require_governed_transport
+        require_governed_transport()
         url = f"{BASE_URL}/Tsetmc/AllSymbols.php"
         resp = requests.get(
             url,
@@ -930,6 +946,8 @@ class SmartCollector:
         return session
 
     def fetch_transaction(self, task):
+        from brsapi.legacy_guard import require_governed_transport
+        require_governed_transport()
         symbol, date_str, out_path = task
 
         if self.stop_event.is_set():
@@ -1154,6 +1172,7 @@ class SmartCollector:
                 curr += timedelta(days=1)
 
     def run(self):
+        require_live_enabled()
         logging.info(
             f"آماده‌سازی صف کارها: {len(self.symbols)} نماد | "
             f"{self.start_date.strftime('%Y-%m-%d')} تا {self.end_date.strftime('%Y-%m-%d')} | "
@@ -1206,7 +1225,7 @@ class SmartCollector:
                         logging.INFO,
                     )
                 elif daily_stop:
-                    _finish("سقف ۱۰,۰۰۰ درخواست (روزانه/۲۴ ساعته) پر شد. کار تا آزادشدن ظرفیت متوقف می‌شود.", logging.INFO)
+                    _finish("سقف ۱٬۵۰۰ درخواست روزانه پر شد. کار تا آزادشدن ظرفیت متوقف می‌شود.", logging.INFO)
                 else:
                     _finish("دانلودگر پس از خطای API متوقف شد؛ اجرای مجدد خودکار انجام نمی‌شود.", logging.ERROR)
                 return
@@ -1218,7 +1237,7 @@ class SmartCollector:
                 _finish("دانلودگر پس از خطای API متوقف شد؛ اجرای مجدد خودکار انجام نمی‌شود.", logging.ERROR)
                 return
             if daily_stop:
-                _finish("سقف ۱۰,۰۰۰ درخواست (روزانه/۲۴ ساعته) پر شد. کار تا آزادشدن ظرفیت متوقف می‌شود.", logging.INFO)
+                _finish("سقف ۱٬۵۰۰ درخواست روزانه پر شد. کار تا آزادشدن ظرفیت متوقف می‌شود.", logging.INFO)
                 return
             if run_stop:
                 _finish(
@@ -1254,7 +1273,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     try:
-        run_budget = min(args.max_requests, DAILY_LIMIT) if args.max_requests else None
+        if args.max_requests is not None and args.max_requests > DAILY_LIMIT:
+            raise ValueError(f"--max-requests نمی‌تواند بیشتر از سقف امن {DAILY_LIMIT} باشد.")
+        run_budget = args.max_requests
         if run_budget is not None and run_budget < 1:
             raise ValueError("--max-requests باید حداقل ۱ باشد.")
 

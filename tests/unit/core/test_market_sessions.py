@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import time
+from datetime import datetime, time
 
 
 def test_market_session_bours_open():
@@ -34,8 +34,21 @@ def test_market_session_pre_open():
     from core.time.market_sessions import MarketSession
 
     session = MarketSession()
-    assert session.is_pre_open(current_time=time(8, 30)) is True
+    assert session.is_pre_open(current_time=time(8, 44)) is False
+    assert session.is_pre_open(current_time=time(8, 45)) is True
     assert session.is_pre_open(current_time=time(9, 30)) is False
+
+
+def test_pre_open_is_not_a_tradable_market_session():
+    from core.time.market_sessions import get_current_session, is_market_open
+
+    before_preopen = get_current_session(datetime(2026, 1, 5, 8, 44))
+    preopen = get_current_session(datetime(2026, 1, 5, 8, 45))
+
+    assert before_preopen.name == "closed"
+    assert preopen.name == "pre_open"
+    assert is_market_open(datetime(2026, 1, 5, 8, 45)) is False
+    assert is_market_open(datetime(2026, 1, 5, 9, 1)) is True
 
 
 def test_market_session_post_close():

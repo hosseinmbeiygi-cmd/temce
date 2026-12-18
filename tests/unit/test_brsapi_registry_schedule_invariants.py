@@ -9,7 +9,10 @@ daily quota or silently not firing a job.
 
 from __future__ import annotations
 
+import datetime as dt
+
 import pytest
+import pytz
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
@@ -21,6 +24,7 @@ _REALTIME_MARKET_JOBS = (
     "brsapi_all_symbols",
     "brsapi_index",
     "brsapi_index_farabours",
+    "brsapi_index_selected",
     "brsapi_options",
     "brsapi_ime_futures",
     "brsapi_ime_options",
@@ -59,6 +63,41 @@ def test_realtime_market_jobs_are_market_hours_gated() -> None:
         assert job.market_hours_only, f"{name} lost its market-hours gate"
 
 
+def test_all_three_index_feeds_run_every_minute_with_the_correct_type() -> None:
+    registry = get_brsapi_job_registry()
+    expected = {
+        "brsapi_index": "1",
+        "brsapi_index_farabours": "2",
+        "brsapi_index_selected": "3",
+    }
+    for name, index_type in expected.items():
+        job = registry.get(name)
+        assert job is not None
+        assert job.cron == 60
+        assert job.params == {"type": index_type}
+
+
+def test_all_symbols_feed_runs_every_minute_for_all_five_market_groups() -> None:
+    job = get_brsapi_job_registry().get("brsapi_all_symbols")
+    assert job is not None
+    assert job.cron == "*/1 8-12 * * *"
+    assert job.market_hours_only is True
+
+
+def test_all_symbols_feed_starts_at_pre_open_tehran() -> None:
+    trigger = CronTrigger.from_crontab(
+        get_brsapi_job_registry().get("brsapi_all_symbols").cron,
+        timezone=pytz.timezone("Asia/Tehran"),
+    )
+    before_pre_open = pytz.timezone("Asia/Tehran").localize(dt.datetime(2026, 12, 6, 8, 44))
+    next_fire = trigger.get_next_fire_time(None, before_pre_open)
+
+    assert next_fire is not None
+    # Cron wakes on every minute in the 08:00 hour; the market-hours gate,
+    # not cron, rejects 08:44 and admits the first actual fetch at 08:45.
+    assert (next_fire.hour, next_fire.minute) == (8, 44)
+
+
 def test_unimplemented_placeholder_job_is_not_scheduled() -> None:
     """A no-op job must be disabled, not scheduled.
 
@@ -85,6 +124,13 @@ def test_codal_job_uses_wider_office_hours_window() -> None:
     # wider 08:00-18:00 window rather than the trading session.
     assert job.market_hours_only is True
     assert job.codal_window is True
+
+
+def test_codal_free_tier_schedule_stays_within_twenty_daily_requests() -> None:
+    job = get_brsapi_job_registry().get("brsapi_codal")
+    assert job is not None
+    # 08:00–18:00 at one request/hour is below the documented free daily cap.
+    assert job.cron == 3600
 
 
 def test_apscheduler_registration_succeeds_with_unique_ids() -> None:

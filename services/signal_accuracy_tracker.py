@@ -41,6 +41,10 @@ class SignalOutcome:
     signal_confidence: float
     ml_score: float | None = None
     rule_score: float | None = None
+    # Original point-in-time generation timestamp.  It must not be replaced
+    # with the queue flush time, otherwise historical evidence cannot be
+    # evaluated against the snapshot that produced the signal.
+    generated_at: datetime | None = None
 
 
 class SignalAccuracyTracker:
@@ -98,6 +102,14 @@ class SignalAccuracyTracker:
         """Evaluate a signal against actual price movement."""
         direction = signal.get("direction", "hold")
         signal_price = signal.get("price", entry_price)
+        generated_at = signal.get("generated_at")
+        if isinstance(generated_at, str):
+            with contextlib.suppress(ValueError, TypeError):
+                generated_at = datetime.fromisoformat(generated_at.replace("Z", "+00:00"))
+        if isinstance(generated_at, datetime) and generated_at.tzinfo is not None:
+            generated_at = generated_at.astimezone(UTC).replace(tzinfo=None)
+        if not isinstance(generated_at, datetime):
+            generated_at = None
 
         # Compute actual return
         # Use >= / <= so a zero-move (flat market, very common for currency/
@@ -165,6 +177,7 @@ class SignalAccuracyTracker:
             signal_confidence=signal.get("confidence", 0.0),
             ml_score=signal.get("ml_score"),
             rule_score=signal.get("rule_score"),
+            generated_at=generated_at,
         )
 
     async def get_accuracy_by_market(
@@ -188,7 +201,15 @@ class SignalAccuracyTracker:
                 # Only buy/sell signals have a tradable outcome; hold/wait rows
                 # are recorded as "always correct" and would otherwise inflate
                 # accuracy (e.g. IME showing 100% from holds).
-                where_clause = "WHERE outcome_set_at >= :cutoff AND direction IN ('buy', 'sell')"
+                where_clause = (
+                    "WHERE outcome_set_at >= :cutoff "
+                    "AND outcome_set_at IS NOT NULL "
+                    "AND generated_at IS NOT NULL "
+                    "AND outcome_set_at >= generated_at "
+                    "AND actual_return_pct IS NOT NULL "
+                    "AND direction_correct IS NOT NULL "
+                    "AND direction IN ('buy', 'sell')"
+                )
                 params: dict[str, Any] = {"cutoff": cutoff}
                 if market:
                     where_clause += " AND market = :market"
@@ -259,6 +280,11 @@ class SignalAccuracyTracker:
                            AVG(actual_return_pct) as avg_return
                     FROM signal_accuracy
                     WHERE symbol = :symbol AND outcome_set_at >= :cutoff
+                      AND outcome_set_at IS NOT NULL
+                      AND generated_at IS NOT NULL
+                      AND outcome_set_at >= generated_at
+                      AND actual_return_pct IS NOT NULL
+                      AND direction_correct IS NOT NULL
                       AND direction IN ('buy', 'sell')
                     GROUP BY source, direction
                     ORDER BY total DESC
@@ -296,8 +322,8 @@ class SignalAccuracyTracker:
     def _count_unavailable_read(reason: str = "no_database") -> None:
         """Count an unavailable accuracy read so it is never silent (audit S2)."""
         with contextlib.suppress(Exception):
-            from apps.api.metrics import get_prometheus_exporter
+            from integrations.observability.prometheus_exporter import get_shared_exporter
 
-            get_prometheus_exporter().inc(
+            get_shared_exporter().inc(
                 "accuracy_tracking_read_unavailable_total", labels={"reason": reason}
             )

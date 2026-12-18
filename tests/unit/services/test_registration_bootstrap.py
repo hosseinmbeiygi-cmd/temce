@@ -45,6 +45,20 @@ class _Session:
         self.flushes += 1
 
 
+class _OrderedSession(_Session):
+    def __init__(self) -> None:
+        super().__init__(0)
+        self.events: list[str] = []
+
+    def add(self, obj: Any) -> None:
+        super().add(obj)
+        self.events.append(type(obj).__name__)
+
+    async def flush(self) -> None:
+        self.events.append("flush")
+        await super().flush()
+
+
 async def _register(total_users: int) -> tuple[Any, dict[str, Any]]:
     session = _Session(total_users)
     service = UserService(session)
@@ -74,3 +88,19 @@ async def test_operator_dial_disables_the_bootstrap(monkeypatch: pytest.MonkeyPa
     _, user = await _register(0)
 
     assert user["roles"] == ["user"]
+
+
+async def test_personal_tenant_flushes_subscription_before_subscription_item() -> None:
+    session = _OrderedSession()
+    service = UserService(session)
+    user = type("User", (), {"id": "usr_test", "username": "owner", "full_name": "Owner"})()
+
+    await service._ensure_personal_tenant(user)
+
+    tenant_index = session.events.index("TenantModel")
+    membership_index = session.events.index("TenantMembershipModel")
+    subscription_index = session.events.index("SubscriptionModel")
+    first_flush_index = session.events.index("flush")
+    second_flush_index = session.events.index("flush", first_flush_index + 1)
+    item_index = session.events.index("SubscriptionItemModel")
+    assert tenant_index < first_flush_index < membership_index < subscription_index < second_flush_index < item_index

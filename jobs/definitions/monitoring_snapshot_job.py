@@ -14,7 +14,7 @@ market_data_quality_events (keyed on source+instrument+created_at minute).
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 from sqlalchemy import text
 

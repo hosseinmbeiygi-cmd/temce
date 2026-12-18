@@ -143,6 +143,23 @@ class TestKillSwitchEndpoints:
         r = client.post("/api/v1/system/kill-switch/revive", json={})
         assert r.status_code == 422
 
+    def test_revive_forbidden_for_non_admin_even_with_claimed_roles(self):
+        client = _client_with_user(_trader_user())
+        r = client.post(
+            "/api/v1/system/kill-switch/revive",
+            json={"approver_roles": ["admin", "quant"]},
+        )
+        assert r.status_code == 403
+
+    def test_revive_rejects_approver_roles_not_present_in_caller_token(self):
+        client = _client_with_user(_admin_user())
+        r = client.post(
+            "/api/v1/system/kill-switch/revive",
+            json={"approver_roles": ["admin", "quant"]},
+        )
+        assert r.status_code == 403
+        assert "caller" in r.json()["detail"].lower()
+
 
 class TestPermissionCheck:
     def test_admin_sees_kill_switch(self):

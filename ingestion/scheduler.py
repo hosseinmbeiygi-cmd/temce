@@ -2,10 +2,15 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, time
-from zoneinfo import ZoneInfo
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from core.logging import get_logger
+from jobs.market_hours import (
+    is_market_holiday_calendar_covered,
+    is_market_holiday_calendar_verified,
+    load_market_holidays,
+)
 
 from .config import IngestionConfig
 
@@ -61,16 +66,30 @@ class MarketScheduler:
                 )
             await asyncio.sleep(remaining)
 
-    def _in_market_hours(self) -> bool:
+    def _in_market_hours(self, now: datetime | None = None) -> bool:
         if not self._config.market_hours_enabled:
             return True
-        # ING-11: ZoneInfo handles DST transitions and leap-second corrections;
-        # a fixed UTC+3:30 offset silently drifts during Iran's daylight-saving
-        # period (last Wednesday of Farvardin through last Wednesday of Shahrivar).
-        tz = ZoneInfo("Asia/Tehran")
-        now = datetime.now(tz).time()
-        open_t = time.fromisoformat(self._config.market_open)
-        close_t = time.fromisoformat(self._config.market_close)
-        if open_t <= close_t:
-            return open_t <= now <= close_t
-        return now >= open_t or now <= close_t
+        # ING-11: ZoneInfo handles the configured Tehran timezone.  Ingestion
+        # is market-sensitive, so an unknown calendar must never release a
+        # provider request and burn the shared BrsApi budget.
+        try:
+            tz = ZoneInfo(self._config.market_timezone)
+            current = now or datetime.now(tz)
+            current = current.replace(tzinfo=tz) if current.tzinfo is None else current.astimezone(tz)
+            if current.weekday() in {3, 4}:  # Thursday and Friday
+                return False
+            if not is_market_holiday_calendar_verified():
+                return False
+            if not is_market_holiday_calendar_covered(current.date()):
+                return False
+            if current.date() in load_market_holidays():
+                return False
+            current_time = current.time()
+            open_t = time.fromisoformat(self._config.market_open)
+            close_t = time.fromisoformat(self._config.market_close)
+            if open_t <= close_t:
+                return open_t <= current_time <= close_t
+            return current_time >= open_t or current_time <= close_t
+        except Exception:  # noqa: BLE001 — unknown market status fails closed
+            logger.warning("Ingestion market-hours check failed; skipping tick", exc_info=True)
+            return False

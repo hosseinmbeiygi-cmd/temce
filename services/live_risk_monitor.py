@@ -21,6 +21,10 @@ class RiskCheckResult:
     rule: str
     triggered: bool
     details: dict[str, Any] = field(default_factory=dict)
+    # Routing metadata is kept out of ``details`` so it cannot accidentally
+    # appear in a user-facing notification payload.
+    owner_id: str | None = None
+    tenant_id: str | None = None
 
 
 class LiveRiskMonitorService:
@@ -34,9 +38,14 @@ class LiveRiskMonitorService:
         self,
         session: Any = None,
         thresholds: RiskThresholds | None = None,
+        owner_id: str | None = None,
+        tenant_id: str | None = None,
     ) -> None:
         self._session = session
         self._thresholds = thresholds or RiskThresholds()
+        self._owner_id = owner_id
+        self._tenant_id = tenant_id
+        self._notification_session = session
 
     @property
     def thresholds(self) -> RiskThresholds:
@@ -55,27 +64,40 @@ class LiveRiskMonitorService:
         results: list[RiskCheckResult] = []
 
         try:
-            from core.database import get_session
             from models.portfolio import PortfolioModel
             from repositories.portfolio_repository import PortfolioRepository
 
-            async for session in get_session():
+            async for session in self._iter_sessions():
                 repo = PortfolioRepository(session)
                 from core.database import select
 
+                stmt = select(PortfolioModel)
                 if portfolio_id:
-                    stmt = select(PortfolioModel).where(PortfolioModel.id == portfolio_id)
+                    stmt = stmt.where(PortfolioModel.id == portfolio_id)
+                if self._owner_id is not None:
+                    stmt = stmt.where(PortfolioModel.owner == self._owner_id)
+                if self._tenant_id is not None:
+                    stmt = stmt.where(PortfolioModel.tenant_id == self._tenant_id)
+
+                if portfolio_id:
                     res = await session.execute(stmt)
-                    portfolios = [res.scalar_one()]
+                    portfolio = res.scalar_one_or_none()
+                    portfolios = [portfolio] if portfolio is not None else []
                 else:
-                    stmt = select(PortfolioModel)
                     res = await session.execute(stmt)
                     portfolios = list(res.scalars().all())
+
+                self._notification_session = session
 
                 for portfolio in portfolios:
                     if not portfolio.id:
                         continue
-                    positions_res = await repo.get_positions(portfolio.id)
+                    if self._tenant_id is None:
+                        positions_res = await repo.get_positions(portfolio.id)
+                    else:
+                        positions_res = await repo.get_positions(
+                            portfolio.id, tenant_id=self._tenant_id
+                        )
                     if not positions_res.success or not positions_res.value:
                         continue
 
@@ -84,19 +106,29 @@ class LiveRiskMonitorService:
                     current_value = portfolio.current_value or 0.0
 
                     # Stop-loss check
-                    stop_results = self._check_stop_loss(positions)
+                    stop_results = self._tag_results(
+                        self._check_stop_loss(positions), portfolio
+                    )
                     results.extend(stop_results)
 
                     # Drawdown check
-                    dd_results = self._check_drawdown(portfolio.name, initial_capital, current_value)
+                    dd_results = self._tag_results(
+                        self._check_drawdown(portfolio.name, initial_capital, current_value),
+                        portfolio,
+                    )
                     results.extend(dd_results)
 
                     # Concentration check
-                    conc_results = self._check_concentration(portfolio.name, positions)
+                    conc_results = self._tag_results(
+                        self._check_concentration(portfolio.name, positions), portfolio
+                    )
                     results.extend(conc_results)
 
                     # Daily loss limit (uses unrealized_pnl total vs initial capital)
-                    daily_results = self._check_daily_loss(portfolio.name, initial_capital, positions)
+                    daily_results = self._tag_results(
+                        self._check_daily_loss(portfolio.name, initial_capital, positions),
+                        portfolio,
+                    )
                     results.extend(daily_results)
 
                 break  # single iteration over get_session
@@ -114,6 +146,26 @@ class LiveRiskMonitorService:
         if triggered:
             await self._send_alerts(triggered)
 
+        return results
+
+    async def _iter_sessions(self):
+        """Yield the injected session in tests/controlled jobs, else DB scope."""
+        if self._session is not None:
+            yield self._session
+            return
+
+        from core.database import get_session
+
+        async for session in get_session():
+            yield session
+
+    @staticmethod
+    def _tag_results(results: list[RiskCheckResult], portfolio: Any) -> list[RiskCheckResult]:
+        owner_id = str(getattr(portfolio, "owner", "") or "").strip() or None
+        tenant_id = str(getattr(portfolio, "tenant_id", "") or "").strip() or None
+        for result in results:
+            result.owner_id = owner_id
+            result.tenant_id = tenant_id
         return results
 
     def _check_stop_loss(self, positions: list[dict[str, Any]]) -> list[RiskCheckResult]:
@@ -198,45 +250,76 @@ class LiveRiskMonitorService:
         )]
 
     async def _send_alerts(self, triggered: list[RiskCheckResult]) -> None:
-        """Send notifications for all triggered risk rules via Telegram."""
+        """Send alerts only to the owner attached to the triggering portfolio.
+
+        A scheduled all-portfolio scan is an internal operation, not permission
+        to use the global Telegram chat. Missing owner/chat linkage fails closed.
+        """
         try:
             from integrations.notifications import TelegramSender
-            sender = TelegramSender()
 
+            by_owner: dict[str, list[RiskCheckResult]] = {}
             for result in triggered:
-                rule = result.rule
-                d = result.details
+                if result.owner_id:
+                    by_owner.setdefault(result.owner_id, []).append(result)
 
-                if rule == "stop_loss":
-                    stop_price = float(d.get("avg_cost", 0) or 0) * (
-                        1 - self._thresholds.stop_loss_pct / 100
-                    )
-                    msg = (
-                        f"⚠️ حد ضرر {d.get('symbol', '?')}: قیمت فعلی "
-                        f"{d.get('current_price', 0)} زیر {stop_price:.0f} "
-                        f"(زیان {d.get('loss_pct', 0)}%)"
-                    )
-                elif rule == "drawdown":
-                    msg = (
-                        f"⚠️ افت سرمایه: {d.get('drawdown_pct', 0)}% "
-                        f"(حد {self._thresholds.max_drawdown_pct}%)"
-                    )
-                elif rule == "concentration":
-                    msg = (
-                        f"⚠️ تمرکز موقعیت {d.get('symbol', '?')}: "
-                        f"{d.get('weight_pct', 0)}% "
-                        f"(حد {self._thresholds.max_position_concentration_pct}%)"
-                    )
-                elif rule == "daily_loss":
-                    msg = (
-                        f"⚠️ زیان روزانه: {d.get('total_unrealized_pnl', 0)} "
-                        f"(حد {self._thresholds.daily_loss_limit_pct}%)"
-                    )
-                else:
-                    msg = f"Risk alert: {rule} — {d}"
+            for owner_id, owner_results in by_owner.items():
+                chat_id = await self._telegram_chat_id(owner_id)
+                if not chat_id:
+                    logger.info("Risk alert skipped: Telegram chat is not linked for owner=%s", owner_id)
+                    continue
+                sender = TelegramSender(chat_id=chat_id)
+                for result in owner_results:
+                    rule = result.rule
+                    d = result.details
 
-                await sender.send(msg)
-                logger.warning("Risk alert sent: %s — %s", rule, d)
+                    if rule == "stop_loss":
+                        stop_price = float(d.get("avg_cost", 0) or 0) * (
+                            1 - self._thresholds.stop_loss_pct / 100
+                        )
+                        msg = (
+                            f"⚠️ حد ضرر {d.get('symbol', '?')}: قیمت فعلی "
+                            f"{d.get('current_price', 0)} زیر {stop_price:.0f} "
+                            f"(زیان {d.get('loss_pct', 0)}%)"
+                        )
+                    elif rule == "drawdown":
+                        msg = (
+                            f"⚠️ افت سرمایه: {d.get('drawdown_pct', 0)}% "
+                            f"(حد {self._thresholds.max_drawdown_pct}%)"
+                        )
+                    elif rule == "concentration":
+                        msg = (
+                            f"⚠️ تمرکز موقعیت {d.get('symbol', '?')}: "
+                            f"{d.get('weight_pct', 0)}% "
+                            f"(حد {self._thresholds.max_position_concentration_pct}%)"
+                        )
+                    elif rule == "daily_loss":
+                        msg = (
+                            f"⚠️ زیان روزانه: {d.get('total_unrealized_pnl', 0)} "
+                            f"(حد {self._thresholds.daily_loss_limit_pct}%)"
+                        )
+                    else:
+                        msg = f"Risk alert: {rule} — {d}"
+
+                    await sender.send(msg)
+                    logger.warning("Risk alert sent: %s — owner=%s", rule, owner_id)
 
         except Exception as e:
             logger.error("Failed to send risk alerts: %s", e)
+
+    async def _telegram_chat_id(self, owner_id: str) -> str:
+        session = self._notification_session
+        if session is None:
+            return ""
+        try:
+            from core.database import select
+            from models.user import UserModel
+
+            result = await session.execute(
+                select(UserModel.telegram_chat_id).where(UserModel.id == owner_id)
+            )
+            row = result.first()
+            return str(row[0] or "").strip() if row else ""
+        except Exception as exc:
+            logger.warning("Risk alert owner lookup failed: %s", exc)
+            return ""

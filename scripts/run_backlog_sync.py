@@ -11,7 +11,7 @@ Steps:
      heavy file means the server-side usage counter is still above the plan
      threshold and the run aborts (the key/plan is not ready yet).
   2. Budget plan - the daily budget (default BRSAPI_GLOBAL_DAILY_LIMIT,
-     currently 4,000) is split across the requested jobs in priority order;
+     currently 1,500) is split across the requested jobs in priority order;
      candlesticks cost 3 requests/symbol (types 3/2/1), the others 1.
   3. Run - each job processes its symbols through the registry backfill
      logic (missing-first ordering, per-symbol error handling) and the
@@ -21,7 +21,7 @@ Usage:
     python scripts/run_backlog_sync.py --dry-run              # readiness + plan only
     python scripts/run_backlog_sync.py                        # real-legal -> symbol-details -> candlesticks
     python scripts/run_backlog_sync.py --jobs real-legal      # single job
-    python scripts/run_backlog_sync.py --budget 4000
+    python scripts/run_backlog_sync.py --budget 1500
 
 NOTE: the budget governor (brsapi/budget.py) now ENFORCES the once-per-day
 rule — the persisted daily counter (Redis/file, shared across restarts and
@@ -78,6 +78,16 @@ JOB_ALIASES = {
     "candlesticks": "brsapi_candlesticks_all",
     "candlestick": "brsapi_candlesticks_all",
 }
+
+
+def resolve_job_names(requested: str) -> list[str]:
+    """Resolve supported CLI aliases without rebuilding the 3-tuple job plan."""
+    available = {job_name for job_name, _, _ in JOB_PLAN}
+    return [
+        name
+        for alias in (item.strip() for item in requested.split(",") if item.strip())
+        if (name := JOB_ALIASES.get(alias, alias)) in available
+    ]
 
 
 async def check_ready(client: BrsApiClient) -> tuple[bool, str]:
@@ -171,9 +181,10 @@ async def main(argv: list[str] | None = None) -> int:
 
     # ---- Budget plan -------------------------------------------------
     jobs = []
+    available_jobs = {job_name for job_name, _, _ in JOB_PLAN}
     for alias in (j.strip() for j in args.jobs.split(",") if j.strip()):
         name = JOB_ALIASES.get(alias, alias)
-        if name not in dict(JOB_PLAN):
+        if name not in available_jobs:
             _p(f"  [!] Unknown job: {alias} (skip)")
             continue
         jobs.append(name)

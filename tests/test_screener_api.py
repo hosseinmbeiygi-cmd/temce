@@ -1,32 +1,36 @@
-"""Test the actual screener API endpoint."""
-import asyncio
-import sys
+"""HTTP regression test for the mounted stock screener."""
 
-sys.path.insert(0, '.')
+from unittest.mock import AsyncMock
 
-from dotenv import load_dotenv
-
-load_dotenv()
-
+import pytest
 from httpx import ASGITransport, AsyncClient
 
-from main import app
 
+@pytest.mark.asyncio
+async def test_screener_returns_scored_market_snapshot(monkeypatch):
+    from apps.api.app import app
+    from apps.api.dependencies import get_current_user, get_replica_session
+    from apps.api.endpoints import screener
+    from brsapi.services.query_service import BrsApiQueryService
+    from core.config import settings
 
-async def test():
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # Test GET /screener
-        print("=== GET /screener ===")
-        resp = await client.get("/screener", params={"sort_by": "smc_score", "sort_order": "desc", "limit": 10})
-        data = resp.json()
-        if data.get("success"):
-            items = data["data"]["items"]
-            print(f"  Total: {data['data']['total']}, items returned: {len(items)}")
-            for item in items[:5]:
-                print(f"  {item['symbol']}: smc={item['smc_score']:.4f}, phase={item['phase']}, "
-                      f"volume={item['volume']}, reason={item['reason']}")
-        else:
-            print(f"  FAILED: {data.get('error')}")
+    snapshot = {"symbol": "SCREEN-TEST", "price_last": 1250, "price_close": 1250, "trade_volume": 3000}
+    monkeypatch.setattr(BrsApiQueryService, "get_enriched_snapshots", AsyncMock(return_value=[snapshot]))
+    monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: {"roles": ["user"]})
+    monkeypatch.setitem(app.dependency_overrides, get_replica_session, lambda: None)
+    monkeypatch.setattr(screener, "_CACHE", {})
 
-asyncio.run(test())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(
+            f"{settings.api_prefix}/screener",
+            params={"sort_by": "smc_score", "sort_order": "desc", "limit": 10},
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["success"] is True, body.get("error")
+    assert body["data"]["total"] == 1
+    (item,) = body["data"]["items"]
+    assert item["symbol"] == "SCREEN-TEST"
+    assert item["volume"] == 3000
+    assert 0 <= item["smc_score"] <= 1

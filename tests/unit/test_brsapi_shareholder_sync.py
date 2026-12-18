@@ -8,12 +8,9 @@ latest-status sync path (daily 13:30 job + manual full-market backfill).
 
 from unittest.mock import AsyncMock
 
-import pytest
-
 from brsapi.services.sync_service import BrsApiSyncService, SyncReport
-from core.time import utc_now_naive
+from core.time import now_tehran
 
-pytestmark = pytest.mark.needs_db
 
 async def test_sync_shareholders_stamps_fetch_date():
     svc = BrsApiSyncService(client=None, session=None)
@@ -21,7 +18,7 @@ async def test_sync_shareholders_stamps_fetch_date():
     captured: dict = {}
 
     async def _fake_sync(**kwargs):
-        captured["parser"] = kwargs["parser"]
+        captured.update(kwargs)
         return SyncReport(endpoint="/Tsetmc/Shareholder.php", success=True, items_count=1)
 
     svc.sync = _fake_sync  # type: ignore[method-assign]
@@ -33,7 +30,13 @@ async def test_sync_shareholders_stamps_fetch_date():
         {"id": 7, "name": "سهامدار الف", "volume": 10, "percent": 1.0, "change": 0},
     ])
     # The API payload has no date — the fetch date is stamped on every record.
-    assert records[0]["date"] == utc_now_naive().strftime("%Y-%m-%d")
+    # The snapshot date is a Tehran-market date, not the UTC calendar date.
+    assert records[0]["date"] == now_tehran().strftime("%Y-%m-%d")
     assert records[0]["symbol"] == "فولاد"
     assert records[0]["ins_id"] == "12345"
+    assert captured["truncate_first"] is True
+    assert captured["replace_filter"] == {
+        "symbol": "فولاد",
+        "date": records[0]["date"],
+    }
     svc._lookup_ins_id.assert_awaited_once()

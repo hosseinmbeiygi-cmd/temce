@@ -33,6 +33,11 @@ def _sig():
         confidence=0.7, calibration_level="medium",
         vote_direction_scores={"buy": 0.7, "sell": 0.2},
         source="test", created_at="now",
+        # A releasable stock signal must carry explicit server-side evidence
+        # that the bar is closed and the instrument is currently tradable.
+        bar_confirmed=True,
+        bar_close_at="2026-12-06T09:15:00+03:30",
+        execution_status="tradable",
     )
 
 

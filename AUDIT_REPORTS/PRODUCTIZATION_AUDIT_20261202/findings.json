@@ -1,0 +1,65 @@
+[
+  {
+    "id": "SEC-ECONOMIC-SUBSCRIPTIONS",
+    "priority": "P0",
+    "severity": "high",
+    "status": "confirmed",
+    "category": "authorization/privacy",
+    "evidence": ["apps/api/endpoints/economic_calendar.py:43", "apps/api/endpoints/economic_calendar.py:517-544", "apps/api/router.py:455-459"],
+    "summary": "Authenticated users can list and delete subscriptions without owner filtering; storage is process-local."
+  },
+  {
+    "id": "SEC-CHAT-IDENTITY",
+    "priority": "P0",
+    "severity": "high",
+    "status": "confirmed_source_flaw",
+    "category": "authorization",
+    "evidence": ["apps/api/endpoints/chat.py:28-30", "apps/api/endpoints/chat.py:112-138", "apps/api/endpoints/chat.py:177-194"],
+    "summary": "Client-controlled user_id reaches the chat engine; exact cross-user response impact needs runtime validation."
+  },
+  {
+    "id": "PRODUCT-NO-TENANT-BOUNDARY",
+    "priority": "P1",
+    "severity": "high",
+    "status": "confirmed_absence",
+    "category": "architecture",
+    "evidence": ["source search across models/services/repositories/migrations"],
+    "summary": "No tenant_id, organization/workspace model or membership boundary was found."
+  },
+  {
+    "id": "SEC-GOLDDESK-STATELESS-KEYS",
+    "priority": "P1",
+    "severity": "high",
+    "status": "confirmed",
+    "category": "credential-lifecycle",
+    "evidence": ["core/security/saas.py:196-251", "core/security/saas.py:292-295", "src/gold_desk/api_token.py:164-180"],
+    "summary": "Active scoped-key path has no individual persistent revocation and coexists with a separate revocable key system."
+  },
+  {
+    "id": "PRODUCT-QUOTA-NOT-ENFORCED",
+    "priority": "P1",
+    "severity": "high",
+    "status": "confirmed",
+    "category": "product-control",
+    "evidence": ["core/security/saas.py:42-59", "core/security/saas.py:292-305", "docker-compose.production.yml:51-74"],
+    "summary": "daily_quota is declared but no enforcement path was found; limiter is process-local while API has two replicas."
+  },
+  {
+    "id": "SEC-REVOCATION-FAIL-OPEN",
+    "priority": "P1",
+    "severity": "medium",
+    "status": "confirmed_behavior",
+    "category": "availability-vs-security",
+    "evidence": ["core/security/tokens.py:164-183"],
+    "summary": "Session revocation checks return not-revoked when Redis transport is unavailable."
+  },
+  {
+    "id": "OPS-QUEUE-FAILOVER",
+    "priority": "P1",
+    "severity": "medium",
+    "status": "confirmed_behavior",
+    "category": "reliability",
+    "evidence": ["apps/scheduler/app.py", "jobs/queue_consumer.py"],
+    "summary": "Scheduler falls back to in-process dispatch after publish failure, bypassing queue guarantees."
+  }
+]

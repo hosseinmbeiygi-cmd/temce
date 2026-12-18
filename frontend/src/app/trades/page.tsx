@@ -31,6 +31,8 @@ interface PaginatedTrades {
   total_pages: number;
 }
 
+const EMPTY_TRADES: TradeRecord[] = [];
+
 // ------ Constants ---------------------------------------------------------------------------------------------------------
 const POPULAR_SYMBOLS = ["فولاد", "فملی", "شپنا", "وبملت", "خودرو", "کگل", "شتران", "وغدیر", "پترول", "مس"];
 
@@ -94,7 +96,7 @@ export default function TradesPage() {
     refetchInterval: 30_000,
   });
 
-  const items = data?.items ?? [];
+  const items = data?.items ?? EMPTY_TRADES;
   const total = data?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
 

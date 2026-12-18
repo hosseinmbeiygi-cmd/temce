@@ -205,6 +205,20 @@ class TestListNewsDateFilter:
         assert kw["date_from"] == datetime(2026, 9, 1, tzinfo=UTC)
         assert kw["date_to"] == datetime(2026, 9, 16, 23, 59, 59, tzinfo=UTC)
 
+    @pytest.mark.asyncio
+    async def test_repository_failure_is_not_reported_as_successful_fallback(self):
+        service = AsyncMock()
+        service.list_all.return_value = Result.fail("database unavailable", code="db_error")
+
+        result = await list_news(
+            page=1, page_size=25, category=None, from_=None, to=None,
+            service=service, session=AsyncMock(),
+        )
+
+        assert result.success is False
+        assert result.data is None
+        assert result.error == {"message": "database unavailable", "code": "db_error"}
+
 
 class TestSearchAndSymbolDateFilter:
     @pytest.mark.asyncio
@@ -226,6 +240,28 @@ class TestSearchAndSymbolDateFilter:
             service=AsyncMock(),
         )
         assert result.success is False and "Invalid to" in result.error["message"]
+
+    @pytest.mark.asyncio
+    async def test_search_failure_is_propagated_and_empty_page_keeps_page_size(self):
+        service = AsyncMock()
+        service.search.return_value = Result.fail("search database unavailable", code="db_error")
+
+        failed = await search_news(
+            q="x", page=1, page_size=17, from_=None, to=None, service=service,
+        )
+        assert failed.success is False
+        assert failed.data is None
+        assert failed.error == {"message": "search database unavailable", "code": "db_error"}
+
+        service.search.return_value = Result.ok(
+            PaginatedResult(items=[], total=0, page=1, page_size=17, total_pages=1)
+        )
+        empty = await search_news(
+            q="x", page=1, page_size=17, from_=None, to=None, service=service,
+        )
+        assert empty.success is True
+        assert empty.data is not None
+        assert empty.data.page_size == 17
 
     @pytest.mark.asyncio
     async def test_symbol_route_forwards_window(self):
@@ -268,6 +304,47 @@ class TestCategoryAndTrendingDateFilter:
         )
         assert result.success is False
         assert "Invalid from" in result.error["message"]
+
+    @pytest.mark.asyncio
+    async def test_category_failure_is_propagated_instead_of_fake_fallback(self):
+        service = AsyncMock()
+        service.list_all.return_value = Result.fail("category database unavailable", code="db_error")
+
+        result = await news_by_category(
+            category="market", page=1, from_=None, to=None,
+            service=service, session=AsyncMock(),
+        )
+
+        assert result.success is False
+        assert result.data is None
+        assert result.error == {"message": "category database unavailable", "code": "db_error"}
+
+    @pytest.mark.asyncio
+    async def test_symbol_failure_is_propagated_instead_of_successful_empty_page(self):
+        service = AsyncMock()
+        service.get_by_symbol.return_value = Result.fail("symbol database unavailable", code="db_error")
+
+        result = await news_by_symbol(
+            symbol="فولاد", page=1, page_size=20, from_=None, to=None,
+            service=service, session=AsyncMock(),
+        )
+
+        assert result.success is False
+        assert result.data is None
+        assert result.error == {"message": "symbol database unavailable", "code": "db_error"}
+
+    @pytest.mark.asyncio
+    async def test_trending_failure_is_propagated_instead_of_market_fallback(self):
+        service = AsyncMock()
+        service.list_all.return_value = Result.fail("trending database unavailable", code="db_error")
+
+        result = await trending_news(
+            limit=10, from_=None, to=None, service=service, session=AsyncMock(),
+        )
+
+        assert result.success is False
+        assert result.data is None
+        assert result.error == {"message": "trending database unavailable", "code": "db_error"}
 
     @pytest.mark.asyncio
     async def test_trending_filters_by_window(self):

@@ -24,27 +24,49 @@ function notifyTimeout(error: unknown) {
   toast.error(message, { id: "api-timeout" });
 }
 
-/** Register the service worker after hydration (replaces the old inline script). */
+/**
+ * Register the service worker after hydration (replaces the old inline script).
+ *
+ * Dev-only guard: ``public/sw.js`` keeps the app shell and ``/_next/*`` chunks
+ * cache-first. Under ``next dev``/Turbopack those URLs change on every
+ * recompile, so a registered SW serves a stale shell that references chunks
+ * that no longer exist — Next then reloads the page, the stale SW serves the
+ * old shell again, and the tab ends up in a refresh loop. Development must run
+ * without a SW; an SW left over from a previous session is unregistered and
+ * its market caches cleared on the next load.
+ */
 function useServiceWorker() {
   useEffect(() => {
-    if ("serviceWorker" in navigator) {
-      const onLoad = () => {
-        navigator.serviceWorker
-          .register("/sw.js")
-          .then((registration) => {
-            if (process.env.NODE_ENV !== "production") console.log("SW registered:", registration.scope);
-          })
-          .catch((error) => {
-            if (process.env.NODE_ENV !== "production") console.log("SW registration failed:", error);
-          });
-      };
-      if (document.readyState === "complete") {
-        onLoad();
-      } else {
-        window.addEventListener("load", onLoad);
+    if (!("serviceWorker" in navigator)) return;
+
+    if (process.env.NODE_ENV !== "production") {
+      void navigator.serviceWorker
+        .getRegistrations()
+        .then((registrations) => Promise.all(registrations.map((r) => r.unregister())))
+        .catch(() => undefined);
+      if (typeof caches !== "undefined") {
+        void caches
+          .keys()
+          .then((keys) => Promise.all(keys.filter((k) => k.startsWith("iran-market")).map((k) => caches.delete(k))))
+          .catch(() => undefined);
       }
-      return () => window.removeEventListener("load", onLoad);
+      return;
     }
+
+    const onLoad = () => {
+      navigator.serviceWorker
+        .register("/sw.js")
+        .catch((error) => {
+          // Registration failures are non-fatal; log for diagnosability.
+          console.warn("SW registration failed:", error);
+        });
+    };
+    if (document.readyState === "complete") {
+      onLoad();
+    } else {
+      window.addEventListener("load", onLoad);
+    }
+    return () => window.removeEventListener("load", onLoad);
   }, []);
 }
 

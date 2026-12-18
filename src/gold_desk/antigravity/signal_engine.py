@@ -66,6 +66,11 @@ def _decide_action(
 ) -> Literal["BUY", "SELL", "HOLD", "CLOSE"]:
     if kill_status == "ACTIVE":
         return "CLOSE"
+    # The circuit-breaker could not be evaluated (missing price/margin/freeze
+    # inputs). Absence of evidence is not an all-clear, so a new long entry is
+    # suppressed until the breaker can actually run.
+    if kill_status == "UNKNOWN":
+        return "HOLD"
     # همگرایی BUY
     if nav_signal == "BUY" and bubble_signal in ("BUY", "NEUTRAL"):
         return "BUY"

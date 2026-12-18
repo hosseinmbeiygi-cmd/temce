@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   timescaledb:
     image: timescale/timescaledb:latest-pg15
@@ -51,10 +49,38 @@ services:
       redis:
         condition: service_started
     environment:
+      # Runtime images intentionally do not contain .env.  Inject the same
+      # signing key into every Python service so JWT/session and worker
+      # signatures cannot silently fall back to the committed development
+      # default.
+      - SECRET_KEY=${SECRET_KEY:?SECRET_KEY must be set in .env}
+      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
+      - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
+      - GOOGLE_REDIRECT_URI=${GOOGLE_REDIRECT_URI:-}
+      - ENV=${ENV:-development}
+      - PRIVATE_MODE=${PRIVATE_MODE:-true}
+      - AUTH_DISABLED=${AUTH_DISABLED:-false}
+      - AUTH_COOKIE_SECURE=${AUTH_COOKIE_SECURE:-false}
+      - CSRF_ENFORCE_TOKEN=${CSRF_ENFORCE_TOKEN:-true}
+      - 'CORS_ORIGINS=${CORS_ORIGINS:-["http://localhost:3000"]}'
+      # Safe container default: open registration only for the explicit
+      # first-admin bootstrap window, then set REGISTRATION_OPEN=false.
+      - REGISTRATION_OPEN=${REGISTRATION_OPEN:-false}
+      - BOOTSTRAP_FIRST_ADMIN=${BOOTSTRAP_FIRST_ADMIN:-true}
+      # Provider access is explicit: the default stays DB-only until the
+      # private operator opts in with BRSAPI_ENABLED=true and a real key.
+      - BRSAPI_ENABLED=${BRSAPI_ENABLED:-false}
+      - BRSAPI_API_KEY=${BRSAPI_API_KEY:-}
+      - BRSAPI_BASE_URL=${BRSAPI_BASE_URL:-https://api.brsapi.ir}
+      - BRSAPI_BUDGET_BACKEND=redis
+      - BRSAPI_GLOBAL_DAILY_LIMIT=${BRSAPI_GLOBAL_DAILY_LIMIT:-5000}
+      - BRSAPI_GLOBAL_5MIN_LIMIT=${BRSAPI_GLOBAL_5MIN_LIMIT:-1000}
+      - BRSAPI_VERIFY_SSL=${BRSAPI_VERIFY_SSL:-true}
       - DATABASE_URL=postgresql://quant_dev:${DEV_POSTGRES_PASSWORD:?DEV_POSTGRES_PASSWORD must be set in .env}@timescaledb:5432/tse_quant
       - REDIS_URL=redis://:${DEV_REDIS_PASSWORD:?DEV_REDIS_PASSWORD must be set in .env}@redis:6379/0
-      # Scheduler inside the API: in multi-replica deployments enable queue
-      # mode so jobs are pushed to Redis instead of running in every replica.
+      # Keep heavy scheduled jobs off the API event loop. Run the dedicated
+      # scheduler service (or `make scheduler`) for periodic jobs.
+      - DISABLE_SCHEDULER_IN_API=1
       - JOB_QUEUE_ENABLED=true
       - JOB_QUEUE_TOKEN=${DEV_JOB_QUEUE_TOKEN:?DEV_JOB_QUEUE_TOKEN must be set in .env}
       # I3 — salt برای hash کردن API tokenهای GoldDesk. کد هنوز پیش‌فرض committed
@@ -84,6 +110,9 @@ services:
   # IngestionConfig reads. It used to share the `backend` container, which is
   # why the API never answered on 8000 (audit DEP-01).
   ingestion:
+    # Raw payload storage is mandatory for this service. Keep it out of the
+    # default private DB-only stack until an S3-compatible lake is configured.
+    profiles: ["data"]
     build:
       context: .
       dockerfile: Dockerfile
@@ -96,7 +125,15 @@ services:
     environment:
       # CFG-18: asyncpg.create_pool() requires bare postgresql://, not postgresql+asyncpg://
       - INGESTION_DB_DSN=postgresql://quant_dev:${DEV_POSTGRES_PASSWORD:?DEV_POSTGRES_PASSWORD must be set in .env}@timescaledb:5432/tse_quant
+      - REDIS_URL=redis://:${DEV_REDIS_PASSWORD:?DEV_REDIS_PASSWORD must be set in .env}@redis:6379/0
       - INGESTION_REDIS_URL=redis://:${DEV_REDIS_PASSWORD:?DEV_REDIS_PASSWORD must be set in .env}@redis:6379/0
+      - BRSAPI_ENABLED=${BRSAPI_ENABLED:-false}
+      - BRSAPI_API_KEY=${BRSAPI_API_KEY:-}
+      - BRSAPI_BASE_URL=${BRSAPI_BASE_URL:-https://api.brsapi.ir}
+      - BRSAPI_BUDGET_BACKEND=redis
+      - BRSAPI_GLOBAL_DAILY_LIMIT=${BRSAPI_GLOBAL_DAILY_LIMIT:-5000}
+      - BRSAPI_GLOBAL_5MIN_LIMIT=${BRSAPI_GLOBAL_5MIN_LIMIT:-1000}
+      - BRSAPI_VERIFY_SSL=${BRSAPI_VERIFY_SSL:-true}
       # CFG-17: IngestionConfig uses env_prefix="INGESTION_", so lake vars must
       # carry that prefix to be read (fields: lake_endpoint, lake_access_key, lake_secret_key).
       # MinIO is NOT provisioned by this compose. Default points at the absent `minio`
@@ -119,8 +156,21 @@ services:
       redis:
         condition: service_started
     environment:
+      - SECRET_KEY=${SECRET_KEY:?SECRET_KEY must be set in .env}
+      - ENV=${ENV:-development}
+      - PRIVATE_MODE=${PRIVATE_MODE:-true}
+      - AUTH_DISABLED=${AUTH_DISABLED:-false}
+      - REGISTRATION_OPEN=${REGISTRATION_OPEN:-false}
+      - BOOTSTRAP_FIRST_ADMIN=${BOOTSTRAP_FIRST_ADMIN:-true}
       - DATABASE_URL=postgresql://quant_dev:${DEV_POSTGRES_PASSWORD:?DEV_POSTGRES_PASSWORD must be set in .env}@timescaledb:5432/tse_quant
       - REDIS_URL=redis://:${DEV_REDIS_PASSWORD:?DEV_REDIS_PASSWORD must be set in .env}@redis:6379/0
+      - BRSAPI_ENABLED=${BRSAPI_ENABLED:-false}
+      - BRSAPI_API_KEY=${BRSAPI_API_KEY:-}
+      - BRSAPI_BASE_URL=${BRSAPI_BASE_URL:-https://api.brsapi.ir}
+      - BRSAPI_BUDGET_BACKEND=redis
+      - BRSAPI_GLOBAL_DAILY_LIMIT=${BRSAPI_GLOBAL_DAILY_LIMIT:-5000}
+      - BRSAPI_GLOBAL_5MIN_LIMIT=${BRSAPI_GLOBAL_5MIN_LIMIT:-1000}
+      - BRSAPI_VERIFY_SSL=${BRSAPI_VERIFY_SSL:-true}
       - JOB_QUEUE_ENABLED=true
       - JOB_QUEUE_TOKEN=${DEV_JOB_QUEUE_TOKEN:?DEV_JOB_QUEUE_TOKEN must be set in .env}
       # همان دلایل backend: اگر این‌جا ست نشود، کد به پیش‌فرض committed می‌افتد و
@@ -139,6 +189,49 @@ services:
     # Scale to N replicas with:  docker compose up --scale worker=N
     deploy:
       replicas: 1
+
+  # The API deliberately disables its in-process scheduler. Keep a dedicated
+  # scheduler in the local stack so data sync, integrity, and post-market jobs
+  # are actually triggered in private single-user operation.
+  scheduler:
+    build:
+      context: .
+      dockerfile: Dockerfile.scheduler
+    container_name: tse_scheduler
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    environment:
+      - SECRET_KEY=${SECRET_KEY:?SECRET_KEY must be set in .env}
+      - ENV=${ENV:-development}
+      - PRIVATE_MODE=${PRIVATE_MODE:-true}
+      - AUTH_DISABLED=${AUTH_DISABLED:-false}
+      - REGISTRATION_OPEN=${REGISTRATION_OPEN:-false}
+      - BOOTSTRAP_FIRST_ADMIN=${BOOTSTRAP_FIRST_ADMIN:-true}
+      - DATABASE_URL=postgresql://quant_dev:${DEV_POSTGRES_PASSWORD:?DEV_POSTGRES_PASSWORD must be set in .env}@timescaledb:5432/tse_quant
+      - REDIS_URL=redis://:${DEV_REDIS_PASSWORD:?DEV_REDIS_PASSWORD must be set in .env}@redis:6379/0
+      - BRSAPI_ENABLED=${BRSAPI_ENABLED:-false}
+      - BRSAPI_API_KEY=${BRSAPI_API_KEY:-}
+      - BRSAPI_BASE_URL=${BRSAPI_BASE_URL:-https://api.brsapi.ir}
+      - BRSAPI_BUDGET_BACKEND=redis
+      - BRSAPI_GLOBAL_DAILY_LIMIT=${BRSAPI_GLOBAL_DAILY_LIMIT:-5000}
+      - BRSAPI_GLOBAL_5MIN_LIMIT=${BRSAPI_GLOBAL_5MIN_LIMIT:-1000}
+      - BRSAPI_VERIFY_SSL=${BRSAPI_VERIFY_SSL:-true}
+      - JOB_QUEUE_ENABLED=true
+      - JOB_QUEUE_TOKEN=${DEV_JOB_QUEUE_TOKEN:?DEV_JOB_QUEUE_TOKEN must be set in .env}
+      - GOLD_API_TOKEN_SALT=${GOLD_API_TOKEN_SALT:?GOLD_API_TOKEN_SALT must be set as a secret}
+      - SENTRY_DSN=${SENTRY_DSN:-}
+      - SENTRY_TRACES_SAMPLE_RATE=${SENTRY_TRACES_SAMPLE_RATE:-0.1}
+    volumes:
+      - ./logs:/app/logs
+    healthcheck:
+      test: ["CMD", "python", "-c", "import apps.scheduler; print('ok')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: always
 
   currency:
     build:
@@ -183,7 +276,8 @@ services:
     ports:
       - "3000:3000"
     environment:
-      - NEXT_PUBLIC_API_URL=http://api:8000
+      # Browser requests use the relative /api/v1 default baked by
+      # Dockerfile.frontend; the Next server rewrites them to api:8000.
       - CURRENCY_API_URL=http://currency:8002
       # Optional error tracking — unset/empty ships the bundle Sentry-free.
       # NOTE: NEXT_PUBLIC_* vars are inlined at BUILD time; for the browser

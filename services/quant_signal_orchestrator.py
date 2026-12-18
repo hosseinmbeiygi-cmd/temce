@@ -14,9 +14,9 @@ trading signals with calibrated confidence targeting >70% accuracy.
 
 from __future__ import annotations
 
-import asyncio
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -93,11 +93,36 @@ class EnrichedSignal:
     # Source info
     source: str = ""
     created_at: str = ""
+    # Only a server-side producer can confirm a closed candle.  The default is
+    # deliberately pending so live/incomplete bars cannot become definitive.
+    bar_confirmed: bool = False
+    bar_close_at: str | None = None
+    execution_status: str | None = None
+    session_profile: str = "tse_equity"
 
     # Legal disclaimer (P1-4: mandatory in all signal outputs)
     legal_disclaimer: str = LEGAL_DISCLAIMER_FA
 
     def to_dict(self) -> dict[str, Any]:
+        from services.signal_lifecycle import (
+            confirmation_status,
+            is_definitive_signal,
+            is_execution_allowed,
+            is_released_decision,
+        )
+
+        lifecycle_confirmed = is_definitive_signal(
+            self.direction, self.bar_confirmed, self.bar_close_at
+        )
+        execution_allowed = is_execution_allowed(self.direction, self.execution_status)
+        decision_released = is_released_decision(self.direction, self.decision_verdict)
+        actionable = lifecycle_confirmed and execution_allowed and decision_released
+        blocked_verdict = (
+            "pending_confirmation"
+            if not lifecycle_confirmed
+            else ("decision_blocked" if not decision_released and execution_allowed else "execution_blocked")
+        )
+        blocked_grade = "PENDING" if not lifecycle_confirmed else "BLOCKED"
         return {
             "symbol": self.symbol,
             "name": self.name,
@@ -126,8 +151,16 @@ class EnrichedSignal:
             "calibrated_probability": round(self.calibrated_probability, 3),
             "calibration_version": self.calibration_version,
             "calibration_method": self.calibration_method,
-            "decision_verdict": self.decision_verdict,
-            "decision_grade": self.decision_grade,
+            "decision_verdict": (
+                blocked_verdict
+                if self.direction in {"buy", "sell"} and not actionable
+                else self.decision_verdict
+            ),
+            "decision_grade": (
+                blocked_grade
+                if self.direction in {"buy", "sell"} and not actionable
+                else self.decision_grade
+            ),
             "effective_threshold": self.effective_threshold,
             "net_expectancy_r": round(self.net_expectancy_r, 4),
             "gate_results": self.gate_results,
@@ -135,6 +168,13 @@ class EnrichedSignal:
             "vote_direction_scores": self.vote_direction_scores,
             "source": self.source,
             "created_at": self.created_at,
+            "bar_confirmed": self.bar_confirmed,
+            "bar_close_at": self.bar_close_at,
+            "execution_status": self.execution_status,
+            "confirmation_status": confirmation_status(
+                self.bar_confirmed, self.bar_close_at
+            ),
+            "is_actionable": actionable,
             "legal_disclaimer": self.legal_disclaimer,
         }
 
@@ -646,14 +686,36 @@ class QuantSignalOrchestrator:
         use_confidence_calibration: bool = True,
         use_probability_calibration: bool = True,
         use_decision_engine: bool = True,
+        enforce_circuit_breaker: bool = True,
     ) -> OrchestratorReport:
         """Run the full signal pipeline and return enriched, confidence-calibrated signals.
 
-        Before generating signals, ensures that all required DB tables exist
-        (calibration_models, signal_accuracy) to prevent silent failures.
+        Before generating signals, verifies the normal pipeline gates.  Signal
+        storage and calibration tables are migration-owned; this request path
+        never mutates the database schema.
         """
         # ── Ensure required tables exist (fix #8: cold-start table checks) ──
         await self._ensure_db_tables()
+
+        # SIG-16: every production signal path, including the scheduler, must
+        # consult the rolling-accuracy breaker before touching the signal
+        # engine.  The API endpoint used to have its own (stale) integration
+        # note, while direct callers could still generate and persist signals.
+        if enforce_circuit_breaker:
+            circuit_breaker = await self._evaluate_signal_circuit_breaker()
+            if circuit_breaker["tripped"]:
+                return self._circuit_breaker_report(
+                    circuit_breaker,
+                    market_filter=market_filter,
+                    timeframe_filter=timeframe_filter,
+                    signal_filter=signal_filter,
+                    min_strength=min_strength,
+                    min_confidence=min_confidence,
+                    use_ml=use_ml,
+                    use_voting=use_voting,
+                    use_probability_calibration=use_probability_calibration,
+                    use_decision_engine=use_decision_engine,
+                )
 
         from services.multi_market_signal_engine import MultiMarketSignalEngine
 
@@ -748,8 +810,33 @@ class QuantSignalOrchestrator:
                     exc_info=True,
                 )
                 _hist_lens = {}
+            from jobs.market_hours import tehran_market_open_for_decision
+
+            # One authoritative clock read per generation run. TSE decisions
+            # fail closed when this returns None; non-TSE markets do not use
+            # Tehran trading hours in Gate 10.
+            _tehran_market_open = tehran_market_open_for_decision()
+            _market_open_by_market = {
+                "stock": _tehran_market_open,
+                "tse": _tehran_market_open,
+                "tse_stock": _tehran_market_open,
+            }
+            # A ``stock`` producer also contains ETFs/funds.  Load the
+            # configured fund sessions once per run so each instrument can be
+            # gated independently without repeated configuration parsing.
+            try:
+                from brsapi.fund_nav_schedule import load_fund_nav_sessions
+
+                _fund_sessions = load_fund_nav_sessions()
+            except Exception as exc:  # noqa: BLE001 — session resolution fails closed
+                logger.warning("Fund session configuration unavailable: %s", exc)
+                _fund_sessions = None
             enriched, rejected = await self._apply_signal_decision(
-                enriched, _hist_lens, _hist_map,
+                enriched,
+                _hist_lens,
+                _hist_map,
+                _market_open_by_market,
+                _fund_sessions,
             )
         logger.info("[pipeline] stage4.5 decision: %.2fs, released=%d rejected=%d", time.monotonic() - _t5, len(enriched), len(rejected))
 
@@ -842,6 +929,7 @@ class QuantSignalOrchestrator:
                 "hold_count": hold_count,
                 "avg_confidence": avg_confidence,
                 "calibration_counts": calibration_counts,
+                "stock_ml_status": "research_only" if use_ml else "disabled",
                 "markets": by_market,
                 "decision": {
                     "released": released_count,
@@ -868,12 +956,110 @@ class QuantSignalOrchestrator:
             generated_at=datetime.now(UTC).isoformat(),
         )
 
+    @staticmethod
+    async def _evaluate_signal_circuit_breaker() -> dict[str, Any]:
+        """Return a JSON-safe breaker state; data/DB errors fail closed.
+
+        Signal generation is an externally visible decision path. If the
+        accuracy ledger cannot be read, producing a new directional signal
+        would hide the monitoring failure, so the caller receives a tripped
+        state with a non-sensitive error type instead.
+        """
+        try:
+            from services.signal_circuit_breaker import evaluate_cached
+
+            state = await evaluate_cached()
+            return {
+                "tripped": bool(state.tripped),
+                "accuracy_pct": state.accuracy_pct,
+                "sample_size": state.sample_size,
+                "window_days": state.window_days,
+                "threshold_pct": state.threshold_pct,
+                "reason": state.reason,
+                "evaluated_at": state.evaluated_at.isoformat(),
+                "per_market": dict(state.per_market),
+            }
+        except Exception as exc:  # noqa: BLE001 — safety gate must fail closed
+            logger.exception("Signal accuracy circuit-breaker evaluation failed")
+            return {
+                "tripped": True,
+                "accuracy_pct": 0.0,
+                "sample_size": 0,
+                "window_days": 0,
+                "threshold_pct": 0.0,
+                "reason": "evaluation_failed",
+                "error_type": type(exc).__name__,
+                "per_market": {},
+            }
+
+    @staticmethod
+    def _circuit_breaker_report(
+        circuit_breaker: dict[str, Any],
+        *,
+        market_filter: str,
+        timeframe_filter: str,
+        signal_filter: str,
+        min_strength: float,
+        min_confidence: float,
+        use_ml: bool,
+        use_voting: bool,
+        use_probability_calibration: bool,
+        use_decision_engine: bool,
+    ) -> OrchestratorReport:
+        """Build a visible, non-actionable report when the breaker is open."""
+        return OrchestratorReport(
+            signals=[],
+            summary={
+                "total_signals": 0,
+                "buy_count": 0,
+                "sell_count": 0,
+                "hold_count": 0,
+                "avg_confidence": 0,
+                "calibration_counts": {
+                    "very_high": 0,
+                    "high": 0,
+                    "medium": 0,
+                    "low": 0,
+                },
+                "markets": {},
+                "decision": {"released": 0, "watchlisted": 0, "rejected": 0, "grades": {}},
+                "circuit_breaker": circuit_breaker,
+                "filters": {
+                    "market": market_filter,
+                    "timeframe": timeframe_filter,
+                    "signal": signal_filter,
+                    "min_strength": min_strength,
+                    "min_confidence": min_confidence,
+                    "use_ml": use_ml,
+                    "use_voting": use_voting,
+                    "use_probability_calibration": use_probability_calibration,
+                    "use_decision_engine": use_decision_engine,
+                },
+            },
+            generation_reports=[{
+                "market": market_filter,
+                "success": False,
+                "signal_count": 0,
+                "error": "signal_accuracy_circuit_breaker_open",
+                "error_type": "circuit_breaker",
+                "data_available": False,
+            }],
+            accuracy_snapshot={
+                "circuit_breaker_accuracy_pct": circuit_breaker["accuracy_pct"],
+                "circuit_breaker_sample_size": circuit_breaker["sample_size"],
+            },
+            generated_at=datetime.now(UTC).isoformat(),
+        )
+
     # ── ML Predictions ──────────────────────────────────────────────────────
 
     async def _get_ml_predictions(
         self, signals: list[Any],
     ) -> dict[str, dict[str, Any]]:
-        """Get ML predictions for all signals, grouped by symbol with real historical data."""
+        """Get eligible ML votes from real history; the stock candidate is research-only."""
+        signals = [s for s in signals if s.market.lower() not in {"stock", "tse", "tse_stock"}]
+        if not signals:
+            return {}
         try:
             from services.signal_feature_pipeline import SignalFeaturePipeline
 
@@ -914,7 +1100,8 @@ class QuantSignalOrchestrator:
                         price_data=price_data,
                     )
                     pred = await connector.predict(features, sig.market, closes=closes)
-                    if pred.success and pred.value:
+                    if (pred.success and pred.value and pred.value.get("models_used")
+                            and pred.value.get("is_heuristic") is not True):
                         predictions[key] = pred.value
                 except Exception as e:
                     logger.debug("ML prediction skipped for %s: %s", key, e)
@@ -959,18 +1146,28 @@ class QuantSignalOrchestrator:
                     if entry is None:
                         continue
                     table, ohlc_cols, has_volume = entry
-                    volume_col = ", trade_volume" if has_volume else ""
+                    volume_col = ", h.trade_volume" if has_volume else ""
+                    prefixed_ohlc_cols = ", ".join(
+                        f"h.{column.strip()}" for column in ohlc_cols.split(",")
+                    )
 
-                    placeholders = ",".join([f":s{i}" for i in range(len(unique_syms))])
-                    params = {f"s{i}": s for i, s in enumerate(unique_syms)}
+                    requested_values = ",".join(f"(:s{i})" for i in range(len(unique_syms)))
+                    params = {
+                        **{f"s{i}": s for i, s in enumerate(unique_syms)},
+                        "history_limit": 60,
+                    }
 
                     r = await session.execute(text(f"""
-                        SELECT symbol, price_close, {ohlc_cols}{volume_col}
-                        FROM {table}
-                        WHERE symbol IN ({placeholders})
-                          AND price_close > 0
-                        ORDER BY symbol, date DESC
-                        LIMIT 2000
+                        SELECT h.symbol, h.price_close, {prefixed_ohlc_cols}{volume_col}
+                        FROM (VALUES {requested_values}) AS requested(symbol)
+                        CROSS JOIN LATERAL (
+                            SELECT symbol, price_close, {ohlc_cols}{", trade_volume" if has_volume else ""}
+                            FROM {table}
+                            WHERE {table}.symbol = requested.symbol
+                              AND {table}.price_close > 0
+                            ORDER BY {table}.date DESC, {table}.id DESC
+                            LIMIT :history_limit
+                        ) h
                     """), params)
                     rows = r.fetchall()
 
@@ -1069,6 +1266,10 @@ class QuantSignalOrchestrator:
                     vote_direction_scores=vote.direction_votes,
                     source=f"voting_{vote.strategy}",
                     created_at=sig.created_at,
+                    bar_confirmed=getattr(sig, "bar_confirmed", False),
+                    bar_close_at=getattr(sig, "bar_close_at", None),
+                    execution_status=getattr(sig, "execution_status", None),
+                    session_profile=getattr(sig, "session_profile", "tse_equity"),
                 ))
             except Exception as e:
                 logger.warning("Voting failed for %s: %s — falling back to rule-based", sig.symbol, e)
@@ -1170,6 +1371,8 @@ class QuantSignalOrchestrator:
         self, signals: list[EnrichedSignal],
         history_lengths: dict[str, int] | None = None,
         history_map: dict[str, dict[str, list[float]]] | None = None,
+        market_open_by_market: dict[str, bool | None] | None = None,
+        fund_sessions: Mapping[str, Any] | None = None,
     ) -> tuple[list[EnrichedSignal], list[EnrichedSignal]]:
         """Run the 10-gate decision engine on each signal.
 
@@ -1273,6 +1476,26 @@ class QuantSignalOrchestrator:
                     # which SignalDecisionEngine._gate_portfolio blocks.
                     portfolio_approved, open_risk, correlated_exp = risk_state.for_market(sig.market)
 
+                    equity_market_open = (
+                        market_open_by_market.get(sig.market)
+                        if market_open_by_market is not None
+                        and sig.market.lower() in {"stock", "tse", "tse_stock"}
+                        else (
+                            True
+                            if market_open_by_market is None
+                            and sig.market.lower() in {"stock", "tse", "tse_stock"}
+                            else None
+                        )
+                    )
+                    from services.signal_market_sessions import resolve_signal_market_open
+
+                    candidate_market_open = resolve_signal_market_open(
+                        session_profile=getattr(sig, "session_profile", "tse_equity"),
+                        symbol=sig.symbol,
+                        equity_market_open=equity_market_open,
+                        fund_sessions=fund_sessions,
+                    )
+
                     candidate = SignalCandidate(
                         signal_id=sig.symbol + "_" + sig.market + "_" + sig.timeframe,
                         symbol=sig.symbol,
@@ -1294,6 +1517,12 @@ class QuantSignalOrchestrator:
                         best_class_probability=best_prob,
                         second_class_probability=second_prob,
                         source=sig.source,
+                        # The session resolver distinguishes equities from
+                        # funds/ETFs even when both were produced as ``stock``.
+                        market_open=candidate_market_open,
+                        bar_confirmed=getattr(sig, "bar_confirmed", False),
+                        bar_close_at=getattr(sig, "bar_close_at", None),
+                        execution_status=getattr(sig, "execution_status", None),
                         data_quality_score=dqs,
                         volatility_regime=vol_regime,
                         liquidity_score=liq_score,
@@ -1377,6 +1606,10 @@ class QuantSignalOrchestrator:
             vote_direction_scores={sig.direction: 1.0},
             source=sig.source,
             created_at=sig.created_at,
+            bar_confirmed=getattr(sig, "bar_confirmed", False),
+            bar_close_at=getattr(sig, "bar_close_at", None),
+            execution_status=getattr(sig, "execution_status", None),
+            session_profile=getattr(sig, "session_profile", "tse_equity"),
         )
 
     # ── Smart Money Analysis ──────────────────────────────────────────────
@@ -1392,12 +1625,18 @@ class QuantSignalOrchestrator:
         try:
             from services.smart_money_service import SmartMoneyService
 
-            # Group unique symbols from signals
-            unique_keys: dict[str, str] = {}  # symbol -> key
+            # SmartMoneyService reads stock-specific BrsApi tables
+            # (``brsapi_symbol_snapshots`` and daily stock history). Running it
+            # for gold/crypto/IME/commodity symbols only creates failed DB
+            # lookups and can dominate the two-minute signal cycle. Keep the
+            # scope explicit and key by market as well as symbol so identical
+            # labels from different markets cannot overwrite one another.
+            unique_keys: dict[str, str] = {}  # ``symbol_market`` -> symbol
             for sig in signals:
+                if str(sig.market).lower() not in {"stock", "tse", "tse_stock"}:
+                    continue
                 key = f"{sig.symbol}_{sig.market}"
-                if key not in unique_keys:
-                    unique_keys[sig.symbol] = key
+                unique_keys.setdefault(key, sig.symbol)
 
             if not unique_keys:
                 return result
@@ -1409,38 +1648,22 @@ class QuantSignalOrchestrator:
                 logger.warning("No DB session available for Smart Money analysis")
                 return result
 
-            # IMPORTANT: each concurrent task gets its OWN AsyncSession.
-            # A single AsyncSession must not be shared across concurrent
-            # coroutines — SQLAlchemy raises IllegalStateChangeError
-            # ("Method 'close()' can't be called here") and the request hangs.
-            sem = asyncio.Semaphore(5)
+            # One session and three bounded batch reads avoid opening a session
+            # and issuing three queries for every symbol in the signal cycle.
+            async with async_session_factory() as session:
+                smc_service = SmartMoneyService(session=session)
+                analyze_results = await smc_service.analyze_many(list(unique_keys.values()))
 
-            async def _analyze_one(sym: str, key: str) -> tuple[str, str, dict[str, Any]] | None:
-                async with sem:
-                    try:
-                        async with async_session_factory() as session:
-                            smc_service = SmartMoneyService(session=session)
-                            res = await smc_service.analyze(sym)
-                            if res.success and res.value:
-                                return sym, key, res.value
-                    except Exception as e:
-                        logger.debug("Smart Money analysis error for %s: %s", sym, e)
-                    return None
-
-            analyze_tasks = [_analyze_one(sym, key) for sym, key in unique_keys.items()]
-            analyze_results = await asyncio.gather(*analyze_tasks, return_exceptions=True)
-
-            for ar in analyze_results:
-                if isinstance(ar, BaseException):
-                    logger.debug("Smart Money analysis failed: %s", ar)
+            for key, sym in unique_keys.items():
+                res = analyze_results.get(sym)
+                if res is None or not res.success or not res.value:
                     continue
-                if ar is not None:
-                    _sym, _key, smc_data = ar
-                    # Skip if data was rejected (quality too low)
-                    if smc_data.get("meta", {}).get("analysis_mode") == "rejected":
-                        continue
-                    if smc_data.get("smart_money_score", 0.0) > 0.0:
-                        result[_key] = smc_data
+                smc_data = res.value
+                # Skip if data was rejected (quality too low)
+                if smc_data.get("meta", {}).get("analysis_mode") == "rejected":
+                    continue
+                if smc_data.get("smart_money_score", 0.0) > 0.0:
+                    result[key] = smc_data
 
             logger.info("Fetched Smart Money analysis for %d/%d symbols", len(result), len(unique_keys))
         except Exception as e:
@@ -1538,112 +1761,16 @@ class QuantSignalOrchestrator:
 
     # ── DB Table Checks ──────────────────────────────────────────────────
 
-    # SIG-14: guard so DDL runs at most once per process lifetime.
-    # _ensure_db_tables() is called at the top of every generate() invocation;
-    # issuing CREATE TABLE + CREATE INDEX + multiple commits on every pipeline
-    # run wastes round-trips and serialises concurrent callers.  Alembic is the
-    # canonical way to create these tables; this fallback exists only as a
-    # cold-start safety net for environments that run without migrations.
-    _tables_ensured: bool = False
-
     @staticmethod
     async def _ensure_db_tables() -> None:
-        """Ensure that all required signal-system tables exist in the DB.
+        """Compatibility hook for callers that used to trigger runtime DDL.
 
-        Called at the start of each generate() run to prevent silent failures
-        caused by missing tables (fix #8: cold-start table checks).
+        Alembic owns the signal tables.  Keeping this hook as a no-op avoids a
+        schema mutation from an API/scheduler request; missing or unavailable
+        tables are handled by the existing accuracy breaker and persistence
+        error boundaries, which fail closed instead of creating partial schema.
         """
-        if QuantSignalOrchestrator._tables_ensured:
-            return
-        try:
-            from core.database import async_session_factory
-
-            if async_session_factory is None:
-                logger.warning("No DB available — skipping table creation checks")
-                return
-
-            async with async_session_factory() as session:
-                # 1. signal_accuracy table
-                try:
-                    await session.execute(text("""
-                        CREATE TABLE IF NOT EXISTS signal_accuracy (
-                            id VARCHAR(50) PRIMARY KEY,
-                            signal_id VARCHAR(50),
-                            symbol VARCHAR(50),
-                            market VARCHAR(30),
-                            source VARCHAR(100),
-                            direction VARCHAR(10),
-                            timeframe VARCHAR(10),
-                            signal_price FLOAT,
-                            signal_strength FLOAT,
-                            signal_confidence FLOAT,
-                            ml_score FLOAT,
-                            rule_score FLOAT,
-                            actual_return_pct FLOAT,
-                            direction_correct BOOLEAN,
-                            max_profit_pct FLOAT,
-                            max_loss_pct FLOAT,
-                            hit_target1 BOOLEAN,
-                            hit_target2 BOOLEAN,
-                            stopped_out BOOLEAN,
-                            entry_price FLOAT,
-                            exit_price FLOAT,
-                            generated_at TIMESTAMP,
-                            outcome_set_at TIMESTAMP,
-                            created_at TIMESTAMP NOT NULL DEFAULT NOW(),
-                            updated_at TIMESTAMP,
-                            notes TEXT
-                        )
-                    """))
-                    await session.commit()
-                    logger.debug("Ensured signal_accuracy table exists")
-                except Exception as e:
-                    logger.debug("Could not create signal_accuracy: %s", e)
-
-                # 1b. Partial unique index on pending signals: at most one
-                # unevaluated signal per (symbol, market, direction, timeframe).
-                # Combined with the check-then-insert dedupe in
-                # _persist_pending_signals, this makes concurrent pipeline
-                # runs (e.g. startup CacheWarmupJob + warm_signal_cache)
-                # safely drop duplicates instead of inserting them.
-                try:
-                    await session.execute(text("""
-                        CREATE UNIQUE INDEX IF NOT EXISTS
-                            uq_signal_accuracy_pending_key
-                        ON signal_accuracy (symbol, market, direction, timeframe)
-                        WHERE outcome_set_at IS NULL
-                    """))
-                    await session.commit()
-                    logger.debug("Ensured pending-signal unique index exists")
-                except Exception as e:
-                    logger.debug("Could not create pending-signal unique index: %s", e)
-
-                # 2. calibration_models table
-                try:
-                    await session.execute(text("""
-                        CREATE TABLE IF NOT EXISTS calibration_models (
-                            id VARCHAR(100) PRIMARY KEY,
-                            market VARCHAR(50),
-                            timeframe VARCHAR(20),
-                            direction VARCHAR(10),
-                            regime VARCHAR(50),
-                            model_version VARCHAR(20),
-                            method VARCHAR(20),
-                            parameters TEXT,
-                            brier_score FLOAT,
-                            ece FLOAT,
-                            total_samples INTEGER DEFAULT 0,
-                            calibration_data TEXT,
-                            last_trained_at TIMESTAMP
-                        )
-                    """))
-                    await session.commit()
-                    logger.debug("Ensured calibration_models table exists")
-                except Exception as e:
-                    logger.debug("Could not create calibration_models: %s", e)
-            QuantSignalOrchestrator._tables_ensured = True
-        except Exception as e:
-            logger.warning("Failed to ensure DB tables: %s", e)
+        return None
 
     # ── Feedback Loop: Outcome Recording + Auto-Retrain ───────────────────
 
@@ -1766,6 +1893,26 @@ class QuantSignalOrchestrator:
         seconds_since = time.time() - QuantSignalOrchestrator._last_scheduled_retrain
         return seconds_since >= 7 * 24 * 3600
 
+    @staticmethod
+    def _parse_signal_generated_at(value: Any) -> datetime | None:
+        """Normalize the producer timestamp used by the accuracy ledger.
+
+        A missing or malformed timestamp is not replaced with persistence time;
+        such a signal is ineligible for point-in-time accuracy evidence.
+        """
+        if isinstance(value, datetime):
+            parsed = value
+        elif isinstance(value, str):
+            try:
+                parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+        else:
+            return None
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(UTC).replace(tzinfo=None)
+        return parsed
+
     async def _persist_pending_signals(self, signals: list[EnrichedSignal]) -> int:
         """Persist signals to signal_accuracy table as pending (no outcome yet).
 
@@ -1803,6 +1950,22 @@ class QuantSignalOrchestrator:
 
                 for sig in signals:
                     try:
+                        from services.signal_lifecycle import is_definitive_signal
+
+                        # A generated row may be useful to the dashboard as a
+                        # pending observation, but it cannot enter the
+                        # historical accuracy ledger until the producer has
+                        # explicitly confirmed the source bar is closed.
+                        if not is_definitive_signal(
+                            sig.direction, sig.bar_confirmed, sig.bar_close_at
+                        ):
+                            logger.debug(
+                                "Skipping unconfirmed signal %s/%s from definitive ledger",
+                                sig.symbol,
+                                sig.direction,
+                            )
+                            continue
+
                         # Skip hold/wait — they have no tradable outcome and
                         # only pollute the accuracy table (e.g. IME 100% acc
                         # from 875 holds).
@@ -1811,11 +1974,18 @@ class QuantSignalOrchestrator:
                         key = (sig.symbol, sig.market, sig.direction, sig.timeframe)
                         if key in pending_keys:
                             continue
+                        generated_at = self._parse_signal_generated_at(sig.created_at)
+                        if generated_at is None:
+                            logger.debug(
+                                "Skipping signal %s/%s without a valid producer timestamp",
+                                sig.symbol,
+                                sig.direction,
+                            )
+                            continue
                         pending_keys.add(key)
 
                         record_id = new_id("sacc")
                         sig_id = new_id("sig")
-                        now_naive = datetime.now(UTC).replace(tzinfo=None)
 
                         # F3: insert into `signals` first so signal_accuracy.signal_id
                         # has a real parent row (100% orphan rate before this fix).
@@ -1841,7 +2011,7 @@ class QuantSignalOrchestrator:
                             "entry": sig.price,
                             "confidence": sig.confidence,
                             "strength": sig.boosted_score / 100.0,
-                            "generated_at": now_naive,
+                            "generated_at": generated_at,
                         })
 
                         # SIG-01: compute numeric target/stop prices from signal
@@ -1897,7 +2067,7 @@ class QuantSignalOrchestrator:
                                 "target1_price": _t1,
                                 "target2_price": _t2,
                                 "stop_loss_price": _sl,
-                                "generated_at": now_naive,
+                                "generated_at": generated_at,
                             })
                         inserted += 1
                     except Exception as ins_err:
@@ -1978,6 +2148,11 @@ class QuantSignalOrchestrator:
                            sa.target1_price, sa.target2_price, sa.stop_loss_price
                     FROM signal_accuracy sa
                     WHERE sa.outcome_set_at IS NULL
+                      AND sa.source NOT IN (
+                          'options-product-v1',
+                          'gold-product-v1',
+                          'silver-product-v1'
+                      )
                       AND sa.generated_at >= :cutoff_start
                       AND sa.generated_at <= (
                           :now - (

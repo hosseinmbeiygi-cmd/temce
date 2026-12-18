@@ -29,6 +29,7 @@ CREATE TABLE brsapi_symbol_snapshots (
     symbol     TEXT NOT NULL,
     fetched_at DATETIME,
     price_last FLOAT,
+    price_close FLOAT,
     UNIQUE (symbol, fetched_at)
 )
 """
@@ -75,6 +76,21 @@ async def test_plain_insert_counter_reports_affected_rows(session: AsyncSession)
     assert await _count(session) == 1
 
 
+async def test_bulk_insert_pads_optional_columns_across_heterogeneous_records(session: AsyncSession) -> None:
+    repo = BulkUpsertRepository(session, SymbolSnapshotModel)
+    fetched_at = datetime(2026, 10, 28, 9, 30, 0)
+
+    inserted = await repo.bulk_insert(
+        [
+            {"symbol": "A", "fetched_at": fetched_at, "price_last": 100.0},
+            {"symbol": "B", "fetched_at": fetched_at, "price_close": 101.0},
+        ]
+    )
+
+    assert inserted == 2
+    assert await _count(session) == 2
+
+
 async def test_upsert_deduplicates_duplicate_conflict_keys_in_one_batch(session: AsyncSession) -> None:
     repo = BulkUpsertRepository(session, SymbolSnapshotModel)
     fetched_at = datetime(2026, 10, 28, 9, 30, 0)
@@ -105,6 +121,35 @@ async def test_delete_where_only_removes_the_requested_slice(session: AsyncSessi
     assert await _count(session) == 1
     remaining = (await session.execute(text("SELECT symbol FROM brsapi_symbol_snapshots"))).scalar_one()
     assert remaining == "B"
+
+
+async def test_delete_where_all_matches_all_scope_keys(session: AsyncSession) -> None:
+    """A composite refresh scope must use AND, never sequential OR deletes."""
+    repo = BulkUpsertRepository(session, SymbolSnapshotModel)
+    await repo.bulk_insert(
+        [
+            {"symbol": "A", "fetched_at": datetime(2026, 10, 28, 9, 0, 0), "price_last": 1.0},
+            {"symbol": "A", "fetched_at": datetime(2026, 10, 28, 9, 5, 0), "price_last": 2.0},
+            {"symbol": "B", "fetched_at": datetime(2026, 10, 28, 9, 0, 0), "price_last": 2.0},
+        ]
+    )
+
+    deleted = await repo.delete_where_all({"symbol": "A", "price_last": 2.0})
+
+    assert deleted == 1
+    rows = (await session.execute(
+        text("SELECT symbol, price_last FROM brsapi_symbol_snapshots ORDER BY id")
+    )).all()
+    assert rows == [("A", 1.0), ("B", 2.0)]
+
+
+async def test_delete_where_all_rejects_empty_or_unknown_scope(session: AsyncSession) -> None:
+    repo = BulkUpsertRepository(session, SymbolSnapshotModel)
+
+    with pytest.raises(ValueError, match="at least one filter"):
+        await repo.delete_where_all({})
+    with pytest.raises(ValueError, match="Invalid SQL identifier|Unknown column"):
+        await repo.delete_where_all({"symbol; DROP TABLE users; --": "A"})
 
 
 async def test_truncate_requires_explicit_environment_opt_in(session: AsyncSession, monkeypatch) -> None:

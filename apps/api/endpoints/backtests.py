@@ -3,13 +3,22 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, date, datetime
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import desc, select
+from sqlalchemy import and_, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from apps.api.dependencies import get_backtest_service, get_db_session
+from apps.api.dependencies import (
+    current_user_id,
+    get_backtest_service,
+    get_current_user,
+    get_db_session,
+    get_tenant_context,
+    owned_scope,
+    require_capability,
+    require_quota,
+)
 from apps.api.endpoints.backtest_requests import (
     AdaptiveDecideRequest,
     CompareStrategiesRequest,
@@ -22,6 +31,8 @@ from core.ids import new_id
 from core.logging import get_logger
 from core.time import utc_now_naive
 from models.compare import CompareResultModel
+from product_platform.entitlements.catalog import Capability
+from product_platform.tenancy.context import TenantContext
 from schemas.api.backtest import BacktestRequest
 
 logger = get_logger(__name__)
@@ -32,10 +43,27 @@ from services.backtest_service import BacktestService
 # Re-export PaginatedResult as the Pydantic version for route responses
 PaginatedResult = PydanticPaginatedResult
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(get_current_user)])
+
+_FOCUS_RUN_LIMIT = 25
 
 
-@router.post("/run")
+def _compare_scope(*, user_id: str, tenant_id: str):
+    """Require an exact owner and tenant for private compare history."""
+
+    return and_(
+        CompareResultModel.user_id == user_id,
+        CompareResultModel.tenant_id == tenant_id,
+    )
+
+
+@router.post(
+    "/run",
+    dependencies=[
+        Depends(require_capability(Capability.BACKTEST_BASIC)),
+        Depends(require_quota(Capability.BACKTEST_BASIC)),
+    ],
+)
 async def run_backtest(
     body: BacktestRequest,
     service: BacktestService = Depends(get_backtest_service),
@@ -151,18 +179,29 @@ async def list_strategies(
 
 
 @router.post(
-    "/run-all", summary="Run backtest on all symbols", description="Run the selected strategy on all symbols at once"
+    "/run-all",
+    summary="Run backtest on all symbols",
+    description="Run the selected strategy on all symbols at once",
+    dependencies=[
+        Depends(require_capability(Capability.BACKTEST_PRO)),
+        Depends(require_quota(Capability.BACKTEST_PRO)),
+    ],
 )
 async def run_backtest_on_all_symbols(
     body: RunOnAllSymbolsRequest,
     service: BacktestService = Depends(get_backtest_service),
     session: AsyncSession = Depends(get_db_session),
+    context: TenantContext = Depends(get_tenant_context),
+    focus_symbols: Annotated[bool, Query(description="Run the current alert-symbol cohort only")] = False,
 ) -> ApiResponse[dict[str, Any]]:
     strategy_type = body.strategy_type
     strategy_params = body.strategy_params
     start_date = body.start_date
     end_date = body.end_date
     capital = body.initial_capital
+
+    if focus_symbols:
+        return await _run_alert_focus_backtests(body, service, session, context)
 
     # Fetch symbols from the instruments table
     from sqlalchemy import text
@@ -307,15 +346,95 @@ async def run_backtest_on_all_symbols(
     )
 
 
+async def _run_alert_focus_backtests(
+    body: RunOnAllSymbolsRequest,
+    service: BacktestService,
+    session: AsyncSession,
+    context: TenantContext,
+) -> ApiResponse[dict[str, Any]]:
+    """Run current-watch-cohort backtests; neither infer historical membership nor fabricate results."""
+    from ml.daily_ohlcv import latest_completed_day
+    from services.alert_engine.focus import focus_universe
+
+    if body.symbols:
+        return ApiResponse[dict[str, Any]](success=False, error={
+            "message": "Choose focus_symbols or an explicit symbols list, not both",
+        })
+    targets = await focus_universe(session, user_id=context.subject_id, tenant_id=context.tenant_id)
+    if not targets:
+        return ApiResponse[dict[str, Any]](success=False, error={
+            "message": "No verified active alert symbols for this account",
+        })
+
+    end_cap = latest_completed_day()
+    try:
+        start = date.fromisoformat(body.start_date) if body.start_date else date(end_cap.year - 1, 1, 1)
+        end = min(date.fromisoformat(body.end_date), end_cap) if body.end_date else end_cap
+    except ValueError:
+        return ApiResponse[dict[str, Any]](success=False, error={"message": "Expected Gregorian YYYY-MM-DD dates"})
+    if start >= end:
+        return ApiResponse[dict[str, Any]](success=False, error={"message": "Not enough completed dates"})
+
+    rows = []
+    deadline = asyncio.get_running_loop().time() + 45
+    # Run serially. Check the budget before dispatch instead of cancelling a
+    # worker thread that may still hold simulator state.
+    for target in targets[:_FOCUS_RUN_LIMIT]:
+        if asyncio.get_running_loop().time() >= deadline:
+            break
+        row = {"symbol": target.symbol, "ins_code": target.ins_code}
+        result = await service.run_backtest(
+            name=f"{body.strategy_type}-{target.symbol}",
+            symbols=[target.ins_code],
+            strategy_type=body.strategy_type,
+            strategy_params=body.strategy_params,
+            start_date=start,
+            end_date=end,
+            capital=body.initial_capital,
+            data_source="offline_tsetmc",
+        )
+        if result.success and result.value is not None:
+            row.update(status=result.value.status, run_id=result.value.id)
+            if result.value.status == "completed":
+                details = await service.get_result(result.value.id)
+                if details.success and details.value:
+                    row["metrics"] = {name: details.value.get(name) for name in (
+                        "total_return_pct", "sharpe_ratio", "win_rate",
+                        "max_drawdown_pct", "total_trades", "annualized_return_pct",
+                    )}
+                    row["data_evidence"] = details.value.get("data_evidence")
+                    row["data_source_warning"] = details.value.get("data_source_warning")
+        else:
+            row.update(status="failed", error=result.error)
+        rows.append(row)
+
+    completed = sum(row["status"] == "completed" for row in rows)
+    return ApiResponse[dict[str, Any]](success=True, data={
+        "scope": "current_alert_symbols",
+        "cohort_is_not_point_in_time": True,
+        "coverage_guaranteed": False,
+        "data_source": "offline_tsetmc",
+        "strategy_type": body.strategy_type,
+        "total_symbols": len(targets),
+        "deferred": len(targets) - len(rows),
+        "successful": completed,
+        "failed": len(rows) - completed,
+        "results": rows,
+    })
+
+
 @router.post("/compare/save", summary="Save compare result to history")
 async def save_compare_result(
     body: SaveCompareRequest,
     session: AsyncSession = Depends(get_db_session),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
     compare_id = new_id("cmp")
     results_json = json.dumps(body.results, ensure_ascii=False)
     orm = CompareResultModel(
         id=compare_id,
+        tenant_id=context.tenant_id,
+        user_id=context.subject_id,
         symbol=body.symbol,
         total_strategies=body.total_strategies,
         successful=body.successful,
@@ -343,11 +462,14 @@ async def list_compare_history(
     page_size: int = Query(20, ge=1, le=100),
     symbol: str | None = Query(None),
     session: AsyncSession = Depends(get_db_session),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[PaginatedResult[dict[str, Any]]]:
     from sqlalchemy import func as sa_func
 
     # Build base query
-    base_q = select(CompareResultModel)
+    base_q = select(CompareResultModel).where(
+        _compare_scope(user_id=context.subject_id, tenant_id=context.tenant_id)
+    )
     if symbol:
         base_q = base_q.where(CompareResultModel.symbol == symbol)
 
@@ -395,8 +517,12 @@ async def list_compare_history(
 async def get_compare_history_detail(
     compare_id: str,
     session: AsyncSession = Depends(get_db_session),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any] | None]:
-    stmt = select(CompareResultModel).where(CompareResultModel.id == compare_id)
+    stmt = select(CompareResultModel).where(
+        CompareResultModel.id == compare_id,
+        _compare_scope(user_id=context.subject_id, tenant_id=context.tenant_id),
+    )
     result = await session.execute(stmt)
     row = result.scalar_one_or_none()
     if not row:
@@ -435,6 +561,10 @@ async def get_compare_history_detail(
     "/compare",
     summary="Compare all strategies",
     description="Run all strategies on a single symbol and compare performance",
+    dependencies=[
+        Depends(require_capability(Capability.BACKTEST_PRO)),
+        Depends(require_quota(Capability.BACKTEST_PRO)),
+    ],
 )
 async def compare_strategies(
     body: CompareStrategiesRequest,
@@ -585,10 +715,21 @@ class GenerateRequest(BaseModel):
     filters: dict[str, Any] | None = None
 
 
-@router.post("/generate", summary="Auto-generate and filter strategies")
-async def generate_strategies(body: GenerateRequest) -> ApiResponse[dict[str, Any]]:
+@router.post(
+    "/generate",
+    summary="Auto-generate and filter strategies",
+    dependencies=[
+        Depends(require_capability(Capability.BACKTEST_PRO)),
+        Depends(require_quota(Capability.BACKTEST_PRO)),
+    ],
+)
+async def generate_strategies(
+    body: GenerateRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
+) -> ApiResponse[dict[str, Any]]:
     """Generate thousands of strategy combinations with grid search + genetic optimization."""
-    gen = get_strategy_generator()
+    gen = get_strategy_generator(current_user_id(user), tenant_id=context.tenant_id)
     if gen.is_running:
         return ApiResponse[dict[str, Any]](success=False, error={"message": "Strategy generation already in progress"})
 
@@ -613,32 +754,44 @@ async def generate_strategies(body: GenerateRequest) -> ApiResponse[dict[str, An
 
 
 @router.get("/generate/status", summary="Strategy generation status")
-async def generate_status() -> ApiResponse[dict[str, Any]]:
+async def generate_status(
+    user: dict[str, Any] = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
+) -> ApiResponse[dict[str, Any]]:
     """Check progress of running strategy generation."""
-    gen = get_strategy_generator()
+    gen = get_strategy_generator(current_user_id(user), tenant_id=context.tenant_id)
     return ApiResponse[dict[str, Any]](success=True, data=gen.progress)
 
 
 @router.get("/generate/results", summary="Strategy generation results")
-async def generate_results() -> ApiResponse[dict[str, Any]]:
+async def generate_results(
+    user: dict[str, Any] = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
+) -> ApiResponse[dict[str, Any]]:
     """Get results of last strategy generation."""
-    gen = get_strategy_generator()
+    gen = get_strategy_generator(current_user_id(user), tenant_id=context.tenant_id)
     return ApiResponse[dict[str, Any]](success=True, data=gen.get_results())
 
 
 @router.get("/generate/history", summary="Generation history")
-async def generate_history() -> ApiResponse[list[dict[str, Any]]]:
+async def generate_history(
+    user: dict[str, Any] = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
+) -> ApiResponse[list[dict[str, Any]]]:
     """Get history of all strategy generation runs."""
-    gen = get_strategy_generator()
+    gen = get_strategy_generator(current_user_id(user), tenant_id=context.tenant_id)
     return ApiResponse[list[dict[str, Any]]](success=True, data=gen.get_history())
 
 
 @router.get("/generate/export", summary="Export results as CSV")
-async def generate_export():
+async def generate_export(
+    user: dict[str, Any] = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
+):
     """Export strategy generation results as CSV file."""
     from fastapi.responses import Response
 
-    gen = get_strategy_generator()
+    gen = get_strategy_generator(current_user_id(user), tenant_id=context.tenant_id)
     csv = gen.export_csv()
     if not csv:
         return ApiResponse[dict[str, Any]](success=False, error={"message": "No results to export"})
@@ -655,7 +808,11 @@ class SaveStrategyRequest(BaseModel):
 
 
 @router.post("/generate/save", summary="Save selected strategies to database")
-async def save_strategies(body: SaveStrategyRequest) -> ApiResponse[dict[str, Any]]:
+async def save_strategies(
+    body: SaveStrategyRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
+) -> ApiResponse[dict[str, Any]]:
     """Save selected strategies from generation results to the database."""
     from models.generated_strategy import GeneratedStrategyModel, GenerationBatchModel
 
@@ -672,11 +829,14 @@ async def save_strategies(body: SaveStrategyRequest) -> ApiResponse[dict[str, An
 
     batch_id = new_id()
     saved_count = 0
+    owner_id = current_user_id(user)
+    tenant_id = context.tenant_id
 
     async with session_factory() as session:
         # Save batch info
         batch = GenerationBatchModel(
             id=batch_id,
+            tenant_id=tenant_id,
             symbols=json.dumps([s.get("symbol", "") for s in body.strategies], ensure_ascii=False),
             total_configs=len(body.strategies),
             passed_filter=len(body.strategies),
@@ -691,6 +851,8 @@ async def save_strategies(body: SaveStrategyRequest) -> ApiResponse[dict[str, An
             metrics = strat.get("metrics", {})
             orm = GeneratedStrategyModel(
                 id=new_id(),
+                user_id=owner_id,
+                tenant_id=tenant_id,
                 symbol=strat.get("symbol", ""),
                 entry_indicator=strat.get("strategy", ""),
                 entry_params=json.dumps(strat.get("params", {}), ensure_ascii=False),
@@ -727,6 +889,8 @@ async def save_strategies(body: SaveStrategyRequest) -> ApiResponse[dict[str, An
 async def get_saved_strategies(
     symbol: str | None = Query(None),
     limit: int = Query(50, ge=1, le=500),
+    user: dict[str, Any] = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
     """Get previously saved strategies from database."""
     from models.generated_strategy import GeneratedStrategyModel
@@ -742,6 +906,11 @@ async def get_saved_strategies(
 
     async with async_session_factory() as session:
         stmt = select(GeneratedStrategyModel).where(GeneratedStrategyModel.status == "active")
+        owner_id = owned_scope(user)
+        tenant_id = context.tenant_id
+        stmt = stmt.where(GeneratedStrategyModel.tenant_id == tenant_id)
+        if owner_id is not None:
+            stmt = stmt.where(GeneratedStrategyModel.user_id == owner_id)
         if symbol:
             stmt = stmt.where(GeneratedStrategyModel.symbol == symbol)
         stmt = stmt.order_by(desc(GeneratedStrategyModel.score)).limit(limit)
@@ -780,15 +949,24 @@ async def get_saved_strategies(
 # ── All-Indicators Full Scan (Phase 2: 30 indicators via SignalStrategy) ──────────────────────────────────────────────────────────────────
 
 
-@router.post("/scan-indicators", summary="Scan all 30 indicators with 6-stage filter")
+@router.post(
+    "/scan-indicators",
+    summary="Scan all 30 indicators with 6-stage filter",
+    dependencies=[
+        Depends(require_capability(Capability.BACKTEST_PRO)),
+        Depends(require_quota(Capability.BACKTEST_PRO)),
+    ],
+)
 async def scan_indicators(
     body: ScanIndicatorsRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
     """Run all 30 indicators via SignalStrategy with 6-stage filter across symbols.
     Returns results immediately (fire-and-forget). Poll /backtests/scan-indicators/status for progress."""
     from services.mass_scanner_service import get_mass_scanner
 
-    scanner = get_mass_scanner()
+    scanner = get_mass_scanner(current_user_id(user), tenant_id=context.tenant_id)
     if scanner.is_running:
         return ApiResponse[dict[str, Any]](success=False, error={"message": "Scan already in progress"})
 
@@ -823,17 +1001,22 @@ async def scan_indicators(
 
 
 @router.get("/scan-indicators/status", summary="Indicator scan status")
-async def scan_indicators_status() -> ApiResponse[dict[str, Any]]:
+async def scan_indicators_status(
+    user: dict[str, Any] = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
+) -> ApiResponse[dict[str, Any]]:
     """Check progress of running indicator scan."""
     from services.mass_scanner_service import get_mass_scanner
 
-    scanner = get_mass_scanner()
+    scanner = get_mass_scanner(current_user_id(user), tenant_id=context.tenant_id)
     return ApiResponse[dict[str, Any]](success=True, data=scanner.progress)
 
 
 @router.get("/scan-indicators/results", summary="Indicator scan results")
 async def scan_indicators_results(
     session: AsyncSession = Depends(get_db_session),
+    user: dict[str, Any] = Depends(get_current_user),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
     """Get results from the last indicator scan from the database."""
     from sqlalchemy import text
@@ -845,8 +1028,11 @@ async def scan_indicators_results(
                profit_factor, total_trades, score, batch_id
         FROM generated_strategies
         WHERE strategy_type = 'indicator'
+          AND user_id = :user_id
+          AND tenant_id = :tenant_id
         ORDER BY score DESC LIMIT 200
-    """)
+    """),
+        {"user_id": current_user_id(user), "tenant_id": context.tenant_id},
     )
     rows = result.fetchall()
     items = []
@@ -903,12 +1089,19 @@ class WalkForwardRequest(BaseModel):
     max_workers: int | None = None
 
 
-@router.post("/walk-forward", summary="Walk-forward optimization")
+@router.post(
+    "/walk-forward",
+    summary="Walk-forward optimization",
+    dependencies=[
+        Depends(require_capability(Capability.BACKTEST_PRO)),
+        Depends(require_quota(Capability.BACKTEST_PRO)),
+    ],
+)
 async def walk_forward(
     body: WalkForwardRequest,
     service: BacktestService = Depends(get_backtest_service),
 ) -> ApiResponse[dict[str, Any]]:
-    """Run walk-forward optimization to prevent overfitting."""
+    """Estimate walk-forward performance; not independent candidate validation."""
     from backtesting.optimization.walk_forward import WalkForwardOptimizer
     from services.strategy_generator import STRATEGY_PARAM_RANGES
 
@@ -938,11 +1131,12 @@ async def walk_forward(
     if "error" in result:
         return ApiResponse[dict[str, Any]](success=False, error={"message": result["error"]})
 
-    # Production gate (``acceptance.yaml``): the verdict is computed on every run,
-    # so a strategy can only be promoted on its measured out-of-sample metrics.
+    # This gate rates the walk-forward method only. It cannot certify
+    # the latest train-selected candidate on an independent holdout.
     from core.config.acceptance_loader import evaluate_walk_forward_result
 
-    result["acceptance"] = evaluate_walk_forward_result(result)
+    result["acceptance"] = {**evaluate_walk_forward_result(result),
+                            "scope": "walk_forward_method_only", "candidate_validated": False}
     return ApiResponse[dict[str, Any]](success=True, data=result)
 
 
@@ -960,7 +1154,14 @@ class MonteCarloRequest(BaseModel):
     max_workers: int | None = None
 
 
-@router.post("/monte-carlo", summary="Monte Carlo simulation")
+@router.post(
+    "/monte-carlo",
+    summary="Monte Carlo simulation",
+    dependencies=[
+        Depends(require_capability(Capability.BACKTEST_PRO)),
+        Depends(require_quota(Capability.BACKTEST_PRO)),
+    ],
+)
 async def monte_carlo(
     body: MonteCarloRequest,
     service: BacktestService = Depends(get_backtest_service),
@@ -1032,7 +1233,14 @@ class PortfolioRunRequest(BaseModel):
     slippage_bps: float | None = None
 
 
-@router.post("/portfolio-run", summary="Run portfolio-level backtest on multiple symbols")
+@router.post(
+    "/portfolio-run",
+    summary="Run portfolio-level backtest on multiple symbols",
+    dependencies=[
+        Depends(require_capability(Capability.BACKTEST_PRO)),
+        Depends(require_quota(Capability.BACKTEST_PRO)),
+    ],
+)
 async def portfolio_run(
     body: PortfolioRunRequest,
     service: BacktestService = Depends(get_backtest_service),
@@ -1153,7 +1361,14 @@ class CascadeRequest(BaseModel):
     trailing_stop_pct: float = 5.0
 
 
-@router.post("/cascade/run", summary="Run cascading filter engine")
+@router.post(
+    "/cascade/run",
+    summary="Run cascading filter engine",
+    dependencies=[
+        Depends(require_capability(Capability.BACKTEST_PRO)),
+        Depends(require_quota(Capability.BACKTEST_PRO)),
+    ],
+)
 async def cascade_run(body: CascadeRequest) -> ApiResponse[dict[str, Any]]:
     """Run the multi-stage cascading filter engine."""
     import asyncio
@@ -1234,7 +1449,14 @@ async def cascade_combinations(
 # ── Adaptive Engine Endpoints ────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 
-@router.post("/adaptive/init", summary="Initialize adaptive trading system")
+@router.post(
+    "/adaptive/init",
+    summary="Initialize adaptive trading system",
+    dependencies=[
+        Depends(require_capability(Capability.BACKTEST_PRO)),
+        Depends(require_quota(Capability.BACKTEST_PRO)),
+    ],
+)
 async def adaptive_init(body: CascadeRequest) -> ApiResponse[dict[str, Any]]:
     """Initialize the adaptive system with historical data."""
 
@@ -1278,7 +1500,14 @@ async def adaptive_decide(body: AdaptiveDecideRequest) -> ApiResponse[dict[str, 
     return ApiResponse[dict[str, Any]](success=True, data=decision)
 
 
-@router.post("/adaptive/coevolve", summary="Run co-evolution optimization")
+@router.post(
+    "/adaptive/coevolve",
+    summary="Run co-evolution optimization",
+    dependencies=[
+        Depends(require_capability(Capability.BACKTEST_PRO)),
+        Depends(require_quota(Capability.BACKTEST_PRO)),
+    ],
+)
 async def adaptive_coevolve(body: CascadeRequest) -> ApiResponse[dict[str, Any]]:
     """Run co-evolutionary optimization."""
     from services.adaptive_engine import CoEvolutionOptimizer

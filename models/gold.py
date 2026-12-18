@@ -34,6 +34,10 @@ class GoldFuturesPositionModel(TimestampMixin, Base):
     __tablename__ = "gold_futures_positions"
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    # Nullable only for legacy rows; API reads/writes are owner-scoped.
+    user_id: Mapped[str | None] = mapped_column(String(50), index=True)
+    # Nullable only for legacy rows; new API writes use the trusted tenant.
+    tenant_id: Mapped[str | None] = mapped_column(String(50), index=True)
     contract_symbol: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
     # e.g. "سکه_آتی_IME_1404_اسفند"
     position_type: Mapped[str] = mapped_column(String(10), nullable=False)  # LONG/SHORT

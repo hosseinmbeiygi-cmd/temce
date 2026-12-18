@@ -12,7 +12,13 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from apps.api.dependencies import get_db_session
+from apps.api.dependencies import (
+    current_user_id,
+    get_current_user,
+    get_db_session,
+    get_tenant_context,
+    require_roles,
+)
 from apps.api.error_handlers import safe_error_message
 from core.config import settings
 from core.logging import get_logger
@@ -23,17 +29,44 @@ from tabdeal.service import TabdealService
 router = APIRouter()
 logger = get_logger(__name__)
 
+# The /live/* routes below are raw passthroughs to a SINGLE exchange account held
+# in settings (see _get_client). Tenant context only proves membership, so without
+# an admin gate every authenticated user in every tenant could read the operator's
+# real balances, positions, open orders and trade history. Same pattern as
+# apps/api/endpoints/paper_trading.py:28.
+_require_admin = require_roles("admin")
+
 
 def _get_client() -> TabdealClient:
-    """Create a Tabdeal client from environment settings."""
-    return TabdealClient(
-        api_key=getattr(settings, "tabdeal_api_key", ""),
-        api_secret=getattr(settings, "tabdeal_api_secret", ""),
+    """Create a Tabdeal client from environment settings.
+
+    Raises when credentials are unset instead of returning a client that issues
+    unsigned requests: a missing key must be an explicit configuration error, not
+    a silent upstream 401 that the caller cannot distinguish from an empty account.
+    """
+    api_key = getattr(settings, "tabdeal_api_key", "")
+    api_secret = getattr(settings, "tabdeal_api_secret", "")
+    if not api_key or not api_secret:
+        raise RuntimeError(
+            "Tabdeal credentials are not configured (TABDEAL_API_KEY / TABDEAL_API_SECRET); "
+            "live exchange routes are unavailable"
+        )
+    return TabdealClient(api_key=api_key, api_secret=api_secret)
+
+
+def _get_service(
+    session: AsyncSession,
+    current_user: dict[str, Any] | None = None,
+    context: Any | None = None,
+) -> TabdealService:
+    owner_id = current_user_id(current_user) if current_user is not None else None
+    tenant_id = getattr(context, "tenant_id", None)
+    return TabdealService(
+        session=session,
+        client=_get_client(),
+        owner_id=owner_id,
+        tenant_id=tenant_id,
     )
-
-
-def _get_service(session: AsyncSession) -> TabdealService:
-    return TabdealService(session=session, client=_get_client())
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -133,8 +166,10 @@ async def sync_tabdeal_orders(
     symbol: str | None = Query(None),
     limit: int = Query(100, ge=1, le=1000),
     session: AsyncSession = Depends(get_db_session),
+    current_user: dict[str, Any] = Depends(get_current_user),
+    context=Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
-    svc = _get_service(session)
+    svc = _get_service(session, current_user, context)
     try:
         count = await svc.sync_spot_orders(symbol=symbol, limit=limit)
         return ApiResponse(success=True, data={"synced_orders": count})
@@ -151,8 +186,10 @@ async def sync_tabdeal_trades(
     start_time: int | None = Query(None),
     end_time: int | None = Query(None),
     session: AsyncSession = Depends(get_db_session),
+    current_user: dict[str, Any] = Depends(get_current_user),
+    context=Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
-    svc = _get_service(session)
+    svc = _get_service(session, current_user, context)
     try:
         count = await svc.sync_spot_trades(symbol=symbol, start_time=start_time, end_time=end_time)
         return ApiResponse(success=True, data={"synced_trades": count})
@@ -164,8 +201,12 @@ async def sync_tabdeal_trades(
 
 
 @router.post("/sync/account", summary="Sync Tabdeal account to DB")
-async def sync_tabdeal_account(session: AsyncSession = Depends(get_db_session)) -> ApiResponse[dict[str, Any]]:
-    svc = _get_service(session)
+async def sync_tabdeal_account(
+    session: AsyncSession = Depends(get_db_session),
+    current_user: dict[str, Any] = Depends(get_current_user),
+    context=Depends(get_tenant_context),
+) -> ApiResponse[dict[str, Any]]:
+    svc = _get_service(session, current_user, context)
     try:
         data = await svc.sync_account()
         return ApiResponse(success=True, data={"status": "synced", "balances": len(data.get("balances", []))})
@@ -181,8 +222,10 @@ async def sync_tabdeal_fapi_orders(
     symbol: str | None = Query(None),
     limit: int = Query(100, ge=1, le=1000),
     session: AsyncSession = Depends(get_db_session),
+    current_user: dict[str, Any] = Depends(get_current_user),
+    context=Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
-    svc = _get_service(session)
+    svc = _get_service(session, current_user, context)
     try:
         count = await svc.sync_fapi_orders(symbol=symbol, limit=limit)
         return ApiResponse(success=True, data={"synced_orders": count})
@@ -205,8 +248,10 @@ async def get_tabdeal_orders(
     is_spot: bool = Query(True),
     limit: int = Query(100, ge=1, le=1000),
     session: AsyncSession = Depends(get_db_session),
+    current_user: dict[str, Any] = Depends(get_current_user),
+    context=Depends(get_tenant_context),
 ) -> ApiResponse[list[dict[str, Any]]]:
-    svc = _get_service(session)
+    svc = _get_service(session, current_user, context)
     try:
         data = await svc.get_orders(symbol=symbol, status=status, is_spot=is_spot, limit=limit)
         return ApiResponse(success=True, data=data)
@@ -221,8 +266,10 @@ async def get_tabdeal_trades(
     is_spot: bool = Query(True),
     limit: int = Query(100, ge=1, le=1000),
     session: AsyncSession = Depends(get_db_session),
+    current_user: dict[str, Any] = Depends(get_current_user),
+    context=Depends(get_tenant_context),
 ) -> ApiResponse[list[dict[str, Any]]]:
-    svc = _get_service(session)
+    svc = _get_service(session, current_user, context)
     try:
         data = await svc.get_trades(symbol=symbol, is_spot=is_spot, limit=limit)
         return ApiResponse(success=True, data=data)
@@ -234,8 +281,10 @@ async def get_tabdeal_trades(
 @router.get("/account", summary="Tabdeal account snapshot from DB")
 async def get_tabdeal_account(
     session: AsyncSession = Depends(get_db_session),
+    current_user: dict[str, Any] = Depends(get_current_user),
+    context=Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any] | None]:
-    svc = _get_service(session)
+    svc = _get_service(session, current_user, context)
     try:
         data = await svc.get_account_snapshot()
         return ApiResponse(success=True, data=data)
@@ -247,8 +296,10 @@ async def get_tabdeal_account(
 @router.get("/balances", summary="Tabdeal balances from DB")
 async def get_tabdeal_balances(
     session: AsyncSession = Depends(get_db_session),
+    current_user: dict[str, Any] = Depends(get_current_user),
+    context=Depends(get_tenant_context),
 ) -> ApiResponse[list[dict[str, Any]]]:
-    svc = _get_service(session)
+    svc = _get_service(session, current_user, context)
     try:
         data = await svc.get_balances()
         return ApiResponse(success=True, data=data)
@@ -263,7 +314,11 @@ async def get_tabdeal_balances(
 
 
 @router.get("/live/account", summary="Live Tabdeal account (passthrough)")
-async def live_tabdeal_account() -> ApiResponse[dict[str, Any]]:
+async def live_tabdeal_account(
+    current_user: dict[str, Any] = Depends(get_current_user),
+    context=Depends(get_tenant_context),
+    _admin: dict[str, Any] = Depends(_require_admin),
+) -> ApiResponse[dict[str, Any]]:
     client = _get_client()
     try:
         data = await client.account()
@@ -278,6 +333,9 @@ async def live_tabdeal_account() -> ApiResponse[dict[str, Any]]:
 @router.get("/live/open-orders", summary="Live Tabdeal open orders")
 async def live_tabdeal_open_orders(
     symbol: str | None = Query(None),
+    current_user: dict[str, Any] = Depends(get_current_user),
+    context=Depends(get_tenant_context),
+    _admin: dict[str, Any] = Depends(_require_admin),
 ) -> ApiResponse[list[Any]]:
     client = _get_client()
     try:
@@ -296,6 +354,9 @@ async def live_tabdeal_my_trades(
     start_time: int | None = Query(None),
     end_time: int | None = Query(None),
     limit: int = Query(50, ge=1, le=1000),
+    current_user: dict[str, Any] = Depends(get_current_user),
+    context=Depends(get_tenant_context),
+    _admin: dict[str, Any] = Depends(_require_admin),
 ) -> ApiResponse[list[Any]]:
     client = _get_client()
     try:
@@ -311,6 +372,9 @@ async def live_tabdeal_my_trades(
 @router.get("/live/fapi/positions", summary="Live Tabdeal futures positions")
 async def live_tabdeal_fapi_positions(
     symbol: str | None = Query(None),
+    current_user: dict[str, Any] = Depends(get_current_user),
+    context=Depends(get_tenant_context),
+    _admin: dict[str, Any] = Depends(_require_admin),
 ) -> ApiResponse[list[Any]]:
     client = _get_client()
     try:
@@ -324,7 +388,11 @@ async def live_tabdeal_fapi_positions(
 
 
 @router.get("/live/fapi/account", summary="Live Tabdeal futures account")
-async def live_tabdeal_fapi_account() -> ApiResponse[dict[str, Any]]:
+async def live_tabdeal_fapi_account(
+    current_user: dict[str, Any] = Depends(get_current_user),
+    context=Depends(get_tenant_context),
+    _admin: dict[str, Any] = Depends(_require_admin),
+) -> ApiResponse[dict[str, Any]]:
     client = _get_client()
     try:
         data = await client.fapi_account()
@@ -337,7 +405,11 @@ async def live_tabdeal_fapi_account() -> ApiResponse[dict[str, Any]]:
 
 
 @router.get("/live/fapi/balance", summary="Live Tabdeal futures balance")
-async def live_tabdeal_fapi_balance() -> ApiResponse[list[Any]]:
+async def live_tabdeal_fapi_balance(
+    current_user: dict[str, Any] = Depends(get_current_user),
+    context=Depends(get_tenant_context),
+    _admin: dict[str, Any] = Depends(_require_admin),
+) -> ApiResponse[list[Any]]:
     client = _get_client()
     try:
         data = await client.fapi_balance()

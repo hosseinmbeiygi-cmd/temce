@@ -17,7 +17,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from brsapi.jobs.registry import BrsApiSyncJob
+from brsapi.jobs.registry import GOLD_DESK_JOBS as GOLD_DESK_JOBS
 from core.cache import get_cache
 from core.database import get_session
 from core.logging import get_logger
@@ -347,45 +347,6 @@ async def job_gold_daily_history(force: bool = False) -> None:
 # ── Job descriptors ───────────────────────────────────────────
 
 
-GOLD_DESK_JOBS: list[BrsApiSyncJob] = [
-    BrsApiSyncJob(
-        name="gold_snapshot",
-        endpoint_config=None,
-        cron=300,  # هر 5 دقیقه
-        description="Build gold market snapshot + persist to DB + cache in Redis",
-    ),
-    BrsApiSyncJob(
-        name="gold_score_persist",
-        endpoint_config=None,
-        cron=300,
-        description="Persist current decision score to history",
-    ),
-    BrsApiSyncJob(
-        name="gold_alert_evaluate",
-        endpoint_config=None,
-        cron=120,  # هر 2 دقیقه
-        description="Evaluate alert rules and fire events",
-    ),
-    BrsApiSyncJob(
-        name="gold_daily_history",
-        endpoint_config=None,
-        cron="0 21 * * *",  # هر شب 21:00
-        enabled=False,
-        description="(DISABLED) Daily historical bubble backfill — placeholder, not implemented",
-    ),
-    BrsApiSyncJob(
-        name="gold_fund_nav",
-        endpoint_config=None,
-        cron="5 21 * * *",  # هر شب 21:05
-        description="Persist daily gold fund NAV + P/NAV bubble rows",
-    ),
-    BrsApiSyncJob(
-        name="gold_portfolio_value",
-        endpoint_config=None,
-        cron="10 21 * * *",  # هر شب 21:10
-        description="Persist daily portfolio value snapshot (TWR / benchmark base)",
-    ),
-]
 
 
 # نگاشت نام job → تابع اجرا.

@@ -1,0 +1,14 @@
+2026-12-03 10:49:09 [info     ] Database connected: 127.0.0.1:5432/my_first_db
+audit_start=brsapi_symbol_snapshots
+audit_done=brsapi_symbol_snapshots rows=3571150
+audit_row={"rows": 3571150, "missing_symbol": 0, "missing_gregorian_date": 0, "missing_fetched_at": 0, "missing_price_last": 0, "negative_price": 0, "zero_price": 403426, "invalid_price_range": 0, "negative_volume": 0, "negative_value": 0, "negative_trade_count": 0}
+audit_start=brsapi_historical_daily
+audit_done=brsapi_historical_daily rows=6005816
+audit_row={"rows": 6005816, "missing_symbol": 0, "missing_gregorian_date": 0, "missing_source_date": 0, "negative_price": 0, "zero_price": 68, "invalid_price_range": 0, "negative_volume": 0, "negative_value": 0, "negative_trade_count": 0}
+audit_start=quotes
+audit_done=quotes rows=3439616
+audit_row={"rows": 3439616, "missing_symbol": 5, "missing_date": 5, "missing_timeframe": 0, "negative_price": 0, "zero_price": 1465320, "invalid_price_range": 0, "negative_volume": 0, "negative_value": 0, "negative_trade_count": 0}
+audit_start=trades
+audit_done=trades rows=14851701
+audit_row={"rows": 14851701, "missing_symbol": 0, "missing_date": 0, "empty_side": 14851701, "negative_price": 0, "zero_price": 0, "negative_volume": 0, "negative_value": 0}
+audit_start=brsapi_intraday_trades

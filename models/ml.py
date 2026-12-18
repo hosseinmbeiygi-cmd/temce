@@ -12,8 +12,13 @@ class MlPredictionModel(TimestampMixin, Base):
     __tablename__ = "ml_predictions"
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    # Nullable for legacy predictions whose owner cannot be inferred safely.
+    user_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
+    # Nullable for legacy predictions whose tenant cannot be inferred safely.
+    tenant_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     batch_id: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
     symbol: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     model_type: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
     prediction: Mapped[float | None] = mapped_column(Float)
     accuracy: Mapped[float | None] = mapped_column(Float, server_default="0")
@@ -35,6 +40,10 @@ class MlModelModel(TimestampMixin, Base):
     __tablename__ = "ml_models"
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    # NULL denotes a public/system model; private models are owner-scoped.
+    user_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
+    # NULL preserves legacy rows whose tenant cannot be inferred safely.
+    tenant_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     name: Mapped[str] = mapped_column(String(200), nullable=False, unique=True)
     task: Mapped[str | None] = mapped_column(String(50), server_default="classification")
     framework: Mapped[str | None] = mapped_column(String(50), server_default="sklearn")
@@ -48,6 +57,10 @@ class MlModelVersionModel(TimestampMixin, Base):
     __tablename__ = "ml_model_versions"
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    # NULL denotes a public/system version; private versions are owner-scoped.
+    user_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
+    # NULL preserves legacy rows whose tenant cannot be inferred safely.
+    tenant_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     model_id: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
     version: Mapped[str] = mapped_column(String(20), nullable=False)
     stage: Mapped[str | None] = mapped_column(String(20), server_default="development", index=True)
@@ -58,10 +71,40 @@ class MlModelVersionModel(TimestampMixin, Base):
     training_run_id: Mapped[str | None] = mapped_column(String(50))
 
 
+class MlModelLifecycleEventModel(Base):
+    """Append-only audit record for model lifecycle and drift observations.
+
+    ``owner_id`` is nullable only for future system/public observations. The
+    lifecycle service currently requires an authenticated owner for every
+    mutation, so legacy or public model rows cannot be changed accidentally.
+    """
+
+    __tablename__ = "ml_model_lifecycle_events"
+
+    id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    model_version_id: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    model_id: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    owner_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
+    # NULL preserves legacy events whose tenant cannot be inferred safely.
+    tenant_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
+    actor_id: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    action: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    from_stage: Mapped[str | None] = mapped_column(String(20))
+    to_stage: Mapped[str | None] = mapped_column(String(20))
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    metrics_json: Mapped[str | None] = mapped_column(Text)
+    drift_score: Mapped[float | None] = mapped_column(Float)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime, server_default=sa.func.now(), nullable=False)
+
+
 class MlTrainingRunModel(TimestampMixin, Base):
     __tablename__ = "ml_training_runs"
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    # Nullable for legacy training runs whose owner cannot be inferred safely.
+    user_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
+    # Nullable for legacy runs whose tenant cannot be inferred safely.
+    tenant_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     experiment_name: Mapped[str | None] = mapped_column(String(200), index=True)
     run_name: Mapped[str | None] = mapped_column(String(200))
     status: Mapped[str | None] = mapped_column(String(20), server_default="pending", index=True)
@@ -88,6 +131,7 @@ class MlEngineeredFeatureModel(Base):
 
     # Primary key
     symbol: Mapped[str] = mapped_column(String(20), primary_key=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
 
     # Price

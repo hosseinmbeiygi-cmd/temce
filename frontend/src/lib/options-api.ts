@@ -25,6 +25,43 @@ export interface SignalsResponse {
   signals: OptionSignal[];
   iv_rank: number;
   legal_disclaimer: string;
+  status?: "no_entry" | "research_only";
+  reason?: string;
+  liquidity_note?: string;
+  accuracy_note?: string;
+}
+
+export interface ProductSignalResponse {
+  product: string;
+  asset_class: "option" | "gold" | "silver";
+  symbol: string;
+  signal: "buy" | "sell" | "no_entry";
+  signal_id?: string;
+  entry_allowed: boolean;
+  evidence_score: number | null;
+  blocked_reasons: string[];
+  validation: {
+    accuracy: number | null;
+    accuracy_target: number;
+    accuracy_gate: "passed" | "failed" | "insufficient_sample" | "invalid";
+    accuracy_source?: string;
+    snapshot_attested?: boolean;
+    sample_size: number;
+    data_status: string;
+  };
+  trade_plan?: {
+    entry_price: number | null;
+    stop_loss_price: number | null;
+    target1_price: number | null;
+    risk_reward: number | null;
+  } | null;
+  disclaimer: string;
+}
+
+export interface AuthoritativeOptionSnapshotResponse {
+  snapshot: Record<string, unknown> | null;
+  snapshot_signature: string | null;
+  reason?: string;
 }
 
 export interface BacktestTrade {
@@ -111,6 +148,8 @@ export interface SignalFilters {
   min_volume?: number;
   max_spread_pct?: number;
   guarded?: boolean;
+  underlying?: string;
+  ime_commodity?: string;
 }
 
 export function fetchOptionsSignals(filters: SignalFilters = {}) {
@@ -122,7 +161,43 @@ export function fetchOptionsSignals(filters: SignalFilters = {}) {
     max_spread_pct: String(filters.max_spread_pct ?? 10),
     guarded: String(filters.guarded ?? true),
   });
+  if (filters.underlying?.trim()) params.set("underlying", filters.underlying.trim());
+  if (filters.ime_commodity?.trim()) params.set("ime_commodity", filters.ime_commodity.trim());
   return apiGet<SignalsResponse & { success: boolean }>(`/api/options/signals?${params.toString()}`);
+}
+
+export function evaluateProductSignal(body: {
+  snapshot: Record<string, unknown>;
+  snapshot_signature?: string;
+  historical_wins?: number;
+  historical_trades?: number;
+  target_accuracy?: number;
+  minimum_accuracy_sample?: number;
+}) {
+  return apiPost<{ success: boolean; data?: ProductSignalResponse; error?: { message?: string } }>(
+    "/options/strategy/product-signal",
+    body,
+  );
+}
+
+export function evaluateProductSignalFromMarket(body: {
+  symbol: string;
+  asset_class?: "option" | "gold" | "silver";
+  target_accuracy?: number;
+  minimum_accuracy_sample?: number;
+}) {
+  return apiPost<{ success: boolean; data?: ProductSignalResponse; error?: { message?: string } }>(
+    "/options/strategy/product-signal/from-market",
+    body,
+  );
+}
+
+export function fetchAuthoritativeOptionSnapshot(symbol: string) {
+  return apiGet<{
+    success: boolean;
+    data?: AuthoritativeOptionSnapshotResponse;
+    error?: { message?: string };
+  }>(`/options/strategy/product-signal/option-snapshot/${encodeURIComponent(symbol)}`);
 }
 
 export function runOptionsBacktest(body: {

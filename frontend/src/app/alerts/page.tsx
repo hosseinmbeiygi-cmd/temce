@@ -8,6 +8,7 @@ import MonitorWorkspace from "@/components/alerts/MonitorWorkspace";
 import { apiGet, apiPost, apiPut, apiDelete, extractItems } from "@/lib/api";
 import { describeApiError } from "@/lib/api-errors";
 import { buildAlertCondition, thresholdMeta } from "@/lib/alert-conditions";
+import { getAlertCreationNotice } from "./alerts-view";
 
 interface Alert {
   id: string;
@@ -26,6 +27,8 @@ interface Alert {
   timeframe?: string;
 }
 
+const PAGE_SIZE = 50;
+
 const ALERT_TYPES = [
   { value: "price_above", label: "قیمت بالاتر از" },
   { value: "price_below", label: "قیمت پایین‌تر از" },
@@ -38,6 +41,8 @@ const ALERT_TYPES = [
 
 export default function AlertsPage() {
   const [alerts, setAlerts] = useState<Alert[]>([]);
+  const [page, setPage] = useState(1);
+  const [pageCount, setPageCount] = useState(1);
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
   const [symbol, setSymbol] = useState("");
@@ -48,7 +53,10 @@ export default function AlertsPage() {
   const [message, setMessage] = useState("");
   const [historyAlertId, setHistoryAlertId] = useState<string | null>(null);
   const [historyData, setHistoryData] = useState<Array<{id: string; triggered_at: string; trigger_value: number; message: string}>>([]);
+  const [historyError, setHistoryError] = useState("");
   const [manualEntry, setManualEntry] = useState(false);
+  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  const [channels, setChannels] = useState<string[]>(["console"]);
   // «پایش ابزارها» = موتور تحلیل و هشدار؛ «هشدارهای آستانه‌ای» = هشدارهای سادهٔ قیمت/حجم/RSI.
   const [view, setView] = useState<"monitors" | "thresholds">("monitors");
   const [fetchError, setFetchError] = useState("");
@@ -57,14 +65,24 @@ export default function AlertsPage() {
     fetchAlerts();
   }, []);
 
-  async function fetchAlerts() {
+  async function fetchAlerts(requestedPage = page) {
+    setLoading(true);
     setFetchError("");
     try {
       // Trailing slash matters: the backend route is "/alerts/" and the
       // slashless call 307-redirects, which drops the Authorization header in
       // the rewrite proxy → 401 → the auth layer fired a spurious logout and
       // kicked the user out of the whole app seconds after login.
-      const data = await apiGet<unknown>("/alerts/?page_size=50");
+      const path = (number: number) => `/alerts/?page=${number}&page_size=${PAGE_SIZE}`;
+      type AlertsResponse = { data?: { total?: number } };
+      let data = await apiGet<AlertsResponse>(path(requestedPage));
+      const lastPage = Math.max(1, Math.ceil((data?.data?.total ?? 0) / PAGE_SIZE));
+      const visiblePage = Math.min(requestedPage, lastPage);
+      if (visiblePage !== requestedPage) data = await apiGet<AlertsResponse>(path(visiblePage));
+      setPage(visiblePage);
+      setPageCount(lastPage);
+      setHistoryAlertId(null);
+      setPendingDeleteId(null);
       setAlerts(extractItems<Alert>(data));
     } catch (err) {
       console.error("Error fetching alerts:", err);
@@ -83,25 +101,31 @@ export default function AlertsPage() {
     if (!built.ok) {
       setError(built.error === "RSI_RANGE"
         ? "آستانهٔ RSI باید عددی بین ۰ تا ۱۰۰ باشد"
-        : "لطفاً یک آستانهٔ عددی معتبر وارد کنید");
+        : built.error === "THRESHOLD_POSITIVE"
+          ? "آستانهٔ قیمت یا حجم باید بزرگ‌تر از صفر باشد"
+          : "لطفاً یک آستانهٔ عددی معتبر وارد کنید");
+      return;
+    }
+    if (channels.length === 0) {
+      setError("حداقل یک کانال اعلان را انتخاب کنید");
       return;
     }
     try {
-      await apiPost("/alerts/", {
+      const response = await apiPost("/alerts/", {
         // instrument_id is a UUID (resolved server-side when available) —
         // never send the ticker symbol there. Leave it empty so the schema
         // default ("") applies and alerts are matched by symbol.
         symbol,
         alert_type: alertType,
         condition: built.condition,
-        channels: ["telegram", "console"],
+        channels,
         description,
       });
-      setMessage("هشدار با موفقیت ایجاد شد");
+      setMessage(getAlertCreationNotice(response));
       setShowForm(false);
       setThreshold("");
       setDescription("");
-      fetchAlerts();
+      fetchAlerts(1);
     } catch (err) { setError(describeApiError(err, "ایجاد هشدار ناموفق بود — دوباره تلاش کنید.")); }
   }
 
@@ -109,33 +133,49 @@ export default function AlertsPage() {
     try {
       await apiPut(`/alerts/${alert.id}`, { enabled: !alert.enabled });
       fetchAlerts();
-    } catch {}
+    } catch (err) {
+      setError(describeApiError(err, "تغییر وضعیت هشدار ناموفق بود — دوباره تلاش کنید."));
+    }
   }
 
   async function deleteAlert(id: string) {
     try {
       await apiDelete(`/alerts/${id}`);
       fetchAlerts();
-    } catch {}
+    } catch (err) {
+      setError(describeApiError(err, "حذف هشدار ناموفق بود — دوباره تلاش کنید."));
+    }
   }
 
   async function fetchHistory(alertId: string) {
-    if (historyAlertId === alertId) { setHistoryAlertId(null); return; }
+    if (historyAlertId === alertId) {
+      setHistoryAlertId(null);
+      setHistoryError("");
+      return;
+    }
+    setHistoryError("");
     try {
       const data = await apiGet<{ success: boolean; data: { items: Array<{id: string; triggered_at: string; trigger_value: number; message: string}> } }>(`/alerts/${alertId}/history?page_size=10`);
       setHistoryData(data?.data?.items ?? []);
       setHistoryAlertId(alertId);
-    } catch { setHistoryData([]); setHistoryAlertId(alertId); }
+    } catch {
+      setHistoryData([]);
+      setHistoryAlertId(alertId);
+      setHistoryError("دریافت تاریخچه هشدار ناموفق بود — دوباره تلاش کنید.");
+    }
   }
 
   return (
     <AppLayout title="هشدارها">
-        <div className="flex items-center gap-2 mb-5" role="tablist">
+        <div className="flex items-center gap-2 mb-5" role="tablist" aria-label="بخش‌های هشدار">
           {([["monitors", "پایش ابزارها"], ["thresholds", "هشدارهای آستانه‌ای"]] as const).map(([key, label]) => (
             <button
               key={key}
+              type="button"
+              id={`alerts-tab-${key}`}
               role="tab"
               aria-selected={view === key}
+              aria-controls={`alerts-panel-${key}`}
               onClick={() => setView(key)}
               className={`rounded-lg px-4 py-2 text-sm font-medium transition ${view === key ? "bg-primary-600 text-white" : "bg-surface-800 text-gray-400 hover:text-white"}`}
             >
@@ -144,9 +184,13 @@ export default function AlertsPage() {
           ))}
         </div>
 
-        {view === "monitors" && <MonitorWorkspace />}
+        {view === "monitors" && (
+          <div id="alerts-panel-monitors" role="tabpanel" aria-labelledby="alerts-tab-monitors" tabIndex={0}>
+            <MonitorWorkspace />
+          </div>
+        )}
 
-        {view === "thresholds" && (<>
+        {view === "thresholds" && (<div id="alerts-panel-thresholds" role="tabpanel" aria-labelledby="alerts-tab-thresholds" tabIndex={0}>
         <div className="flex items-center justify-between mb-6">
           <button onClick={() => setShowForm(!showForm)} className="bg-primary-600 hover:bg-primary-500 text-white rounded-lg px-4 py-2 text-sm font-medium transition">
             {showForm ? "بستن" : "هشدار جدید"}
@@ -154,7 +198,7 @@ export default function AlertsPage() {
         </div>
 
         {message && <div className="bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 px-4 py-2 rounded-lg mb-4 text-sm">{message}</div>}
-        {error && <div className="bg-rose-500/10 border border-rose-500/30 text-rose-400 px-4 py-2 rounded-lg mb-4 text-sm">{error}</div>}
+        {error && <div role="alert" className="bg-rose-500/10 border border-rose-500/30 text-rose-400 px-4 py-2 rounded-lg mb-4 text-sm">{error}</div>}
 
         {showForm && (
           <div className="glass-card p-6 mb-6">
@@ -162,12 +206,13 @@ export default function AlertsPage() {
             <form onSubmit={handleCreate} className="space-y-4">
               <div className="grid grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-sm text-gray-400 mb-1">نماد</label>
+                    <label htmlFor="alert-symbol" className="block text-sm text-gray-400 mb-1">نماد</label>
                   <div className="flex items-start gap-2">
                     <div className="flex-1">
                       {manualEntry ? (
                         /* ورود دستی: هر نمادی (حتی نمادهای جدید خارج از کاتالوگ) */
                         <input
+                          id="alert-symbol"
                           type="text"
                           value={symbol}
                           onChange={(e) => setSymbol(e.target.value)}
@@ -195,8 +240,8 @@ export default function AlertsPage() {
                   )}
                 </div>
                 <div>
-                  <label className="block text-sm text-gray-400 mb-1">نوع هشدار</label>
-                  <select value={alertType} onChange={(e) => setAlertType(e.target.value)} className="w-full bg-surface-800 border border-surface-700 rounded-lg px-4 py-2 text-white">
+                  <label htmlFor="alert-type" className="block text-sm text-gray-400 mb-1">نوع هشدار</label>
+                  <select id="alert-type" value={alertType} onChange={(e) => setAlertType(e.target.value)} className="w-full bg-surface-800 border border-surface-700 rounded-lg px-4 py-2 text-white">
                     {ALERT_TYPES.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
                   </select>
                 </div>
@@ -204,23 +249,43 @@ export default function AlertsPage() {
                   {/* Audit F4: the evaluated unit is declared next to the input — the
                       backend compares raw unadjusted TSETMC rials / today's cumulative
                       share volume, so an unlabelled threshold invited unit mistakes. */}
-                  <label className="block text-sm text-gray-400 mb-1">{thresholdMeta(alertType).label}</label>
+                  <label htmlFor="alert-threshold" className="block text-sm text-gray-400 mb-1">{thresholdMeta(alertType).label}</label>
                   {!thresholdMeta(alertType).hide && (
                     <input
+                      id="alert-threshold"
                       type="number"
                       value={threshold}
                       onChange={(e) => setThreshold(e.target.value)}
                       placeholder={thresholdMeta(alertType).placeholder}
+                      min={thresholdMeta(alertType).min}
+                      max={thresholdMeta(alertType).max}
                       className="w-full bg-surface-800 border border-surface-700 rounded-lg px-4 py-2 text-white placeholder-gray-500"
                     />
                   )}
                   <p className="text-xs text-gray-500 mt-1">{thresholdMeta(alertType).hint}</p>
                 </div>
                 <div>
-                  <label className="block text-sm text-gray-400 mb-1">توضیحات</label>
-                  <input type="text" value={description} onChange={(e) => setDescription(e.target.value)} className="w-full bg-surface-800 border border-surface-700 rounded-lg px-4 py-2 text-white" placeholder="اختیاری" />
+                  <label htmlFor="alert-description" className="block text-sm text-gray-400 mb-1">توضیحات</label>
+                  <input id="alert-description" type="text" value={description} onChange={(e) => setDescription(e.target.value)} className="w-full bg-surface-800 border border-surface-700 rounded-lg px-4 py-2 text-white" placeholder="اختیاری" />
                 </div>
               </div>
+              <fieldset className="space-y-2">
+                <legend className="text-sm text-gray-400">کانال‌های اعلان</legend>
+                <div className="flex items-center gap-4 text-sm text-gray-300">
+                  {(["console", "telegram"] as const).map((channel) => (
+                    <label key={channel} className="inline-flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={channels.includes(channel)}
+                        onChange={() => setChannels((current) => current.includes(channel)
+                          ? current.filter((item) => item !== channel)
+                          : [...current, channel])}
+                      />
+                      {channel === "console" ? "ثبت در برنامه" : "تلگرام"}
+                    </label>
+                  ))}
+                </div>
+              </fieldset>
               <button type="submit" className="bg-primary-600 hover:bg-primary-500 text-white rounded-lg px-6 py-2 text-sm font-medium transition">ایجاد هشدار</button>
             </form>
           </div>
@@ -285,13 +350,23 @@ export default function AlertsPage() {
                     <button onClick={() => fetchHistory(alert.id)} className="text-primary-400 hover:text-primary-300 text-xs px-2 py-1 rounded-lg bg-primary-600/10">
                       {historyAlertId === alert.id ? "بستن" : "تاریخچه"}
                     </button>
-                    <button onClick={() => deleteAlert(alert.id)} className="text-rose-400 hover:text-rose-300 text-sm">حذف</button>
+                    {pendingDeleteId === alert.id ? (
+                      <>
+                        <span className="text-xs text-amber-300" role="status">حذف شود؟</span>
+                        <button type="button" onClick={() => { setPendingDeleteId(null); deleteAlert(alert.id); }} className="text-rose-400 hover:text-rose-300 text-xs">تأیید حذف</button>
+                        <button type="button" onClick={() => setPendingDeleteId(null)} className="text-gray-400 hover:text-white text-xs">لغو</button>
+                      </>
+                    ) : (
+                      <button type="button" onClick={() => setPendingDeleteId(alert.id)} className="text-rose-400 hover:text-rose-300 text-sm">حذف</button>
+                    )}
                   </div>
                 </div>
                 {/* Alert History */}
                 {historyAlertId === alert.id && (
                   <div className="mt-3 pt-3 border-t border-surface-700/50">
-                    {historyData.length === 0 ? (
+                    {historyError ? (
+                      <p role="alert" className="text-xs text-rose-400 text-center py-2">{historyError}</p>
+                    ) : historyData.length === 0 ? (
                       <p className="text-xs text-gray-500 text-center py-2">تاریخچه‌ای موجود نیست</p>
                     ) : (
                       <div className="space-y-1">
@@ -310,7 +385,18 @@ export default function AlertsPage() {
             ))}
           </div>
         )}
-        </>)}
+        {pageCount > 1 && (
+          <nav aria-label="صفحه‌بندی هشدارها" className="flex items-center justify-center gap-4 py-4 text-sm">
+            <button type="button" disabled={loading || page <= 1} className="disabled:opacity-40" onClick={() => fetchAlerts(page - 1)}>
+              صفحه قبل
+            </button>
+            <span>{page} / {pageCount}</span>
+            <button type="button" disabled={loading || page >= pageCount} className="disabled:opacity-40" onClick={() => fetchAlerts(page + 1)}>
+              صفحه بعد
+            </button>
+          </nav>
+        )}
+        </div>)}
     </AppLayout>
   );
 }

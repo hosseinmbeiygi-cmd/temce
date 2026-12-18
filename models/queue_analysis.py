@@ -37,6 +37,7 @@ class QueueAnalysisResult(TimestampMixin, Base):
     # ── Identity ──────────────────────────────────────────────────
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbol: Mapped[str] = mapped_column(String(20), nullable=False, index=True,
                                          comment="نماد بورسی (مثلاً فولاد)")
     run_id: Mapped[str] = mapped_column(String(50), nullable=False, index=True,

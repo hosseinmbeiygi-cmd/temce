@@ -1,0 +1,237 @@
+diff --git "a/services/quant_signal_orchestrator.py" "b/services/quant_signal_orchestrator.py"
+index 0e28e5b7..2fd4307c 100644
+--- "a/services/quant_signal_orchestrator.py"
++++ "b/services/quant_signal_orchestrator.py"
+@@ -31,6 +31,36 @@ from core.logging import get_logger
+ 
+ logger = get_logger(__name__)
+ 
++
++def _market_open_for_decision() -> bool | None:
++    """Return exchange status for decisions; ``None`` means status unknown.
++
++    The jobs helper intentionally fails open for synchronization.  Decision
++    gating has the opposite safety requirement, so it uses the helper's clock
++    and window primitives directly and converts timezone/lookup failures into
++    an explicit unknown state instead of connecting the fail-open wrapper.
++    """
++    try:
++        from jobs.market_hours import (
++            MARKET_CLOSE_HOUR,
++            MARKET_CLOSE_MINUTE,
++            MARKET_OPEN_HOUR,
++            MARKET_OPEN_MINUTE,
++            _in_window,
++            _now_tehran,
++        )
++
++        return _in_window(
++            _now_tehran(),
++            MARKET_OPEN_HOUR,
++            MARKET_OPEN_MINUTE,
++            MARKET_CLOSE_HOUR,
++            MARKET_CLOSE_MINUTE,
++        )
++    except Exception:  # noqa: BLE001 - unknown must fail closed in Gate 10
++        logger.warning("Market status unavailable for decision; treating as UNKNOWN", exc_info=True)
++        return None
++
+ LEGAL_DISCLAIMER_FA = (
+     "╪º█î┘å ╪│█î┌»┘å╪º┘ä ╪╡╪▒┘ü╪º┘ï ╪¼┘å╪¿┘ç ╪º╪╖┘ä╪º╪╣ΓÇî╪▒╪│╪º┘å█î ┘ê ╪ó┘à┘ê╪▓╪┤█î ╪»╪º╪▒╪» ┘ê ╪¬┘ê╪╡█î┘ç ╪«╪▒█î╪»/┘ü╪▒┘ê╪┤ ┘å█î╪│╪¬. "
+     "┘à╪│╪ª┘ê┘ä█î╪¬ ┘ç╪▒┌»┘ê┘å┘ç ╪¬╪╡┘à█î┘à ┘à╪╣╪º┘à┘ä╪º╪¬█î ╪¿╪º ┌⌐╪º╪▒╪¿╪▒ ╪º╪│╪¬."
+@@ -750,6 +780,7 @@ class QuantSignalOrchestrator:
+                 _hist_lens = {}
+             enriched, rejected = await self._apply_signal_decision(
+                 enriched, _hist_lens, _hist_map,
++                market_open=_market_open_for_decision(),
+             )
+         logger.info("[pipeline] stage4.5 decision: %.2fs, released=%d rejected=%d", time.monotonic() - _t5, len(enriched), len(rejected))
+ 
+@@ -1170,6 +1201,7 @@ class QuantSignalOrchestrator:
+         self, signals: list[EnrichedSignal],
+         history_lengths: dict[str, int] | None = None,
+         history_map: dict[str, dict[str, list[float]]] | None = None,
++        market_open: bool | None = True,
+     ) -> tuple[list[EnrichedSignal], list[EnrichedSignal]]:
+         """Run the 10-gate decision engine on each signal.
+ 
+@@ -1302,6 +1334,7 @@ class QuantSignalOrchestrator:
+                         portfolio_risk_approved=portfolio_approved,
+                         open_risk_pct=open_risk,
+                         correlated_exposure_pct=correlated_exp,
++                        market_open=market_open,
+                     )
+ 
+                     decision = await engine.evaluate(candidate)
+diff --git "a/services/signal_decision_engine.py" "b/services/signal_decision_engine.py"
+index 9ac1ebb0..8dc0fe79 100644
+--- "a/services/signal_decision_engine.py"
++++ "b/services/signal_decision_engine.py"
+@@ -1011,7 +1011,7 @@ class SignalDecisionEngine:
+         require_open = cfg.get("require_market_open", True)
+ 
+         # SIG-04: enforce market-hours gate when policy requires it
+-        if require_open and not candidate.market_open:
++        if require_open and candidate.market_open is not True:
+             return GateResult(
+                 gate_name="execution",
+                 verdict=GateVerdict.BLOCK,
+diff --git "a/tests/unit/services/test_de03_market_status_regression.py" "b/tests/unit/services/test_de03_market_status_regression.py"
+new file mode 100644
+index 00000000..fa8bc7bf
+--- /dev/null
++++ "b/tests/unit/services/test_de03_market_status_regression.py"
+@@ -0,0 +1,152 @@
++"""Regression coverage for market status propagation into Gate 10.
++
++This test deliberately exercises ``QuantSignalOrchestrator.generate`` with
++the real decision engine.  Only upstream data and persistence boundaries are
++faked; no market-hours helper is replaced in the baseline test.
++"""
++
++from __future__ import annotations
++
++from datetime import datetime
++from unittest.mock import AsyncMock, patch
++
++import pytest
++
++from services.multi_market_signal_engine import MarketSignal, SignalGenerationReport
++from services.portfolio_risk import PortfolioRiskState
++from services.quant_signal_orchestrator import QuantSignalOrchestrator
++
++
++def _signal() -> MarketSignal:
++    return MarketSignal(
++        symbol="TEST",
++        direction="buy",
++        timeframe="daily",
++        entry_zone="100",
++        stop_loss="95",
++        targets="110",
++        risk_reward="2.5",
++        position_sizing="1%",
++        confirmation_condition="volume",
++        reason="synthetic regression candidate",
++        invalidation="95",
++        trailing_stop="98",
++        market="stock",
++        name="Synthetic",
++        price=100.0,
++        change_pct=1.0,
++        score=95.0,
++        strength=0.95,
++        confidence=0.9,
++        source="synthetic",
++        created_at="2026-11-30T08:00:00+00:00",
++    )
++
++
++def _history() -> dict[str, list[float]]:
++    closes = [100.0 + i * 0.1 for i in range(20)]
++    return {
++        "closes": closes,
++        "highs": [v + 1.0 for v in closes],
++        "lows": [v - 1.0 for v in closes],
++        "volumes": [1000.0] * 19 + [2000.0],
++    }
++
++
++async def _run(monkeypatch: pytest.MonkeyPatch, now: object) -> tuple[object, AsyncMock, list[object]]:
++    from jobs import market_hours
++
++    raw = [_signal()]
++    reports = [SignalGenerationReport(market="stock", success=True, signal_count=1)]
++    persist = AsyncMock()
++    decisions: list[object] = []
++
++    async def fake_generate_all(self, **kwargs):
++        return raw, reports
++
++    async def fake_history(self, signals):
++        return {"TEST": _history()}
++
++    async def fake_accuracy(self):
++        return {}
++
++    async def fake_retrain(self, snapshot):
++        return [], snapshot
++
++    async def fake_cross(signals):
++        return []
++
++    def fake_now():
++        if isinstance(now, BaseException):
++            raise now
++        return now
++
++    from services.signal_decision_engine import SignalDecisionEngine
++
++    original_evaluate = SignalDecisionEngine.evaluate
++
++    async def capture_evaluate(self, candidate):
++        decision = await original_evaluate(self, candidate)
++        decisions.append(decision)
++        return decision
++
++    monkeypatch.setattr("services.multi_market_signal_engine.MultiMarketSignalEngine.generate_all", fake_generate_all)
++    monkeypatch.setattr(QuantSignalOrchestrator, "_ensure_db_tables", AsyncMock())
++    monkeypatch.setattr(QuantSignalOrchestrator, "_fetch_symbol_histories", fake_history)
++    monkeypatch.setattr(QuantSignalOrchestrator, "_get_accuracy_snapshot", fake_accuracy)
++    monkeypatch.setattr(QuantSignalOrchestrator, "_record_outcomes_and_retrain", fake_retrain)
++    monkeypatch.setattr(QuantSignalOrchestrator, "_persist_pending_signals", persist)
++    monkeypatch.setattr("services.portfolio_risk.load_portfolio_risk", AsyncMock(return_value=PortfolioRiskState(approved=True)))
++    monkeypatch.setattr("services.quant_signal_orchestrator.CrossMarketCorrelator.analyze", fake_cross)
++    monkeypatch.setattr(market_hours, "_now_tehran", fake_now)
++    monkeypatch.setattr(SignalDecisionEngine, "evaluate", capture_evaluate)
++
++    report = await QuantSignalOrchestrator().generate(
++        market_filter="stock",
++        min_confidence=0.0,
++        limit=10,
++        use_ml=False,
++        use_voting=False,
++        use_confidence_calibration=False,
++        use_probability_calibration=False,
++        use_decision_engine=True,
++    )
++    return report, persist, decisions
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    ("label", "now", "expected_verdict", "expected_gate"),
++    [
++        ("OPEN", datetime(2026, 11, 30, 10, 0), "release", "pass"),
++        ("CLOSED", datetime(2026, 11, 30, 14, 0), "reject", "block"),
++        ("UNKNOWN", RuntimeError("timezone lookup failed"), "reject", "block"),
++    ],
++)
++async def test_generate_market_status_reaches_gate_10_and_controls_persistence(
++    monkeypatch: pytest.MonkeyPatch,
++    label: str,
++    now: object,
++    expected_verdict: str,
++    expected_gate: str,
++) -> None:
++    report, persist, decisions = await _run(monkeypatch, now)
++    assert len(decisions) == 1
++    assert decisions[0].verdict.value == expected_verdict
++    execution_gate = [g for g in decisions[0].gate_results if g.gate_name == "execution"][0]
++    assert execution_gate.verdict.value == expected_gate
++
++    if expected_verdict == "release":
++        assert report.summary["decision"]["released"] == 1, f"{label}: {decisions[0].blocked_gates()}"
++        assert len(report.signals) == 1
++        assert report.signals[0].decision_verdict == expected_verdict
++        persist.assert_awaited_once()
++        assert len(persist.await_args.args[0]) == 1
++    else:
++        # Rejected signals are kept in the engine's rejected list, not in the
++        # public ``signals`` list.  The persistence boundary must receive no
++        # actionable candidate.
++        assert report.summary["decision"]["released"] == 0, label
++        assert persist.await_count == 1
++        assert persist.await_args.args[0] == []
++
+

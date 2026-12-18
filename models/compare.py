@@ -10,6 +10,11 @@ class CompareResultModel(TimestampMixin, Base):
     __tablename__ = "compare_results"
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(50), index=True)
+    # Legacy compare rows remain nullable; new API writes always set owner and
+    # history reads filter by it.
+    user_id: Mapped[str | None] = mapped_column(String(50), index=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbol: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
     total_strategies: Mapped[int] = mapped_column(default=0)
     successful: Mapped[int] = mapped_column(default=0)

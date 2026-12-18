@@ -16,7 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from apps.api.app import app
-from apps.api.dependencies import get_current_user, get_db_session
+from apps.api.dependencies import TenantContext, get_current_user, get_db_session, get_tenant_context
 
 MOCK_USER = {"sub": "u-1", "username": "tester", "roles": ["user"], "jti": "x", "exp": 9_999_999_999}
 
@@ -55,6 +55,9 @@ def auth_client() -> TestClient:
 
     app.dependency_overrides[get_db_session] = _session
     app.dependency_overrides[get_current_user] = lambda: MOCK_USER
+    app.dependency_overrides[get_tenant_context] = lambda: TenantContext(
+        tenant_id="tenant-test", subject_id="u-1", roles=frozenset({"member"})
+    )
     yield TestClient(app, raise_server_exceptions=False)
     app.dependency_overrides.clear()
 

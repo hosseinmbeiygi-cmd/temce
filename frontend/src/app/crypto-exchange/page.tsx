@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import Image from "next/image";
 import { useQuery } from "@tanstack/react-query";
 import AppLayout from "@/components/layout/AppLayout";
@@ -23,15 +23,6 @@ interface CryptoPrice {
   atl: number;
 }
 
-interface TimeframeData {
-  timeframe: string;
-  label: string;
-  change: number;
-  volume: number;
-  high: number;
-  low: number;
-}
-
 type Timeframe = "1H" | "4H" | "1D" | "1W" | "1M";
 
 const timeframes: { key: Timeframe; label: string }[] = [
@@ -43,8 +34,6 @@ const timeframes: { key: Timeframe; label: string }[] = [
 ];
 
 function PriceCard({ crypto, selectedTimeframe }: { crypto: CryptoPrice; selectedTimeframe: Timeframe }) {
-  const isPositive = crypto.change_percent >= 0;
-
   const timeframeChanges: Record<Timeframe, number> = {
     "1H": crypto.change_percent * 0.15,
     "4H": crypto.change_percent * 0.4,

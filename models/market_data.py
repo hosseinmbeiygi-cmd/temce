@@ -23,6 +23,9 @@ class SymbolModel(Base):
     __tablename__ = "symbols"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    # Nullable until a reviewed provider-identity match exists; never infer
+    # the canonical key from ``symbol`` alone.
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbol: Mapped[str] = mapped_column(String(50), nullable=False, unique=True, index=True)
     name: Mapped[str | None] = mapped_column(String(200))
     isin: Mapped[str | None] = mapped_column(String(50))
@@ -48,6 +51,7 @@ class DailyHistoryModel(Base):
     __tablename__ = "daily_history"
 
     symbol_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
     trade_count: Mapped[int | None] = mapped_column(Integer)
     trade_volume: Mapped[int | None] = mapped_column(BigInteger)
@@ -73,6 +77,7 @@ class IntradayTradeModel(Base):
     # PK matches migration 0001: (symbol_id, trade_date, seq_no); `time` is a
     # plain sa.Time column (NOT part of the PK) exactly like the migration DDL.
     symbol_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
     seq_no: Mapped[int] = mapped_column(Integer, primary_key=True)
     time: Mapped[time] = mapped_column(Time, nullable=False)
@@ -88,6 +93,7 @@ class ShareholderModel(Base):
     __tablename__ = "shareholders"
 
     symbol_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     record_date: Mapped[date] = mapped_column(Date, primary_key=True)
     holder_name: Mapped[str] = mapped_column(String(200), primary_key=True)
     volume: Mapped[int | None] = mapped_column(BigInteger)
@@ -102,6 +108,7 @@ class GoldCurrencyPriceModel(Base):
     __tablename__ = "gold_currency_prices"
 
     symbol: Mapped[str] = mapped_column(String(30), primary_key=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     time: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
     name: Mapped[str | None] = mapped_column(String(100))
     name_en: Mapped[str | None] = mapped_column(String(100))
@@ -120,6 +127,7 @@ class CommodityTradeModel(Base):
     __tablename__ = "commodity_trades"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbol: Mapped[str | None] = mapped_column(String(50), index=True)
     name: Mapped[str | None] = mapped_column(String(200))
     trade_date: Mapped[date | None] = mapped_column(Date)
@@ -137,6 +145,7 @@ class CommodityFuturesModel(Base):
     __tablename__ = "commodity_futures"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbol: Mapped[str | None] = mapped_column(String(50), index=True)
     name: Mapped[str | None] = mapped_column(String(200))
     expiry_date: Mapped[date | None] = mapped_column(Date)
@@ -154,6 +163,7 @@ class CommodityCertificateModel(Base):
     __tablename__ = "commodity_certificates"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbol: Mapped[str | None] = mapped_column(String(50), index=True)
     name: Mapped[str | None] = mapped_column(String(200))
     price: Mapped[float | None] = mapped_column(Numeric)
@@ -168,6 +178,7 @@ class CommodityGlobalPriceModel(Base):
     __tablename__ = "commodity_prices"
 
     symbol: Mapped[str] = mapped_column(String(20), primary_key=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     time: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
     name: Mapped[str | None] = mapped_column(String(100))
     price: Mapped[float | None] = mapped_column(Numeric)
@@ -183,6 +194,7 @@ class CommodityFundModel(Base):
     __tablename__ = "commodity_funds"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbol: Mapped[str | None] = mapped_column(String(50), index=True)
     name: Mapped[str | None] = mapped_column(String(200))
     nav: Mapped[float | None] = mapped_column(Numeric)
@@ -197,6 +209,7 @@ class CommodityOptionModel(Base):
     __tablename__ = "commodity_options"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbol: Mapped[str | None] = mapped_column(String(50), index=True)
     name: Mapped[str | None] = mapped_column(String(200))
     underlying: Mapped[str | None] = mapped_column(String(50))
@@ -228,6 +241,7 @@ class StockOptionModel(Base):
     __tablename__ = "options"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     symbol: Mapped[str | None] = mapped_column(String(50), index=True)
     underlying_symbol: Mapped[str | None] = mapped_column(String(20))
     strike_price: Mapped[float | None] = mapped_column(Numeric)

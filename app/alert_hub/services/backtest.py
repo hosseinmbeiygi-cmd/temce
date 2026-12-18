@@ -4,16 +4,14 @@ from typing import Any
 
 
 async def get_backtest_summary(symbol: str) -> dict[str, Any]:
-    """Return a summary of best backtest results for the symbol.
-
-    Placeholder until the backtest engine/results store is wired in.
-    """
+    """Report that this legacy assessment path lacks a verified backtest result."""
     return {
         "symbol": symbol,
-        "bestStrategy": "placeholder-strategy",
-        "winRate": 55.0,
-        "profitFactor": 1.2,
-        "maxDrawdown": -8.0,
-        "lookback": "1y",
-        "notes": "placeholder",
+        "bestStrategy": None,
+        "winRate": None,
+        "profitFactor": None,
+        "maxDrawdown": None,
+        "lookback": None,
+        "status": "unverified",
+        "notes": "No verified backtest evidence is available in this assessment path.",
     }

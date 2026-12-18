@@ -11,7 +11,8 @@ Supports:
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from backtesting.costs.iran_costs import (
@@ -95,6 +96,7 @@ class Broker:
         self.config = config or IRAN_MARKET_COSTS
         self.commission_pct = commission_pct if commission_pct is not None else self.config.commission_pct
         self.slippage_bps = slippage_bps if slippage_bps is not None else self.config.base_slippage_bps
+        self._slippage_override = slippage_bps
         # Per-symbol ADV (audit F5): when an order carries no daily_volume and
         # the resolver cache has no value, fail fast (dev mode) or warn and fall
         # back to `average_daily_volume` instead of silently under-pricing
@@ -107,11 +109,25 @@ class Broker:
         # (audit F1/F3). Custom rates via commission_pct are still honoured.
         if cost_model is not None:
             self.cost_model = cost_model
+            if commission_pct is not None:
+                # An explicit zero is a valid gross-run request. Keep the
+                # override local to this broker and never mutate global rates.
+                self.cost_model = IranTransactionCosts(
+                    broker_pct=cost_model.broker_pct,
+                    sell_tax_pct=cost_model.sell_tax_pct,
+                    clearing_fee_pct=cost_model.clearing_fee_pct,
+                    min_commission=cost_model.min_commission,
+                    market=cost_model.market,
+                    buy_pct_override=commission_pct,
+                    sell_pct_override=commission_pct,
+                )
         else:
             self.cost_model = IranTransactionCosts(
                 broker_pct=commission_pct if commission_pct is not None else BROKER_PCT,
                 sell_tax_pct=self.config.sell_tax_pct,
                 clearing_fee_pct=self.config.clearing_fee_pct,
+                buy_pct_override=commission_pct,
+                sell_pct_override=commission_pct,
             )
 
     def _resolve_daily_volume(self, order: OrderEvent) -> int | None:
@@ -166,15 +182,16 @@ class Broker:
         participation_rate = min(quantity / adv, 1.0)  # Cap at 100%
 
         # Volume-dependent slippage using Almgren-Chriss simplified model
-        total_slippage_bps = self.config.base_slippage_bps + (
-            self.config.volume_impact_factor * participation_rate * 10_000
-        )
+        if self._slippage_override == 0.0:
+            total_slippage_bps = 0.0
+        else:
+            total_slippage_bps = self.slippage_bps + (
+                self.config.volume_impact_factor * participation_rate * 10_000
+            )
 
         # Apply min/max bounds
-        total_slippage_bps = max(
-            self.config.min_slippage_bps,
-            min(total_slippage_bps, self.config.max_slippage_bps)
-        )
+        minimum = 0.0 if self._slippage_override is not None else self.config.min_slippage_bps
+        total_slippage_bps = max(minimum, min(total_slippage_bps, self.config.max_slippage_bps))
 
         slippage_per_share = price * (total_slippage_bps / 10_000)
 
@@ -204,7 +221,7 @@ class Broker:
         that computes commission/tax/slippage. Portfolio/Ledger must persist
         ``FillEvent.commission`` as-is and never recompute it.
         """
-        if order.price <= 0 or order.quantity <= 0:
+        if not math.isfinite(order.price) or order.price <= 0 or order.quantity <= 0:
             return None
 
         daily_volume = self._resolve_daily_volume(order)
@@ -212,6 +229,8 @@ class Broker:
         # Participation cap from config: skip or partial-fill oversized orders.
         if adv and adv > 0:
             cap_qty = int(adv * self.config.max_participation)
+            if cap_qty <= 0:
+                return None
             if order.quantity > cap_qty:
                 if not self.config.allow_partial_fill:
                     logger.warning(
@@ -220,7 +239,7 @@ class Broker:
                         self.config.max_participation * 100, adv,
                     )
                     return None
-                order = __import__("dataclasses").replace(order, quantity=max(cap_qty, 1))
+                order = replace(order, quantity=cap_qty)
         if daily_volume is None and order.instrument_id not in self._warned_fallback:
             self._warned_fallback.add(order.instrument_id)
             logger.warning(
@@ -249,6 +268,7 @@ class Broker:
             quantity=order.quantity,
             price=exec_price,
             commission=commission,
+            timestamp=order.timestamp,
             slippage=slippage * order.quantity,
         )
 

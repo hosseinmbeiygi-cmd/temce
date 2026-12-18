@@ -309,6 +309,15 @@ class TestGetNavHistory:
         await svc.get_nav_history("fund_001", start_date="2024-01-01", end_date="2024-01-31")
         svc.nav_repo.get_by_fund.assert_called_once_with("fund_001", "2024-01-01", "2024-01-31")
 
+    async def test_db_session_without_explicit_repository_fails_closed(self):
+        """A DB-backed service must not silently fall back to process memory."""
+        svc = FundService(session=object())
+
+        result = await svc.get_nav_history("fund_001")
+
+        assert not result.success
+        assert "canonical fund_nav_history" in (result.error or "")
+
 
 @pytest.mark.asyncio
 class TestSaveNav:
@@ -320,6 +329,14 @@ class TestSaveNav:
         result = await svc.save_nav(nav)
         assert result.success
         svc.nav_repo.save.assert_called_once_with(nav)
+
+    async def test_db_session_without_explicit_repository_does_not_store_in_memory(self):
+        svc = FundService(session=object())
+
+        result = await svc.save_nav(_make_nav())
+
+        assert not result.success
+        assert "canonical fund_nav_history" in (result.error or "")
 
 
 # ════════════════════════════════════════════════════════════════
@@ -346,6 +363,14 @@ class TestGetHoldings:
         assert result.success
         assert result.value == []
 
+    async def test_db_session_without_explicit_repository_fails_closed(self):
+        svc = FundService(session=object())
+
+        result = await svc.get_holdings("fund_001")
+
+        assert not result.success
+        assert "canonical fund_holdings" in (result.error or "")
+
 
 @pytest.mark.asyncio
 class TestSaveHolding:
@@ -357,6 +382,14 @@ class TestSaveHolding:
         result = await svc.save_holding(holding)
         assert result.success
         svc.holding_repo.save.assert_called_once_with(holding)
+
+    async def test_db_session_without_explicit_repository_does_not_store_in_memory(self):
+        svc = FundService(session=object())
+
+        result = await svc.save_holding(_make_holding())
+
+        assert not result.success
+        assert "canonical fund_holdings" in (result.error or "")
 
 
 # ════════════════════════════════════════════════════════════════
@@ -445,7 +478,7 @@ class TestFundToDict:
         fund.fund_type = "اختصاصی"
         fund.nav = 50000.0
         fund.total_units = 1000000
-        fund.extra = {"nav_change": 500, "nav_change_pct": 1.0}
+        fund.extra = {"nav_basis": "nav", "nav_change": 500, "nav_change_pct": 1.0}
         d = FundService._fund_to_dict(fund)
         assert d["symbol"] == "آگاس"
         assert d["name"] == "صندوق آزمایشی"
@@ -493,6 +526,10 @@ class TestFundToDict:
 
 @pytest.mark.asyncio
 class TestUpdateFromBrsapi:
+    @pytest.fixture(autouse=True)
+    def confirmed_fund_fixture(self, monkeypatch):
+        monkeypatch.setattr("brsapi.nav_policy.fund_nav_symbol", AsyncMock(return_value=True))
+
     async def test_creates_new_fund(self):
         svc = _make_service()
         svc._session = AsyncMock()  # Make session commit/rollback async

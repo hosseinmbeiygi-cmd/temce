@@ -26,6 +26,16 @@ QTY = 100
 SYMBOL = "فولاد"
 
 
+def test_configured_rates_are_isolated(tmp_path):
+    path = tmp_path / "cost.yaml"
+    path.write_text("buy_pct: 0.01", encoding="utf-8")
+    first = IranTransactionCosts.from_config(str(path))
+    path.write_text("buy_pct: 0.02", encoding="utf-8")
+    second = IranTransactionCosts.from_config(str(path))
+    assert first.buy_cost(100, 1) == 1
+    assert second.buy_cost(100, 1) == 2
+
+
 # ── Helpers ─────────────────────────────────────────────────────────────────
 
 

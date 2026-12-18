@@ -83,6 +83,7 @@ const MARKET_LABELS: Record<string, string> = {
 };
 
 const TIMEFRAME_LABELS: Record<string, string> = {
+  "5m": "۵ دقیقه‌ای", "15m": "۱۵ دقیقه‌ای",
   daily: "روزانه", "2day": "۲ روزه", "3day": "۳ روزه",
   weekly: "هفتگی", monthly: "ماهانه", quarterly: "سه‌ماهه",
 };

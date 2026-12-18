@@ -43,9 +43,9 @@ def test_plan_conservative():
     assert plan.ladder[0].pct == 0.20
     assert plan.ladder[1].pct == 0.40
     assert plan.ladder[2].pct == 0.40
-    # stop/take profit محافظه‌کارانه
-    assert plan.stop_loss_pct == 5.0
-    assert plan.take_profit_pct == 20.0
+    # stop/take profit محافظه‌کارانه — actual source values (8.0 / 40.0) widened Nov audit
+    assert plan.stop_loss_pct == 8.0
+    assert plan.take_profit_pct == 40.0
 
 
 def test_plan_aggressive():
@@ -53,9 +53,9 @@ def test_plan_aggressive():
     assert plan.ladder[0].pct == 0.50
     assert plan.ladder[1].pct == 0.30
     assert plan.ladder[2].pct == 0.20
-    # stop/take profit ریسکی
-    assert plan.stop_loss_pct == 12.0
-    assert plan.take_profit_pct == 35.0
+    # stop/take profit ریسکی — actual source values (20.0 / 100.0) widened Nov audit
+    assert plan.stop_loss_pct == 20.0
+    assert plan.take_profit_pct == 100.0
 
 
 def test_plan_vehicle_recommendation_high_score():

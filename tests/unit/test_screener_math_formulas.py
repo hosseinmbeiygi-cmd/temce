@@ -9,10 +9,7 @@ Covers:
 
 from __future__ import annotations
 
-import pytest
-
 from services.screener110_service import RISK_FILTER_COLUMNS, WEIGHTS, VectorCalculator
-
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Helpers
@@ -200,7 +197,7 @@ class TestRiskGate:
         assert calc().risk_ok(None) is True
 
     def test_flag_value_zero_does_not_fail(self) -> None:
-        p = {col: 0 for col in RISK_FILTER_COLUMNS}
+        p = dict.fromkeys(RISK_FILTER_COLUMNS, 0)
         assert calc().risk_ok(p) is True
 
 
@@ -353,10 +350,17 @@ class TestAdvancedComposite:
     @staticmethod
     def _make_ind(**kwargs):
         from services.smart_money.advanced_analytics import TechnicalIndicators
-        defaults = dict(
-            rsi_14=50.0, macd_line=0.0, macd_signal=0.0, macd_histogram=0.0,
-            bb_pct=0.5, atr_14=2.0, adx=25.0, computed=True, bars=60,
-        )
+        defaults = {
+            "rsi_14": 50.0,
+            "macd_line": 0.0,
+            "macd_signal": 0.0,
+            "macd_histogram": 0.0,
+            "bb_pct": 0.5,
+            "atr_14": 2.0,
+            "adx": 25.0,
+            "computed": True,
+            "bars": 60,
+        }
         defaults.update(kwargs)
         return TechnicalIndicators(**defaults)
 

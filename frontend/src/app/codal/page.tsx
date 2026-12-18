@@ -8,13 +8,14 @@ import AppLayout from "@/components/layout/AppLayout";
 import RahavardMarketingBanner from "@/components/RahavardMarketingBanner";
 import Skeleton from "@/components/Skeleton";
 import { apiGet } from "@/lib/api";
+import { codalFilingDetailHref, officialFilingLink } from "@/lib/codal-identity";
 import { formatDateShamsi, formatTime } from "@/lib/dates";
 import Link from "next/link";
 
 // ------ Types ------------------------------------------------------------------------------------------------------------------------------------------------
 
 interface CodalAnnouncement {
-  id: number;
+  id: string | number;
   symbol: string;
   company_name: string;
   title: string;
@@ -33,22 +34,15 @@ interface CodalAnnouncement {
   created_at: string;
 }
 
-interface PaginatedResult<T> {
-  items: T[];
-  total: number;
-  page: number;
-  page_size: number;
-  total_pages: number;
-}
-
 function AnnouncementCard({ item }: { item: CodalAnnouncement }) {
+  const filingHref = codalFilingDetailHref(item.id, "local");
   const hasPdf = !!item.link_pdf;
   const hasExcel = !!item.link_excel;
   const hasAttachment = !!item.link_attachment;
   const hasSymbol = !!item.symbol;
 
   return (
-    <div className="glass-card p-4 hover:bg-surface-800/50 transition-colors">
+    <div data-filing-id={item.id} className="glass-card p-4 hover:bg-surface-800/50 transition-colors">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           {/* Symbol + Company + Audit Badge */}
@@ -76,7 +70,9 @@ function AnnouncementCard({ item }: { item: CodalAnnouncement }) {
 
           {/* Title */}
           <h3 className="text-sm font-medium text-surface-100 leading-relaxed line-clamp-2">
-            {item.title || "بدون عنوان"}
+            {filingHref
+              ? <Link href={filingHref}>{item.title || "بدون عنوان"}</Link>
+              : (item.title || "بدون عنوان")}
           </h3>
 
           {/* Date + Time */}
@@ -156,66 +152,138 @@ const CATEGORIES = [
   { value: "11", label: "اوراق بدهی" },
 ];
 
-interface BrsApiSearchResult {
+interface LegacyLocalCodalRow {
+  id?: string;
+  l18?: string;
+  l30?: string;
+  title?: string;
+  code?: string;
+  gregorian_date?: string;
+  date_title?: string;
+  date_send?: string;
+  time_send?: string;
+  time_publish?: string;
+  link?: string;
+  link_pdf?: string;
+  link_excel?: string;
+  link_attachment?: string;
+  audit_status?: string;
+}
+
+interface LocalAdvancedCodalResult {
   count_announcement: number;
   count_page: number;
-  announcements: CodalAnnouncement[];
+  announcement?: LegacyLocalCodalRow[];
+  announcements?: LegacyLocalCodalRow[];
 }
+
+const ADVANCED_PAGE_LIMIT = 100; // Matches the local legacy search endpoint.
+
+function normalizeLocalAdvancedCodal(data?: LocalAdvancedCodalResult) {
+  const rows = data?.announcement ?? data?.announcements;
+  if (!data || !Array.isArray(rows) ||
+      !Number.isSafeInteger(data.count_announcement) || data.count_announcement < rows.length ||
+      !Number.isSafeInteger(data.count_page) || data.count_page < 0) {
+    throw new Error("Invalid local Codal response");
+  }
+  const ids = new Set<string>();
+  const text = (value: unknown) => typeof value === "string" ? value : "";
+  const items: CodalAnnouncement[] = rows.map((row) => {
+    const id = row?.id;
+    if (typeof id !== "string" || !id || id.trim() !== id || /^0+$/.test(id) || ids.has(id)) {
+      throw new Error("Invalid local Codal filing identity");
+    }
+    ids.add(id);
+    return {
+      id,
+      symbol: text(row.l18),
+      company_name: text(row.l30),
+      title: text(row.title),
+      code: text(row.code),
+      date_title: text(row.date_title),
+      date_send: text(row.date_send),
+      time_send: text(row.time_send),
+      date_publish: text(row.gregorian_date),
+      time_publish: text(row.time_publish),
+      link: officialFilingLink(row.link),
+      link_pdf: officialFilingLink(row.link_pdf),
+      link_excel: officialFilingLink(row.link_excel),
+      link_attachment: officialFilingLink(row.link_attachment) || officialFilingLink(row.link),
+      audit_status: text(row.audit_status),
+      fetched_at: "",
+      created_at: "",
+    };
+  });
+  return { items, total: data.count_announcement, totalPages: data.count_page };
+}
+
 
 export default function CodalPage() {
   const [searchSymbol, setSearchSymbol] = useState("");
-  const [category, setCategory] = useState("");
   const [auditFilter, setAuditFilter] = useState("");
   const [dateStart, setDateStart] = useState("");
   const [dateEnd, setDateEnd] = useState("");
+  const [appliedDates, setAppliedDates] = useState({ start: "", end: "" });
   const [page, setPage] = useState(1);
 
-  const hasAdvancedFilters = category !== "" || dateStart !== "" || dateEnd !== "";
+  const hasAdvancedFilters = appliedDates.start !== "" || appliedDates.end !== "";
+  const useAdvancedSearch = hasAdvancedFilters || auditFilter !== "";
 
   // Build query params for the API call
-  const queryKey = ["codal-announcements", searchSymbol, category, auditFilter, dateStart, dateEnd, page];
+  const queryKey = ["codal-announcements", searchSymbol.trim(), auditFilter, appliedDates.start, appliedDates.end, page];
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, isFetching, refetch } = useQuery({
     queryKey,
     queryFn: async () => {
-      // When advanced filters or audit filter is active, use BrsApi proxy
-      if (hasAdvancedFilters || auditFilter) {
+      // The historical route name is retained; this filters the local archive only.
+      if (useAdvancedSearch) {
         const params = new URLSearchParams();
         if (searchSymbol.trim()) params.set("symbol", searchSymbol.trim());
-        if (category) params.set("category", category);
         if (auditFilter === "audited") { params.set("audited", "true"); params.set("unaudited", "false"); }
         else if (auditFilter === "unaudited") { params.set("audited", "false"); params.set("unaudited", "true"); }
-        if (dateStart) params.set("date_start", dateStart);
-        if (dateEnd) params.set("date_end", dateEnd);
+        if (appliedDates.start) params.set("date_start", appliedDates.start);
+        if (appliedDates.end) params.set("date_end", appliedDates.end);
         params.set("page", String(page));
 
-        const res = await apiGet<{ success: boolean; data: BrsApiSearchResult }>(
+        const res = await apiGet<{ success: boolean; data?: LocalAdvancedCodalResult }>(
           `/codal/brsapi-search?${params.toString()}`
         );
-        if (!res?.success || !res?.data) {
-          return { items: [], total: 0, page: 1, page_size: 50, total_pages: 0 };
-        }
-        const items = res.data.announcements ?? [];
-        const total = res.data.count_announcement ?? items.length;
-        const totalPages = Math.max(1, res.data.count_page ?? 1);
-        return { items, total, page, page_size: items.length, total_pages: totalPages };
+        if (!res?.success) throw new Error("Local Codal search unavailable");
+        const { items, total, totalPages } = normalizeLocalAdvancedCodal(res.data);
+        return {
+          items,
+          total,
+          page,
+          page_size: 20,
+          total_pages: Math.max(1, Math.min(ADVANCED_PAGE_LIMIT, totalPages)),
+          capped: totalPages > ADVANCED_PAGE_LIMIT,
+        };
       }
 
-      // Default: search local database (codal_reports table with 236K+ records)
+      // The local API reports total and page_size, not total_pages.
       const params = new URLSearchParams();
       if (searchSymbol.trim()) params.set("symbol", searchSymbol.trim());
       params.set("page", String(page));
       params.set("page_size", "50");
 
-      const res = await apiGet<{ success: boolean; data: { items: CodalAnnouncement[]; total: number; page: number; page_size: number; total_pages: number } }>(
-        `/codal?${params.toString()}`
-      );
-      return res?.data ?? { items: [], total: 0, page: 1, page_size: 50, total_pages: 0 };
+      const res = await apiGet<{
+        success: boolean;
+        data?: { items: CodalAnnouncement[]; total: number; page: number; page_size: number };
+      }>(`/codal?${params.toString()}`);
+      const list = res?.data;
+      if (
+        !res?.success || !list || !Array.isArray(list.items)
+        || !Number.isSafeInteger(list.total) || list.total < 0
+        || !Number.isSafeInteger(list.page_size) || list.page_size < 1
+      ) {
+        throw new Error("Codal list unavailable");
+      }
+      return { ...list, total_pages: Math.max(1, Math.ceil(list.total / list.page_size)), capped: false };
     },
-    placeholderData: (prev) => prev,
     refetchInterval: hasAdvancedFilters ? 60_000 : 120_000,
   });
 
+  const hasListError = isError;
   const announcements = data?.items ?? [];
   const total = data?.total ?? 0;
   const totalPages = Math.max(1, data?.total_pages ?? 1);
@@ -225,16 +293,13 @@ export default function CodalPage() {
   const unauditedCount = data?.items ? data.items.filter((a: CodalAnnouncement) => a.audit_status === "unaudited").length : 0;
   const unknownCount = data?.items ? data.items.length - auditedCount - unauditedCount : 0;
 
-  // Trigger search on Enter
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter") {
-      setPage(1);
-    }
+  const applyDateFilters = () => {
+    setAppliedDates({ start: dateStart.trim(), end: dateEnd.trim() });
+    setPage(1);
   };
 
-  const handleCategoryChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
-    setCategory(e.target.value);
-    setPage(1);
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === "Enter") applyDateFilters();
   };
 
   const handleAuditFilterChange = (value: string) => {
@@ -268,6 +333,11 @@ export default function CodalPage() {
           </div>
         </div>
 
+        <p className="rounded-xl border border-surface-700 px-4 py-3 text-sm text-surface-300">
+          فقط اطلاعیه‌های موجود در پایگاه دادهٔ برنامه نمایش داده می‌شوند.
+          {" "}این فهرست کامل بودن پوشش کدال رسمی یا اطلاعیه‌های ذخیره‌شده روی دستگاه را نشان نمی‌دهد.
+        </p>
+
         {/* Marketing Banner */}
         <RahavardMarketingBanner />
 
@@ -280,7 +350,10 @@ export default function CodalPage() {
               <input
                 type="text"
                 value={searchSymbol}
-                onChange={(e) => setSearchSymbol(e.target.value)}
+                onChange={(e) => {
+                  setSearchSymbol(e.target.value);
+                  setPage(1);
+                }}
                 onKeyDown={handleKeyDown}
                 placeholder="مثال: فولاد"
                 className="w-full bg-surface-800 border border-surface-700 rounded-lg px-3 py-2 text-sm text-surface-100 outline-none focus:border-primary-500"
@@ -289,16 +362,19 @@ export default function CodalPage() {
 
             {/* Category */}
             <div className="min-w-[160px]">
-              <label className="block text-xs text-surface-500 mb-1">دسته‌بندی</label>
+              <label htmlFor="codal-category" className="block text-xs text-surface-500 mb-1">دسته‌بندی</label>
               <select
-                value={category}
-                onChange={handleCategoryChange}
+                id="codal-category"
+                value=""
+                disabled
+                aria-describedby="codal-category-help"
                 className="w-full bg-surface-800 border border-surface-700 rounded-lg px-3 py-2 text-sm text-surface-100 outline-none focus:border-primary-500 appearance-none cursor-pointer"
               >
                 {CATEGORIES.map((cat) => (
                   <option key={cat.value} value={cat.value}>{cat.label}</option>
                 ))}
               </select>
+              <p id="codal-category-help" className="mt-1 text-xs text-surface-500">فیلتر دسته‌بندی برای آرشیو محلی پشتیبانی نمی‌شود.</p>
             </div>
 
             {/* Audit Filter */}
@@ -330,8 +406,9 @@ export default function CodalPage() {
 
             {/* Date Start */}
             <div className="min-w-[130px]">
-              <label className="block text-xs text-surface-500 mb-1">از تاریخ</label>
+              <label htmlFor="codal-date-start" className="block text-xs text-surface-500 mb-1">از تاریخ</label>
               <input
+                id="codal-date-start"
                 type="text"
                 value={dateStart}
                 onChange={(e) => setDateStart(e.target.value)}
@@ -343,8 +420,9 @@ export default function CodalPage() {
 
             {/* Date End */}
             <div className="min-w-[130px]">
-              <label className="block text-xs text-surface-500 mb-1">تا تاریخ</label>
+              <label htmlFor="codal-date-end" className="block text-xs text-surface-500 mb-1">تا تاریخ</label>
               <input
+                id="codal-date-end"
                 type="text"
                 value={dateEnd}
                 onChange={(e) => setDateEnd(e.target.value)}
@@ -356,7 +434,7 @@ export default function CodalPage() {
 
             {/* Search button */}
             <button
-              onClick={() => setPage(1)}
+              onClick={applyDateFilters}
               className="bg-primary-600 hover:bg-primary-500 text-white px-5 py-2 rounded-lg text-sm font-medium transition-colors"
             >
               🔍 جستجو
@@ -368,8 +446,13 @@ export default function CodalPage() {
             )}
           </div>
 
+          <p className="mt-2 text-xs text-surface-500">برای اعمال تاریخ‌ها «جستجو» را بزنید.</p>
+          {data?.capped && !hasListError && (
+            <p role="status" className="mt-2 text-xs text-surface-400">برای دیدن نتایج فراتر از ۱۰۰ صفحه، بازهٔ تاریخ را محدود کنید.</p>
+          )}
+
           {/* Result count */}
-          {!isLoading && total > 0 && (
+          {!isLoading && !hasListError && total > 0 && (
             <div className="mt-3 text-xs text-surface-500">
               {total.toLocaleString("en-US")} اطلاعیه یافت شد
               {searchSymbol && " برای نماد \"" + searchSymbol + "\""}
@@ -378,7 +461,7 @@ export default function CodalPage() {
         </div>
 
         {/* ------ Audit Stats Donut ------------------------------------------------------------------ */}
-        {!isLoading && announcements.length > 0 && (
+        {!isLoading && !hasListError && announcements.length > 0 && (
           <div className="glass-card p-4">
             <DonutChart
               slices={[
@@ -395,7 +478,19 @@ export default function CodalPage() {
         )}
 
         {/* ------ Results ------------------------------------------------------------------------------------------------------ */}
-        {isLoading && announcements.length === 0 ? (
+        {hasListError ? (
+          <div role="alert" className="glass-card p-5 text-center text-surface-200">
+            <p>دریافت اطلاعیه‌های کدال ناموفق بود.</p>
+            <button
+              type="button"
+              onClick={() => void refetch()}
+              disabled={isFetching}
+              className="mt-3 rounded-lg bg-primary-600 px-4 py-2 text-sm text-white disabled:opacity-50"
+            >
+              تلاش دوباره
+            </button>
+          </div>
+        ) : isLoading && announcements.length === 0 ? (
           <div className="space-y-3">
             {[1, 2, 3, 4, 5, 6, 7, 8].map((i) => (
               <AnnouncementSkeleton key={i} />

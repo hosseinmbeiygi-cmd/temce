@@ -43,6 +43,8 @@ interface AnomalyResponse {
   };
 }
 
+const EMPTY_ANOMALIES: AnomalyItem[] = [];
+
 // ── Helpers ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 function formatNum(v: number): string {
@@ -113,7 +115,7 @@ export default function AnomaliesPage() {
     refetchInterval: 120_000,
   });
 
-  const items = data?.items ?? [];
+  const items = data?.items ?? EMPTY_ANOMALIES;
   const summary = data?.summary;
 
   // ── Filters ──

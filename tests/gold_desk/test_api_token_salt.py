@@ -18,6 +18,10 @@ import src.gold_desk.api_token as api_token
 
 def test_import_fails_without_salt(monkeypatch) -> None:
     monkeypatch.delenv("GOLD_API_TOKEN_SALT", raising=False)
+    # dotenv_values() reads ``.env`` from the project root, which has
+    # ``GOLD_API_TOKEN_SALT=dev_gold_api_salt`` — keep it from defeating the
+    # deleted env-var by returning an empty mapping.
+    monkeypatch.setattr("dotenv.dotenv_values", lambda: {})
 
     with pytest.raises(RuntimeError, match="GOLD_API_TOKEN_SALT"):
         importlib.reload(api_token)

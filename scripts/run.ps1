@@ -81,6 +81,9 @@ Write-Host ""
 
 # ── Step 1: Backend ──────────────────────────
 Write-Host "[1/2] راه‌اندازی Backend (FastAPI) روی پورت 8000..." -ForegroundColor Green
+# Heavy scheduled jobs must run in the dedicated scheduler process, not on the
+# API event loop. Child processes inherit this flag when they are launched.
+$env:DISABLE_SCHEDULER_IN_API = '1'
 $backendLog = Join-Path $logDir "backend.log"
 $backendProc = New-ServerWindow -title "Backend (FastAPI)" `
     -workingDir $rootDir `

@@ -31,6 +31,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 
 import pytest
 from sqlalchemy import text
@@ -46,6 +47,7 @@ from services.adjusted_price_reader import (
     reset_adjusted_source_cache,
     resolve_price_source,
 )
+from tests._database_guard import validate_isolated_test_database_url
 
 # ── نمادهای طلایی (پوشش کامل + حداقل یک رویداد شرکتی) ──────────────────────────
 GOLDEN_SYMBOLS = ("وساخت", "خودرو", "وسپه", "خبهمن", "خساپا")
@@ -60,6 +62,10 @@ def _app_db_reachable() -> bool:
     پس این تست‌ها روی ماشین توسعه بی‌صدا skip می‌شدند. اینجا همان URLی که تست واقعاً
     استفاده می‌کند بررسی می‌شود.
     """
+
+    gate = validate_isolated_test_database_url(settings.database_url_async, environ=os.environ)
+    if gate is not True:
+        return False
 
     async def _ping() -> bool:
         engine = create_async_engine(settings.database_url_async)
@@ -213,9 +219,25 @@ def test_query_selection_follows_the_adjusted_mode():
     raw = build_candle_query(RAW_SOURCE, False)
 
     assert "vw_daily_history_adjusted" in adjusted and "price_last_adj" in adjusted
-    assert "price_last_adj" not in raw and "daily_history" in raw
-    assert "trade_date_shamsi" in adjusted and "NULL AS trade_date_shamsi" in raw
+    assert "price_last_adj" not in raw and "FROM brsapi_historical_daily d" in raw
+    assert "trade_date_shamsi" in adjusted and "d.date AS trade_date_shamsi" in raw
     assert "trade_date >= :start" in build_range_query(ADJUSTED_VIEW, True)
+
+
+def test_range_query_excludes_non_positive_ohlc_rows_before_backtest_validation():
+    """Corrupt provider rows must not become synthetic candles.
+
+    The local archive contains a small number of rows with a non-zero close but
+    zero open/high/low.  They are not valid market bars; excluding them at the
+    read boundary lets the strict validator operate on observed valid bars
+    without inventing prices or mutating the archive.
+    """
+    sql = build_range_query(ADJUSTED_VIEW, True)
+
+    assert "d.price_first_adj > 0" in sql
+    assert "d.price_max_adj > 0" in sql
+    assert "d.price_min_adj > 0" in sql
+    assert "d.price_last_adj > 0" in sql
 
 
 def test_unknown_source_and_mode_combination_raises():

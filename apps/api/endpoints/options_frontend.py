@@ -11,9 +11,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 
+from apps.api.dependencies import require_capability, require_quota
+from product_platform.entitlements.catalog import Capability
 from schemas.api.legal import LEGAL_DISCLAIMER_FA
 from schemas.common.responses import ApiResponse
 
@@ -62,6 +64,21 @@ async def option_signals(
     from services.options_service import get_options_engine
     from services.options_signals import generate_guarded_signals
 
+    # A guarded response must be tied to a real market chain.  Without an
+    # underlying/commodity identifier the strategy engine only has generic
+    # templates and can manufacture attractive-looking levels from defaults;
+    # those are not market signals and must not be shown as entry candidates.
+    if guarded and not underlying and not ime_commodity:
+        return ApiResponse(success=True, data={
+            "signals": [],
+            "iv_rank": iv_rank,
+            "liquidity_source": "none",
+            "status": "no_entry",
+            "reason": "market_chain_required",
+            "liquidity_note": "market chain is required before a guarded signal can be evaluated",
+            "legal_disclaimer": LEGAL_DISCLAIMER_FA,
+        })
+
     engine = get_options_engine()
     candidates = engine.recommend(market_condition, risk_tolerance)
     quotes: dict[str, LiquidityQuote] | None = None
@@ -80,6 +97,8 @@ async def option_signals(
                 "signals": [],
                 "iv_rank": iv_rank,
                 "liquidity_source": liquidity_source,
+                "status": "no_entry",
+                "reason": "no_liquid_chain",
                 "liquidity_note": "no liquid chain leg — all signals blocked",
                 "legal_disclaimer": LEGAL_DISCLAIMER_FA,
             })
@@ -98,6 +117,8 @@ async def option_signals(
         "signals": signals,
         "iv_rank": iv_rank,
         "liquidity_source": liquidity_source,
+        "status": "research_only",
+        "accuracy_note": "heuristic strategy score; not a measured 70% out-of-sample accuracy",
         "legal_disclaimer": LEGAL_DISCLAIMER_FA,
     })
 
@@ -165,7 +186,14 @@ async def _load_chain_quotes(
     return out
 
 
-@router.post("/backtest", summary="Backtest an options strategy")
+@router.post(
+    "/backtest",
+    summary="Backtest an options strategy",
+    dependencies=[
+        Depends(require_capability(Capability.BACKTEST_BASIC)),
+        Depends(require_quota(Capability.BACKTEST_BASIC)),
+    ],
+)
 async def option_backtest(body: BacktestBody) -> ApiResponse[dict[str, Any]]:
     from dataclasses import asdict
 
@@ -190,7 +218,14 @@ async def option_backtest(body: BacktestBody) -> ApiResponse[dict[str, Any]]:
     })
 
 
-@router.post("/predict", summary="Expected-move + Max Pain + vol forecast")
+@router.post(
+    "/predict",
+    summary="Expected-move + Max Pain + vol forecast",
+    dependencies=[
+        Depends(require_capability(Capability.ML_PREDICT)),
+        Depends(require_quota(Capability.ML_PREDICT)),
+    ],
+)
 async def option_predict(body: PredictBody) -> ApiResponse[dict[str, Any]]:
     from dataclasses import asdict
 

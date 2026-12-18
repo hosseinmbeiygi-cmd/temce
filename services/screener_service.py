@@ -19,12 +19,16 @@ Data Sources (all real, no synthetic/mock data):
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
+import math
 import time
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from collections.abc import Hashable
+from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from typing import Any
 
-from core.db_utils import safe_row_float
 from core.logging import get_logger
 from services.smart_money.scoring_engine import ScoringEngine
 
@@ -55,13 +59,13 @@ class _CacheManager:
         self._max_size = max_size
         self._ttl = ttl
         self._purge_interval = purge_interval
-        self._store: OrderedDict[str, tuple[float, Any]] = OrderedDict()
+        self._store: OrderedDict[Hashable, tuple[float, Any]] = OrderedDict()
         self._last_purge: float = time.time()
         self._total_hits: int = 0
         self._total_misses: int = 0
         self._total_evictions: int = 0
 
-    def get(self, key: str) -> Any | None:
+    def get(self, key: Hashable) -> Any | None:
         """Retrieve a cached value, refreshing its LRU position.
 
         Returns the cached value if it exists and hasn't expired, else None.
@@ -85,7 +89,7 @@ class _CacheManager:
         self._total_hits += 1
         return value
 
-    def put(self, key: str, value: Any) -> None:
+    def put(self, key: Hashable, value: Any) -> None:
         """Insert or update a cache entry, evicting if necessary."""
         now = time.time()
 
@@ -154,29 +158,36 @@ def _parse_numeric(value: Any) -> float | None:
     Handles strings with commas, thousand separators, and percent signs.
     Returns None if the value cannot be parsed as a number.
     """
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
     if isinstance(value, str):
-        # Strip common formatting characters: commas, Persian/Arabic thousand separator, %
-        cleaned = value.strip().replace(",", "").replace("٬", "").replace("%", "").replace("+", "")
-        # Support negative numbers
-        if cleaned.startswith("-"):
-            negative = True
-            cleaned = cleaned[1:]
-        else:
-            negative = False
-        try:
-            result = float(cleaned)
-            return -result if negative else result
-        except ValueError:
-            return None
-    return None
+        cleaned = value.strip().replace(",", "").replace("٬", "").replace("٫", ".").replace("−", "-")
+        value = cleaned.removesuffix("%").removesuffix("٪").strip()
+    elif not isinstance(value, (int, float, Decimal)):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _is_numeric(value: Any) -> bool:
     return _parse_numeric(value) is not None
+
+
+def screener_input_key(*values: Any) -> str:
+    """Use all observed inputs, including earlier bars and real/legal fields."""
+    payload = json.dumps(values, sort_keys=True, ensure_ascii=False, default=str, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _number(value: Any, default: float = 0.0) -> float:
+    parsed = _parse_numeric(value)
+    return parsed if parsed is not None else default
+
+
+def _usable_snapshot(snap: dict[str, Any]) -> bool:
+    raw = snap.get("_snapshot") or snap
+    return _number(raw.get("price_close")) > 0
 
 
 # ---------------------------------------------------------------------------
@@ -224,23 +235,23 @@ def build_real_quote_from_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
 
     All values are real — no random/mock data.
     """
-    close = float(snap.get("price_close") or 0)
-    open_ = float(snap.get("price_first") or close)
-    high = float(snap.get("price_max") or close)
-    low = float(snap.get("price_min") or close)
-    last = float(snap.get("price_last") or close)
-    volume = int(snap.get("trade_volume") or 0)
-    value = float(snap.get("trade_value") or 0)
+    close = _number(snap.get("price_close"))
+    open_ = _number(snap.get("price_first"), close)
+    high = _number(snap.get("price_max"), close)
+    low = _number(snap.get("price_min"), close)
+    last = _number(snap.get("price_last"), close)
+    volume = int(max(0.0, _number(snap.get("trade_volume"))))
+    value = max(0.0, _number(snap.get("trade_value")))
 
     # Real / Legal volumes and counts from snapshot
-    buy_real_vol = int(snap.get("buy_real_volume") or 0)
-    buy_legal_vol = int(snap.get("buy_legal_volume") or 0)
-    sell_real_vol = int(snap.get("sell_real_volume") or 0)
-    sell_legal_vol = int(snap.get("sell_legal_volume") or 0)
-    buy_real_cnt = int(snap.get("buy_real_count") or 0)
-    buy_legal_cnt = int(snap.get("buy_legal_count") or 0)
-    sell_real_cnt = int(snap.get("sell_real_count") or 0)
-    sell_legal_cnt = int(snap.get("sell_legal_count") or 0)
+    buy_real_vol = int(max(0.0, _number(snap.get("buy_real_volume"))))
+    buy_legal_vol = int(max(0.0, _number(snap.get("buy_legal_volume"))))
+    sell_real_vol = int(max(0.0, _number(snap.get("sell_real_volume"))))
+    sell_legal_vol = int(max(0.0, _number(snap.get("sell_legal_volume"))))
+    buy_real_cnt = int(max(0.0, _number(snap.get("buy_real_count"))))
+    buy_legal_cnt = int(max(0.0, _number(snap.get("buy_legal_count"))))
+    sell_real_cnt = int(max(0.0, _number(snap.get("sell_real_count"))))
+    sell_legal_cnt = int(max(0.0, _number(snap.get("sell_legal_count"))))
 
     total_buy_vol = buy_real_vol + buy_legal_vol
     total_sell_vol = sell_real_vol + sell_legal_vol
@@ -264,11 +275,11 @@ def build_real_quote_from_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
         "price_high": high,
         "price_low": low,
         "price_last": last,
-        "price_change": float(snap.get("price_last_change") or 0),
-        "price_change_pct": float(snap.get("price_last_change_pct") or 0),
+        "price_change": _number(snap.get("price_last_change")),
+        "price_change_pct": _number(snap.get("price_last_change_pct")),
         "volume": volume,
         "value": value,
-        "trade_count": int(snap["trade_count"]) if snap.get("trade_count") is not None else None,
+        "trade_count": _parse_numeric(snap.get("trade_count")),
         "avg_buy": avg_buy,
         "avg_sell": avg_sell,
         "real_buy_value": real_buy_value,
@@ -277,6 +288,7 @@ def build_real_quote_from_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
         "real_sell_count": sell_real_cnt,
         "date": snap.get("date", ""),
         "time": snap.get("time", ""),
+        "snapshot_fetched_at": str(snap["fetched_at"]) if snap.get("fetched_at") is not None else None,
     }
 
 
@@ -303,24 +315,26 @@ def build_real_history_from_rows(
     history: list[dict[str, Any]] = []
     for row in daily_rows:
         dt = row.get("date", "")
-        close = float(row.get("price_close") or 0)
-        open_ = float(row.get("price_first") or close)
-        high = float(row.get("price_max") or close)
-        low = float(row.get("price_min") or close)
-        last = float(row.get("price_last") or close)
-        volume = int(row.get("trade_volume") or 0)
-        value = float(row.get("trade_value") or 0)
+        close = _number(row.get("price_close"))
+        if close <= 0:
+            continue
+        open_ = _number(row.get("price_first"), close)
+        high = _number(row.get("price_max"), close)
+        low = _number(row.get("price_min"), close)
+        last = _number(row.get("price_last"), close)
+        volume = int(max(0.0, _number(row.get("trade_volume"))))
+        value = max(0.0, _number(row.get("trade_value")))
 
         # Merge real/legal data if available
         rl = rl_by_date.get(dt, {})
-        buy_real_vol = int(rl.get("buy_real_volume") or 0)
-        sell_real_vol = int(rl.get("sell_real_volume") or 0)
-        buy_real_cnt = int(rl.get("buy_real_count") or 0)
-        sell_real_cnt = int(rl.get("sell_real_count") or 0)
-        buy_legal_vol = int(rl.get("buy_legal_volume") or 0)
-        sell_legal_vol = int(rl.get("sell_legal_volume") or 0)
-        buy_legal_cnt = int(rl.get("buy_legal_count") or 0)
-        sell_legal_cnt = int(rl.get("sell_legal_count") or 0)
+        buy_real_vol = int(max(0.0, _number(rl.get("buy_real_volume"))))
+        sell_real_vol = int(max(0.0, _number(rl.get("sell_real_volume"))))
+        buy_real_cnt = int(max(0.0, _number(rl.get("buy_real_count"))))
+        sell_real_cnt = int(max(0.0, _number(rl.get("sell_real_count"))))
+        buy_legal_vol = int(max(0.0, _number(rl.get("buy_legal_volume"))))
+        sell_legal_vol = int(max(0.0, _number(rl.get("sell_legal_volume"))))
+        buy_legal_cnt = int(max(0.0, _number(rl.get("buy_legal_count"))))
+        sell_legal_cnt = int(max(0.0, _number(rl.get("sell_legal_count"))))
 
         total_buy_vol = buy_real_vol + buy_legal_vol
         total_sell_vol = sell_real_vol + sell_legal_vol
@@ -345,7 +359,7 @@ def build_real_history_from_rows(
                 "price_last": last,
                 "volume": volume,
                 "value": value,
-                "trade_count": int(row["trade_count"]) if row.get("trade_count") is not None else None,
+                "trade_count": _parse_numeric(row.get("trade_count")),
                 "avg_buy": avg_buy,
                 "avg_sell": avg_sell,
                 "real_buy_value": real_buy_value,
@@ -455,6 +469,11 @@ _FILTER_FIELD_MAP: dict[str, str] = {
     "composite_signal": "composite_signal",
 }
 
+_TEXT_SCREEN_FIELDS = frozenset({
+    "symbol", "name", "market", "industry", "phase", "volume_trend", "volatility_regime",
+    "trend_direction", "pattern_signal", "composite_signal",
+})
+
 
 def _get_filter_value(item: ScreenedSymbol, watch: dict[str, Any], field: str) -> float | str | None:
     """Extract a value (numeric or string) from the screened item or watch data.
@@ -488,13 +507,17 @@ def _get_filter_value(item: ScreenedSymbol, watch: dict[str, Any], field: str) -
         if isinstance(val, bool):
             # Treat booleans as numeric 0/1 so operators like gte/lte work
             return float(int(val))
-        if isinstance(val, (int, float)):
-            return float(val)
+        if isinstance(val, (int, float, Decimal)):
+            numeric = _parse_numeric(val)
+            if numeric is not None:
+                return numeric
+            continue
         if isinstance(val, str) and val.strip():
             numeric = _parse_numeric(val)
             if numeric is not None:
                 return numeric
-            return val
+            if mapped in _TEXT_SCREEN_FIELDS:
+                return val
 
     return None
 
@@ -527,6 +550,20 @@ def _get_sort_value(item: ScreenedSymbol, field: str) -> float:
     return 0.0
 
 
+def _sort_screened_symbols(results: list[ScreenedSymbol], watch_map: dict[str, dict[str, Any]], field: str, reverse: bool) -> None:
+    measured = []
+    absent = []
+    for row in sorted(results, key=lambda row: row.symbol):
+        value = _get_filter_value(row, watch_map.get(row.symbol, {}), field)
+        if value is None:
+            absent.append(row)
+            continue
+        number = _parse_numeric(value)
+        measured.append(((0, number) if number is not None else (1, str(value).casefold()), row))
+    measured.sort(key=lambda pair: pair[0], reverse=reverse)
+    results[:] = [row for _, row in measured] + absent
+
+
 # ---------------------------------------------------------------------------
 # Screener pipeline
 # ---------------------------------------------------------------------------
@@ -542,10 +579,7 @@ class ScreenerPipeline:
 
     @classmethod
     def _cache_key(cls, symbol: str, quote: dict[str, Any], history: list[dict[str, Any]]) -> str:
-        q_fields = ("price_close", "price_last", "volume", "value", "price_change_pct")
-        q_hash = tuple(round(quote.get(f, 0), 2) for f in q_fields)
-        h_last = history[-1].get("price_close", 0) if history else 0
-        return f"{symbol}:{hash(q_hash)}:{h_last:.0f}:{len(history)}"
+        return screener_input_key(symbol, quote, history)
 
     def run(
         self,
@@ -559,7 +593,7 @@ class ScreenerPipeline:
         cache_key = self._cache_key(symbol, quote, history)
         cached = self._score_cache.get(cache_key)
         if cached is not None:
-            return cached
+            return replace(cached, name=name, market=market, industry=industry, details=cached.details.copy())
 
         try:
             result = self._engine.analyze(quote, history)
@@ -655,7 +689,12 @@ class ScreenerPipeline:
             "rec_n": round(rec_n, 4),
             "abs_score": round(abs_score, 4),
         }
-        details.update({k: round(v, 4) for k, v in features.items() if isinstance(v, float) and k not in details})
+        details.update({k: round(v, 4) for k, v in features.items() if isinstance(v, float) and math.isfinite(v) and k not in details})
+
+        if quote.get("snapshot_fetched_at"):
+            details["snapshot_fetched_at"] = quote["snapshot_fetched_at"]
+        if quote.get("time"):
+            details["provider_quote_time"] = str(quote["time"])
 
         result_obj = ScreenedSymbol(
             symbol=symbol,
@@ -677,7 +716,7 @@ class ScreenerPipeline:
             details=details,
         )
 
-        self._score_cache.put(cache_key, result_obj)
+        self._score_cache.put(cache_key, replace(result_obj, details=result_obj.details.copy()))
         return result_obj
 
 
@@ -703,32 +742,49 @@ class ScreenerService:
         self._pipeline = ScreenerPipeline()
         self._session = session
         self._history_limit = history_limit
+        self._history_namespace = object()
 
-    async def _fetch_real_history(self, symbol: str) -> list[dict[str, Any]]:
+    async def _fetch_real_history(self, symbol: str, ins_id: str | None = None) -> list[dict[str, Any]]:
         """Fetch real daily history + real/legal from PostgreSQL."""
         if self._session is None:
             return []
 
         from core.database import text
 
-        # Fetch daily OHLCV from daily_history (via symbols FK)
-        daily_q = text("""
-            SELECT s.symbol, dh.trade_date as date, dh.price_first, dh.price_close,
-                   dh.price_max, dh.price_min, dh.price_last,
+        # Fetch daily OHLCV using the trade date, not the legacy view's fetch date.
+        daily_identity = "dh.ins_id = :ins_id" if ins_id else "dh.symbol = :sym"
+        params = {"ins_id": ins_id, "lim": self._history_limit} if ins_id else {"sym": symbol, "lim": self._history_limit}
+        daily_q = text(f"""
+            SELECT dh.symbol, jalali_to_gregorian(dh.date) AS date,
+                   dh.price_first, dh.price_close, dh.price_max, dh.price_min, dh.price_last,
                    dh.trade_volume, dh.trade_value, dh.trade_count
-            FROM daily_history dh
-            JOIN symbols s ON s.id = dh.symbol_id
-            WHERE s.symbol = :sym
-            ORDER BY dh.trade_date DESC
+            FROM brsapi_historical_daily dh
+            WHERE {daily_identity} AND jalali_to_gregorian(dh.date) IS NOT NULL
+            ORDER BY jalali_to_gregorian(dh.date) DESC
             LIMIT :lim
         """)
-        result = await self._session.execute(daily_q, {"sym": symbol, "lim": self._history_limit})
+        result = await self._session.execute(daily_q, params)
         daily_rows = [dict(row._mapping) for row in result.fetchall()]
 
         if not daily_rows:
             return []
 
-        # Fetch real/legal breakdown from daily_real_legal
+        if ins_id:
+            # Use the same stable exchange identity for the real/legal leg;
+            # a same-name or reused ticker must not contribute another book.
+            rl_q = text("""
+                SELECT symbol, jalali_to_gregorian(date) AS date,
+                       buy_real_volume, sell_real_volume, buy_real_count, sell_real_count,
+                       buy_legal_volume, sell_legal_volume, buy_legal_count, sell_legal_count
+                FROM brsapi_historical_real_legal
+                WHERE ins_id = :ins_id AND jalali_to_gregorian(date) IS NOT NULL
+                ORDER BY jalali_to_gregorian(date) DESC
+                LIMIT :lim
+            """)
+            rl_result = await self._session.execute(rl_q, params)
+            return build_real_history_from_rows(daily_rows, [dict(row._mapping) for row in rl_result.fetchall()])
+
+        # Legacy fallback for snapshots whose provider identifier is absent.
         rl_q = text("""
             SELECT s.symbol, drl.trade_date as date,
                    drl.real_buy_volume as buy_real_volume,
@@ -761,14 +817,21 @@ class ScreenerService:
         """Build quote + fetch real history for a snapshot row."""
         sym = snap.get("symbol", "")
 
-        cached = self._prebuilt_cache.get(sym)
-        if cached is not None:
-            return cached
-
-        quote = build_real_quote_from_snapshot(snap.get("_snapshot", snap))
-        history = await self._fetch_real_history(sym)
-        self._prebuilt_cache.put(sym, (quote, history))
+        raw = snap.get("_snapshot") or snap
+        quote = build_real_quote_from_snapshot(raw)
+        ins_id = str(raw["ins_id"]) if raw.get("ins_id") else None
+        if quote["price_close"] <= 0:
+            return quote, []
+        cache_key = self._history_cache_key(sym, ins_id)
+        history = self._prebuilt_cache.get(cache_key)
+        if history is None:
+            history = await self._fetch_real_history(sym, ins_id) if ins_id else await self._fetch_real_history(sym)
+            self._prebuilt_cache.put(cache_key, history)
         return quote, history
+
+    def _history_cache_key(self, symbol: str, ins_id: str | None = None) -> tuple[Any, int, str, str | None]:
+        # A session/scope's data must not be reused across independent sources.
+        return (self._history_namespace, self._history_limit, symbol, ins_id)
 
     async def _fetch_fundamental_data(self, symbols: list[str]) -> dict[str, dict[str, Any]]:
         """Fetch Codal fundamental data for a list of symbols."""
@@ -791,11 +854,11 @@ class ScreenerService:
 
         return {
             row[0]: {
-                "pe_ratio": safe_row_float(row, idx=1),
-                "roe": safe_row_float(row, idx=2),
-                "debt_to_equity": safe_row_float(row, idx=3),
-                "net_margin": safe_row_float(row, idx=4),
-                "eps": safe_row_float(row, idx=5),
+                "pe_ratio": _parse_numeric(row[1]),
+                "roe": _parse_numeric(row[2]),
+                "debt_to_equity": _parse_numeric(row[3]),
+                "net_margin": _parse_numeric(row[4]),
+                "eps": _parse_numeric(row[5]),
             }
             for row in result.fetchall()
         }
@@ -806,6 +869,8 @@ class ScreenerService:
         fundamental_data: dict[str, dict[str, Any]],
         max_debt_to_equity: float = 5.0,
         min_roe: float = 0.0,
+        *,
+        strict_missing: bool = False,
     ) -> list[dict[str, Any]]:
         """Filter instruments based on fundamental criteria.
 
@@ -818,21 +883,24 @@ class ScreenerService:
             sym = instr.get("symbol", "")
             fund = fundamental_data.get(sym)
 
-            if fund is None:
+            if fund is None and not strict_missing:
                 # No fundamental data available — keep (don't filter out unknowns)
                 filtered.append(instr)
                 continue
 
             # Filter: Debt-to-Equity too high
-            dte = fund.get("debt_to_equity")
-            if dte is not None and dte > max_debt_to_equity:
-                logger.debug("Filtered %s: D/E=%.1f > %.1f", sym, dte, max_debt_to_equity)
+            fund = fund or {}
+            dte = _parse_numeric(fund.get("debt_to_equity"))
+            dte_enabled = not strict_missing or max_debt_to_equity != 5.0
+            if dte_enabled and ((dte is None and strict_missing) or (dte is not None and dte > max_debt_to_equity)):
+                logger.debug("Filtered %s: D/E=%s does not meet maximum %s", sym, dte, max_debt_to_equity)
                 continue
 
             # Filter: ROE negative
-            roe = fund.get("roe")
-            if roe is not None and roe < min_roe:
-                logger.debug("Filtered %s: ROE=%.1f%% < %.1f%%", sym, roe, min_roe)
+            roe = _parse_numeric(fund.get("roe"))
+            roe_enabled = not strict_missing or min_roe != 0.0
+            if roe_enabled and ((roe is None and strict_missing) or (roe is not None and roe < min_roe)):
+                logger.debug("Filtered %s: ROE=%s does not meet minimum %s", sym, roe, min_roe)
                 continue
 
             filtered.append(instr)
@@ -860,16 +928,16 @@ class ScreenerService:
 
         # Phase 0: Apply fundamental filter if thresholds are meaningful
         # Only run if the user explicitly set non-default thresholds
-        if max_debt_to_equity < 5.0 or min_roe > 0.0:
+        if max_debt_to_equity != 5.0 or min_roe != 0.0:
             all_syms = [i.get("symbol", "") for i in instruments if i.get("symbol")]
             fundamental_data = await self._fetch_fundamental_data(all_syms)
-            if fundamental_data:
-                instruments = self._apply_fundamental_filter(
-                    instruments,
-                    fundamental_data,
-                    max_debt_to_equity=max_debt_to_equity,
-                    min_roe=min_roe,
-                )
+            instruments = self._apply_fundamental_filter(
+                instruments,
+                fundamental_data,
+                max_debt_to_equity=max_debt_to_equity,
+                min_roe=min_roe,
+                strict_missing=True,
+            )
 
         results: list[ScreenedSymbol] = []
         for instr in instruments:
@@ -881,6 +949,8 @@ class ScreenerService:
                 continue
 
             quote, history = await self._prebuild(w)
+            if _number(quote.get("price_close")) <= 0:
+                continue
 
             item = self._pipeline.run(
                 symbol=sym,
@@ -895,7 +965,7 @@ class ScreenerService:
             results.append(item)
 
         reverse = sort_order.lower() != "asc"
-        results.sort(key=lambda r: _get_sort_value(r, sort_by), reverse=reverse)
+        _sort_screened_symbols(results, watch_map, sort_by, reverse)
 
         total_before_pagination = len(results)
 
@@ -953,6 +1023,8 @@ class ScreenerService:
                 continue
 
             quote, history = await self._prebuild(w)
+            if _number(quote.get("price_close")) <= 0:
+                continue
 
             item = self._pipeline.run(
                 symbol=sym,
@@ -979,8 +1051,9 @@ class ScreenerService:
                     "price_max",
                     "shares_count",
                 ):
-                    if real_field in w and w[real_field] is not None:
-                        item.details[real_field] = float(w[real_field])
+                    number = _parse_numeric(w.get(real_field))
+                    if number is not None:
+                        item.details[real_field] = number
 
             if filters and not self._apply_filter(item, w, filters, filter_logic):
                 continue
@@ -988,16 +1061,17 @@ class ScreenerService:
             all_scored.append(item)
 
         reverse = sort_order.lower() != "asc"
-        all_scored.sort(key=lambda r: _get_sort_value(r, sort_by), reverse=reverse)
+        _sort_screened_symbols(all_scored, watch_map, sort_by, reverse)
 
         for i, r in enumerate(all_scored, 1):
             r.rank = i
 
         total_before_pagination = len(all_scored)
 
-        if page is not None and page_size is not None:
-            offset = (page - 1) * page_size
-            paginated = all_scored[offset : offset + page_size]
+        if page is not None:
+            size = page_size or limit
+            offset = (page - 1) * size
+            paginated = all_scored[offset : offset + size]
         else:
             paginated = all_scored[:limit]
 
@@ -1007,7 +1081,7 @@ class ScreenerService:
         stats["page"] = page or 1
         stats["page_size"] = page_size or limit
         stats["total_pages"] = (
-            (total_before_pagination + (page_size or limit) - 1) // (page_size or limit) if page_size else 1
+            (total_before_pagination + (page_size or limit) - 1) // (page_size or limit) if page is not None else 1
         )
 
         return paginated, stats
@@ -1078,10 +1152,16 @@ class ScreenerService:
         numeric_ops = {"gte", "lte", "gt", "lt", "eq", "neq", "between"}
 
         for f in filters:
+            if not isinstance(f, dict) or not isinstance(f.get("field"), str) or not isinstance(f.get("operator", "gte"), str):
+                results.append(False)
+                continue
             field = f.get("field", "")
             operator = f.get("operator", "gte")
             value = f.get("value")
             value_to = f.get("value_to")
+            if value is None or value == "" or value == []:
+                results.append(False)
+                continue
 
             item_val = _get_filter_value(item, watch, field)
             if item_val is None:
@@ -1137,8 +1217,7 @@ class ScreenerService:
                 elif operator == "lt":
                     results.append(item_num < val_num)
                 elif operator == "eq":
-                    tolerance = max(abs(val_num) * 0.01, 0.001)
-                    results.append(abs(item_num - val_num) < tolerance)
+                    results.append(item_num == val_num)
                 elif operator == "neq":
                     results.append(item_num != val_num)
                 else:
@@ -1166,13 +1245,14 @@ class ScreenerService:
         if not instr:
             return None
         w = next((mw for mw in market_watch if mw.get("symbol") == symbol), None)
-        if not w:
+        if not w or not _usable_snapshot(w):
             return None
 
-        quote = build_real_quote_from_snapshot(w)
+        raw = w.get("_snapshot") or w
+        quote = build_real_quote_from_snapshot(raw)
         # Try to get cached history if available
-        cached_entry = self._prebuilt_cache.get(symbol)
-        history = cached_entry[1] if cached_entry else []  # (quote, history) tuple
+        ins_id = str(raw["ins_id"]) if raw.get("ins_id") else None
+        history = self._prebuilt_cache.get(self._history_cache_key(symbol, ins_id)) or []
         return self._pipeline.run(
             symbol=symbol,
             name=instr.get("name", symbol),

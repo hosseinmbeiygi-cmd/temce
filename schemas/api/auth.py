@@ -60,6 +60,12 @@ class UpdateProfileRequest(BaseModel):
     full_name: str = Field(default="", max_length=100)
     phone: str = Field(default="", max_length=20)
     email: str | None = None
+    # AUTH-05: changing the email address is an account-persistence action — a
+    # stolen access token used to swap the email and then reset the password
+    # through it, bypassing MFA entirely. A password re-auth (plus a TOTP code
+    # for TOTP users) is now mandatory whenever the email actually changes.
+    current_password: str | None = Field(default=None, min_length=1)
+    mfa_code: str | None = Field(default=None, pattern=r"^\d{6,8}$")
 
 
 class MFASetupRequest(BaseModel):
@@ -110,10 +116,21 @@ class MFALoginRequest(BaseModel):
 
 
 class MFARecoveryRequest(BaseModel):
-    """Second step of a two-factor login using a one-time recovery code."""
+    """Second step of a two-factor login using a one-time recovery code.
+
+    AUTH-08: consumed by ``POST /auth/mfa/login`` (password flow). The smart
+    union with ``MFALoginRequest`` disambiguates naturally — authenticator
+    codes are numeric, recovery codes carry a dash.
+    """
 
     mfa_token: str = Field(..., min_length=8)
-    code: str = Field(..., min_length=8, max_length=32, pattern=r"^[A-Za-z0-9 -]+$")
+    recovery_code: str = Field(..., min_length=8, max_length=32, pattern=r"^[A-Za-z0-9 -]+$")
+
+
+class GoogleMFARecoveryRequest(BaseModel):
+    """The pending Google challenge supplies the MFA token via its HttpOnly cookie."""
+
+    recovery_code: str = Field(..., min_length=8, max_length=32, pattern=r"^[A-Za-z0-9 -]+$")
 
 
 class MFAEnrollStartRequest(BaseModel):

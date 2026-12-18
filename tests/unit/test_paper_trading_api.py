@@ -22,7 +22,8 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from apps.api.endpoints.paper_trading import _svc
+from apps.api.dependencies import get_current_user, get_db_session
+from apps.api.endpoints.paper_trading import _require_admin, _svc
 from apps.api.endpoints.paper_trading import router as paper_trading_router
 from core.typing import PaginatedResult, Result
 from services.paper_trading_service import PaperTradingService
@@ -33,6 +34,8 @@ pytestmark = pytest.mark.asyncio
 def make_app(svc: Any = None) -> FastAPI:
     app = FastAPI()
     app.include_router(paper_trading_router, prefix="/paper-trading")
+    app.dependency_overrides[get_current_user] = lambda: {"sub": "user-a", "roles": ["admin"]}
+    app.dependency_overrides[_require_admin] = lambda: {"sub": "user-a", "roles": ["admin"]}
     if svc is not None:
         app.dependency_overrides[_svc] = lambda: svc
     return app
@@ -58,6 +61,29 @@ async def _post(app: FastAPI, path: str, json: dict[str, Any] | None = None) -> 
 def _paginated(items: list[Any], total: int = 1, page: int = 1, page_size: int = 50) -> PaginatedResult:
     total_pages = max((total + page_size - 1) // page_size, 1)
     return PaginatedResult(items=items, total=total, page=page, page_size=page_size, total_pages=total_pages)
+
+
+async def test_paper_routes_require_authentication() -> None:
+    app = FastAPI()
+    app.include_router(paper_trading_router, prefix="/paper-trading")
+
+    response = await _get(app, "/paper-trading/trades")
+
+    assert response.status_code == 401
+
+
+async def test_auto_close_requires_admin_role() -> None:
+    app = FastAPI()
+    app.include_router(paper_trading_router, prefix="/paper-trading")
+    app.dependency_overrides[get_current_user] = lambda: {"sub": "user-a", "roles": ["user"]}
+
+    async def reject_unexpected_db_session():
+        raise AssertionError("unauthorized operations must not resolve a DB session")
+
+    app.dependency_overrides[get_db_session] = reject_unexpected_db_session
+    response = await _post(app, "/paper-trading/auto-close")
+
+    assert response.status_code == 403
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -105,7 +131,7 @@ class TestEquity:
     async def test_passes_limit(self, svc: AsyncMock) -> None:
         svc.get_equity_history = AsyncMock(return_value=[])
         await _get(make_app(svc), "/paper-trading/equity?limit=30")
-        svc.get_equity_history.assert_awaited_once_with(limit=30)
+        svc.get_equity_history.assert_awaited_once_with(limit=30, user_id="user-a")
 
     async def test_limit_validation(self, svc: AsyncMock) -> None:
         assert (await _get(make_app(svc), "/paper-trading/equity?limit=0")).status_code == 422
@@ -136,10 +162,9 @@ class TestListTrades:
     async def test_query_params_passed(self, svc: AsyncMock) -> None:
         svc.list_trades = AsyncMock(return_value=Result.ok(_paginated([])))
         await _get(make_app(svc), "/paper-trading/trades?status=open&symbol=خودرو&page=2&page_size=10")
-        # ``user_id`` scopes the ledger to the caller; this harness sends no
-        # credentials, so the optional user resolves to None.
+        # ``user_id`` scopes the ledger to the authenticated caller.
         svc.list_trades.assert_awaited_once_with(
-            status="open", symbol="خودرو", page=2, page_size=10, user_id=None
+            status="open", symbol="خودرو", page=2, page_size=10, user_id="user-a"
         )
 
     async def test_failure_result(self, svc: AsyncMock) -> None:
@@ -176,7 +201,7 @@ class TestOpenTrade:
         assert data["data"]["trade_id"] == "t1"
         svc.open_trade.assert_awaited_once_with(
             snapshot_id="s1", quantity=100.0, capital_allocated=5_000_000.0,
-            entry_price=4500.0, entry_notes=None, user_id=None,
+            entry_price=4500.0, entry_notes=None, user_id="user-a",
         )
 
     async def test_without_entry_price(self, svc: AsyncMock) -> None:
@@ -189,7 +214,7 @@ class TestOpenTrade:
         assert resp.json()["success"] is True
         svc.open_trade.assert_awaited_once_with(
             snapshot_id="s2", quantity=10.0, capital_allocated=0.0,
-            entry_price=None, entry_notes=None, user_id=None,
+            entry_price=None, entry_notes=None, user_id="user-a",
         )
 
     async def test_failure_result(self, svc: AsyncMock) -> None:
@@ -227,7 +252,7 @@ class TestCloseTrade:
         assert data["data"]["pnl"] == 1500.0
         svc.close_trade.assert_awaited_once_with(
             trade_id="t1", exit_price=4800.0, exit_reason="target", exit_notes="هدف رسید",
-            user_id=None,
+            user_id="user-a",
         )
 
     async def test_default_body_uses_manual_reason(self, svc: AsyncMock) -> None:
@@ -236,7 +261,7 @@ class TestCloseTrade:
         assert resp.json()["success"] is True
         svc.close_trade.assert_awaited_once_with(
             trade_id="t1", exit_price=None, exit_reason="manual", exit_notes=None,
-            user_id=None,
+            user_id="user-a",
         )
 
     async def test_failure_result(self, svc: AsyncMock) -> None:
@@ -287,7 +312,7 @@ class TestSignals:
         svc.list_snapshots = AsyncMock(return_value=Result.ok(_paginated([])))
         await _get(make_app(svc), "/paper-trading/signals?symbol=شپنا&market=tse&direction=buy&page=3&page_size=25")
         svc.list_snapshots.assert_awaited_once_with(
-            page=3, page_size=25, symbol="شپنا", market="tse", direction="buy",
+            page=3, page_size=25, symbol="شپنا", market="tse", direction="buy", user_id="user-a",
         )
 
     async def test_exception_returns_empty_pagination(self, svc: AsyncMock) -> None:

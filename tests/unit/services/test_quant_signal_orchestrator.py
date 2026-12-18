@@ -6,6 +6,7 @@ that form the core of the quant signal pipeline.
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
 from typing import Any
 
@@ -147,6 +148,8 @@ class TestEnrichedSignal:
             calibration_level="high",
             confidence_factors={"historical_accuracy": 0.65},
             confidence_notes=["تاریخچه خوب"],
+            decision_verdict="release",
+            decision_grade="A",
             vote_strategy="weighted",
             vote_direction_scores={"buy": 0.8},
             source="voting_weighted",
@@ -163,6 +166,10 @@ class TestEnrichedSignal:
         assert d["ml_influence_pct"] == 15.0
         assert d["vote_strategy"] == "weighted"
         assert "confidence_factors" in d
+        assert d["confirmation_status"] == "pending"
+        assert d["is_actionable"] is False
+        assert d["decision_verdict"] == "pending_confirmation"
+        assert d["decision_grade"] == "PENDING"
         assert "confidence_notes" in d
         assert "vote_direction_scores" in d
         # Verify all expected keys are present (resilient to field additions)
@@ -226,9 +233,83 @@ class TestEnrichedSignal:
         assert sig.confidence_factors == {}
         assert sig.confidence_notes == []
         assert sig.vote_strategy == ""
+
+    def test_to_dict_marks_confirmed_halted_signal_as_execution_blocked(self):
+        sig = EnrichedSignal(
+            symbol="فولاد",
+            name="فولاد مبارکه",
+            market="stock",
+            direction="buy",
+            timeframe="5m",
+            entry_zone="100",
+            stop_loss="95",
+            targets="110",
+            risk_reward="1:2",
+            position_sizing="1%",
+            confirmation_condition="",
+            reason="test",
+            invalidation="",
+            trailing_stop="",
+            price=100.0,
+            change_pct=0.0,
+            rule_score=80.0,
+            ml_score=0.0,
+            boosted_score=80.0,
+            ml_influence_pct=0.0,
+            confidence=0.8,
+            calibration_level="high",
+            bar_confirmed=True,
+            bar_close_at="2026-12-06T09:15:00+03:30",
+            execution_status="halted",
+            decision_verdict="release",
+            decision_grade="A",
+        )
+
+        payload = sig.to_dict()
+
+        assert payload["is_actionable"] is False
+        assert payload["decision_verdict"] == "execution_blocked"
+        assert payload["decision_grade"] == "BLOCKED"
         assert sig.vote_direction_scores == {}
         assert sig.source == ""
         assert sig.created_at == ""
+
+    def test_to_dict_blocks_confirmed_non_release_decision(self):
+        sig = EnrichedSignal(
+            symbol="فولاد",
+            name="فولاد مبارکه",
+            market="stock",
+            direction="buy",
+            timeframe="5m",
+            entry_zone="100",
+            stop_loss="95",
+            targets="110",
+            risk_reward="1:2",
+            position_sizing="1%",
+            confirmation_condition="",
+            reason="test",
+            invalidation="",
+            trailing_stop="",
+            price=100.0,
+            change_pct=0.0,
+            rule_score=80.0,
+            ml_score=0.0,
+            boosted_score=80.0,
+            ml_influence_pct=0.0,
+            confidence=0.8,
+            calibration_level="high",
+            bar_confirmed=True,
+            bar_close_at="2026-12-06T09:15:00+03:30",
+            execution_status="tradable",
+            decision_verdict="reject",
+            decision_grade="REJECT",
+        )
+
+        payload = sig.to_dict()
+
+        assert payload["is_actionable"] is False
+        assert payload["decision_verdict"] == "decision_blocked"
+        assert payload["decision_grade"] == "BLOCKED"
 
     def test_sell_signal_to_dict(self):
         sig = EnrichedSignal(
@@ -750,6 +831,15 @@ class TestBasicEnrich:
         assert ms.confidence == original_conf
         assert ms.score == original_score
         assert ms.direction == "buy"
+
+
+class TestSignalPersistenceLineage:
+    def test_pending_persistence_uses_producer_timestamp(self):
+        source = inspect.getsource(QuantSignalOrchestrator._persist_pending_signals)
+
+        assert "sig.created_at" in source
+        assert "if generated_at is None" in source
+        assert '"generated_at": generated_at' in source
 
 
 # ── Helper Validation Tests ──────────────────────────────────────────────────

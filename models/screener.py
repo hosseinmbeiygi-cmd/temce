@@ -29,6 +29,7 @@ class ScreenerProfile(TimestampMixin, Base):
 
     # ── PK ──
     symbol: Mapped[str] = mapped_column(String(20), primary_key=True, index=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
 
     # ── بخش اول: اطلاعات پایه (ستون‌های ۱-۵) ──
     industry: Mapped[str | None] = mapped_column(String(100))
@@ -116,6 +117,7 @@ class ScreenerSnapshot(TimestampMixin, Base):
     __tablename__ = "screener_snapshots"
     # ── PK (composite — PostgreSQL creates a unique B-tree index automatically) ──
     symbol: Mapped[str] = mapped_column(String(20), primary_key=True, index=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     timestamp: Mapped[datetime] = mapped_column(DateTime, primary_key=True, index=True)
 
     # ── OHLC ──
@@ -165,6 +167,7 @@ class ScreenerSignal(TimestampMixin, Base):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     symbol: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     generated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)
 
     # ── قیمت‌ها ──

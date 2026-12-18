@@ -23,7 +23,7 @@ import json
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Path
+from fastapi import APIRouter, Depends, HTTPException, Path
 
 from api.routers.precompute_router import (
     _is_stale as _api_is_stale,
@@ -38,6 +38,7 @@ from api.routers.precompute_router import (
     start_precompute as start_precompute_canonical,
 )
 from api.ws_manager import get_armor_ws_manager
+from apps.api.dependencies import require_roles
 from contracts.schemas import GroupProgress, JobStatus, PrecomputeStatusResponse, SymbolComputationResult, SymbolGroup
 from core.cache import get_cache
 from core.logging import get_logger
@@ -64,7 +65,11 @@ def _empty_groups() -> dict[SymbolGroup, GroupProgress]:
     }
 
 
-@router.post("/start", summary="شروع پیش‌محاسبه زرهی (کل بازار)")
+@router.post(
+    "/start",
+    summary="شروع پیش‌محاسبه زرهی (کل بازار)",
+    dependencies=[Depends(require_roles("admin"))],
+)
 async def start_precompute() -> ApiResponse[dict[str, Any]]:
     """Delegate to the canonical implementation in api/routers/precompute_router.py
     (Single Source of Truth).  The canonical handler owns the start debounce,

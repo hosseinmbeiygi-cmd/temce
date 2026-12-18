@@ -12,9 +12,10 @@ COPY instrumentation.ts instrumentation-client.ts capacitor.config.ts ./
 COPY src/ ./src/
 COPY public/ ./public/
 
-# Pre-create the dirs compose mounts anonymous volumes on, owned by the dev
-# user, so `next dev` can write .next without root.
-RUN mkdir -p /app/.next && chown -R node:node /app
+# Pre-create the directory compose mounts anonymously, owned by the dev user.
+# Source files and node_modules are read-only at runtime; recursively chowning
+# all of /app makes every rebuild needlessly slow on Windows/WSL filesystems.
+RUN mkdir -p /app/.next && chown -R node:node /app/.next
 USER node
 
 EXPOSE 3000

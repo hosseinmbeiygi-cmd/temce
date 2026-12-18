@@ -14,6 +14,20 @@ class JobRegistry:
 
     def register(self, job_class: type[BaseJob]) -> None:
         name = job_class.__name__
+        previous = self._jobs.get(name)
+        if previous is not None and previous is not job_class:
+            # Jobs are keyed by class name, so a second class with the same name
+            # silently replaces the first one. That is how a no-op stub could
+            # shadow a real job and make the platform look healthy while it
+            # produced nothing. Loud on purpose.
+            logger.error(
+                "Job name collision: %s — replacing %s.%s with %s.%s",
+                name,
+                previous.__module__,
+                previous.__qualname__,
+                job_class.__module__,
+                job_class.__qualname__,
+            )
         self._jobs[name] = job_class
         logger.info("Registered job: %s", name)
 

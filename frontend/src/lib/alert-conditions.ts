@@ -17,7 +17,7 @@ export type AlertCondition = Record<string, unknown>;
 
 export type ConditionResult =
   | { ok: true; condition: AlertCondition }
-  | { ok: false; error: "THRESHOLD_REQUIRED" | "RSI_RANGE" };
+  | { ok: false; error: "THRESHOLD_REQUIRED" | "THRESHOLD_POSITIVE" | "RSI_RANGE" };
 
 export interface ThresholdMeta {
   /** Field label shown above the input. */
@@ -28,6 +28,9 @@ export interface ThresholdMeta {
   hide?: boolean;
   /** Input placeholder. */
   placeholder: string;
+  /** Native numeric-input bounds mirroring server-side validation. */
+  min?: string;
+  max?: string;
 }
 
 export const THRESHOLD_META: Record<string, ThresholdMeta> = {
@@ -35,26 +38,33 @@ export const THRESHOLD_META: Record<string, ThresholdMeta> = {
     label: "آستانهٔ قیمت",
     hint: "واحد: ریال — آخرین قیمت معاملهٔ TSETMC (خام/تعدیل‌نشده). مثال: ۵۰۰۰۰ ریال = ۵٬۰۰۰ تومان",
     placeholder: "مثلاً ۵۰۰۰۰ (ریال)",
+    min: "0.000001",
   },
   price_below: {
     label: "آستانهٔ قیمت",
     hint: "واحد: ریال — آخرین قیمت معاملهٔ TSETMC (خام/تعدیل‌نشده). مثال: ۵۰۰۰۰ ریال = ۵٬۰۰۰ تومان",
     placeholder: "مثلاً ۵۰۰۰۰ (ریال)",
+    min: "0.000001",
   },
   volume_above: {
     label: "آستانهٔ حجم",
     hint: "واحد: سهم — حجم تجمعی معاملات امروز",
     placeholder: "مثلاً ۱۰۰۰۰۰۰۰ (سهم)",
+    min: "1",
   },
   rsi_oversold: {
     label: "آستانهٔ RSI اشباع فروش",
     hint: "عددی بین ۰ تا ۱۰۰؛ خالی بگذارید تا پیش‌فرض ۳۰ استفاده شود",
     placeholder: "پیش‌فرض ۳۰ — مثلاً ۲۵",
+    min: "0",
+    max: "100",
   },
   rsi_overbought: {
     label: "آستانهٔ RSI اشباع خرید",
     hint: "عددی بین ۰ تا ۱۰۰؛ خالی بگذارید تا پیش‌فرض ۷۰ استفاده شود",
     placeholder: "پیش‌فرض ۷۰ — مثلاً ۷۵",
+    min: "0",
+    max: "100",
   },
   cross_above_sma: {
     label: "عبور از میانگین به بالا",
@@ -92,12 +102,12 @@ export function buildAlertCondition(alertType: string, thresholdInput: string): 
     condition.operator = "lte";
     // The user's threshold is honoured; the historical fixed 30 becomes the default.
     condition.threshold = finite ? parsed : 30;
-    if (finite && (parsed <= 0 || parsed >= 100)) return { ok: false, error: "RSI_RANGE" };
+    if (finite && (parsed < 0 || parsed > 100)) return { ok: false, error: "RSI_RANGE" };
   } else if (alertType.includes("overbought")) {
     condition.field = "rsi";
     condition.operator = "gte";
     condition.threshold = finite ? parsed : 70;
-    if (finite && (parsed <= 0 || parsed >= 100)) return { ok: false, error: "RSI_RANGE" };
+    if (finite && (parsed < 0 || parsed > 100)) return { ok: false, error: "RSI_RANGE" };
   } else if (alertType === "cross_above_sma") {
     condition.field = "sma_cross_above";
     condition.operator = "eq";
@@ -111,6 +121,10 @@ export function buildAlertCondition(alertType: string, thresholdInput: string): 
     if (!finite) return { ok: false, error: "THRESHOLD_REQUIRED" };
   } else if (!finite) {
     return { ok: false, error: "THRESHOLD_REQUIRED" };
+  }
+
+  if ((condition.field === "price" || condition.field === "volume") && finite && parsed <= 0) {
+    return { ok: false, error: "THRESHOLD_POSITIVE" };
   }
 
   // Anti-spam: don't re-trigger the same alert within 30 minutes (kept in sync with

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Depends
@@ -33,7 +32,6 @@ async def market_dashboard(
     results: dict[str, Any] = {}
     errors: dict[str, str] = {}
 
-    # Run all fetches concurrently
     async def _fetch(name: str, coro):
         try:
             value = await coro
@@ -49,16 +47,15 @@ async def market_dashboard(
             errors[name] = value.error or "source failed"
         results[name] = value
 
-    await asyncio.gather(
-        _fetch("overview", market_service.get_overview()),
-        _fetch("indices", _unwrap_indices(market_service)),
-        _fetch("screener", _fetch_screener_data(brsapi)),
-        _fetch("commodities", brsapi.get_commodity_prices()),
-        _fetch("crypto", brsapi.get_crypto_prices()),
-        _fetch("gainers", market_service.get_top_gainers(20)),
-        _fetch("losers", market_service.get_top_losers(20)),
-        _fetch("active", market_service.get_most_active(20)),
-    )
+    # Both services use the same request-scoped AsyncSession.
+    await _fetch("overview", market_service.get_overview())
+    await _fetch("indices", _unwrap_indices(market_service))
+    await _fetch("screener", _fetch_screener_data(brsapi))
+    await _fetch("commodities", brsapi.get_commodity_prices(latest_only=True))
+    await _fetch("crypto", brsapi.get_crypto_prices())
+    await _fetch("gainers", market_service.get_top_gainers(20))
+    await _fetch("losers", market_service.get_top_losers(20))
+    await _fetch("active", market_service.get_most_active(20))
 
     payload = dict(results)
     if errors:

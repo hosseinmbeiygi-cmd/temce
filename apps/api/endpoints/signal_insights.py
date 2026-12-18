@@ -15,15 +15,43 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Path, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
 
+from apps.api.dependencies import get_db_session, get_tenant_context, require_capability, require_quota, require_roles
 from apps.api.error_handlers import safe_error_detail, safe_error_message
+from core.config import settings
 from core.logging import get_logger
 from core.time import utc_now_naive
+from jobs.cancellation import request_cancel
+from jobs.queue_publisher import get_job_queue_publisher
+from models.job_run import JobRunModel
+from product_platform.entitlements.catalog import Capability
+from product_platform.tenancy.context import TenantContext
 from schemas.common.responses import ApiResponse
 
 logger = get_logger(__name__)
 router = APIRouter()
+
+
+async def _enqueue_signal_insight_job(
+    job_name: str,
+    params: dict[str, Any],
+    context: TenantContext,
+) -> dict[str, Any]:
+    """Queue a heavy signal-insights operation and return its poll identity."""
+    publisher = get_job_queue_publisher()
+    job_id = await publisher.publish(
+        job_name,
+        params={**params, "_owner_id": context.subject_id, "_tenant_id": context.tenant_id},
+    )
+    if not job_id:
+        raise HTTPException(status_code=503, detail="Background worker queue unavailable")
+    return {
+        "status": "queued",
+        "job_id": job_id,
+        "poll_path": f"/api/v1/signal-insights/jobs/{job_id}",
+        "cancel_path": f"/api/v1/signal-insights/jobs/{job_id}/cancel",
+    }
 
 
 @router.get("/accuracy", summary="Signal accuracy by market",
@@ -85,165 +113,138 @@ async def get_symbol_accuracy(
         return ApiResponse(success=False, data=None, error={"message": safe_error_message(e)})
 
 
-@router.post("/backtest", summary="Backtest signals",
-             description="Run backtest on generated signals against historical price data")
+@router.post(
+    "/backtest",
+    summary="Backtest signals",
+    description="Run backtest on generated signals against historical price data",
+    dependencies=[
+        Depends(require_capability(Capability.BACKTEST_BASIC)),
+        Depends(require_quota(Capability.BACKTEST_BASIC)),
+    ],
+)
 async def backtest_signals(
     market: str = Query("all", description="Market filter: stock / gold / etc."),
     source: str = Query("all", description="Source filter: rule_based / ml_ensemble / etc."),
     days_forward: int = Query(30, ge=5, le=90),
     limit: int = Query(100, ge=1, le=500),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
     try:
-        from services.multi_market_signal_engine import MultiMarketSignalEngine
-        from services.signal_backtest_engine import SignalBacktestEngine
+        params = {
+            "market": market,
+            "source": source,
+            "days_forward": days_forward,
+            "limit": limit,
+        }
+        # Private-first keeps the existing local workflow.  Once commercial
+        # mode is enabled, heavy work is never run inside the API process.
+        if not settings.private_mode:
+            data = await _enqueue_signal_insight_job("SignalInsightsBacktestJob", params, context)
+            return ApiResponse(success=True, data=data)
 
-        # Generate signals first
-        engine = MultiMarketSignalEngine()
-        signals, _ = await engine.generate_all(
-            market_filter=market,
-            signal_filter="all",
-            limit=limit,
-        )
+        from services.signal_insights_execution import run_signal_backtest
 
-        if not signals:
-            return ApiResponse(
-                success=True,
-                data={
-                    "total_signals": 0,
-                    "note": "No signals generated to backtest",
-                    "filters": {"market": market, "days_forward": days_forward},
-                },
-            )
-
-        # Backtest
-        backtester = SignalBacktestEngine()
-        result = await backtester.backtest_signals(
-            signals=[s.to_dict() for s in signals],
-            days_forward=days_forward,
-            market=None if market == "all" else market,
-            source=None if source == "all" else source,
-        )
-
-        if not result.success or result.value is None:
-            return ApiResponse(success=False, data=None, error={"message": safe_error_detail(result.error, default_message="Backtest failed")})
-
-        return ApiResponse(
-            success=True,
-            data={
-                **result.value.to_dict(),
-                "signals_tested": len(signals),
-                "filters": {"market": market, "source": source, "days_forward": days_forward},
-                "generated_at": utc_now_naive().isoformat(),
-            },
-        )
+        data = await run_signal_backtest(params)
+        return ApiResponse(success=True, data=data)
     except Exception as e:
         logger.exception("Backtest endpoint failed")
         return ApiResponse(success=False, data=None, error={"message": safe_error_message(e)})
 
 
-@router.get("/walk-forward", summary="Walk-forward validation",
-            description="Run walk-forward validation for ML models on a market")
+@router.get(
+    "/walk-forward",
+    summary="Walk-forward validation",
+    description="Run walk-forward validation for ML models on a market",
+    dependencies=[
+        Depends(require_capability(Capability.BACKTEST_BASIC)),
+        Depends(require_quota(Capability.BACKTEST_BASIC)),
+    ],
+)
 async def get_walk_forward(
     market: str = Query("stock", description="Market to validate"),
     model_name: str = Query("xgboost", description="ML model name"),
     num_windows: int = Query(5, ge=2, le=20),
+    context: TenantContext = Depends(get_tenant_context),
 ) -> ApiResponse[dict[str, Any]]:
     try:
-        from sqlalchemy import text
+        params = {"market": market, "model_name": model_name, "num_windows": num_windows}
+        if not settings.private_mode:
+            data = await _enqueue_signal_insight_job("SignalInsightsWalkForwardJob", params, context)
+            return ApiResponse(success=True, data=data)
 
-        from core.database import async_session_factory
-        from services.signal_feature_pipeline import SignalFeaturePipeline
-        from services.walk_forward_validator import WalkForwardValidator
+        from services.signal_insights_execution import run_signal_walk_forward
 
-        if async_session_factory is None:
-            return ApiResponse(success=False, data=None, error={"message": "Database not available"})
-
-        async with async_session_factory() as session:
-            table_map = {
-                "stock": "brsapi_historical_daily",
-                "gold": "brsapi_gold_coin_history",
-                "currency": "brsapi_currency_history",
-                "crypto": "brsapi_gold_currency_pro_daily_history",
-            }
-            table = table_map.get(market, "brsapi_historical_daily")
-
-            # Get highest-volume symbol
-            r = await session.execute(text(f"""
-                SELECT symbol FROM {table}
-                WHERE price_close > 0 AND trade_volume > 0
-                GROUP BY symbol
-                ORDER BY SUM(trade_volume) DESC LIMIT 1
-            """))
-            row = r.fetchone()
-            if not row:
-                return ApiResponse(success=False, data=None, error={"message": "No data available"})
-
-            symbol = row[0]
-
-            # Fetch price history
-            r2 = await session.execute(text(f"""
-                SELECT price_close, trade_volume, price_max, price_min
-                FROM {table}
-                WHERE symbol = :symbol AND price_close > 0
-                ORDER BY date DESC LIMIT 500
-            """), {"symbol": symbol})
-            hist = r2.fetchall()
-
-            closes = [float(row[0]) for row in reversed(hist)]
-            volumes = [float(row[1] or 0) for row in reversed(hist)]
-            highs = [float(row[2] or 0) for row in reversed(hist)]
-            lows = [float(row[3] or 0) for row in reversed(hist)]
-
-            if len(closes) < 100:
-                return ApiResponse(success=False, data=None, error={"message": "Not enough historical data"})
-
-            pipeline = SignalFeaturePipeline()
-            all_features = []
-
-            # Create rolling features (each feature is built from a prefix of
-            # `closes`, so labels are derived internally from `closes` with the
-            # explicit (X_t, y_{t+1}) contract — see prepare_training_data).
-            for i in range(50, len(closes)):
-                price_data = {
-                    "closes": closes[:i],
-                    "volumes": volumes[:i],
-                    "highs": highs[:i],
-                    "lows": lows[:i],
-                    "values": [v * c for v, c in zip(volumes[:i], closes[:i], strict=False)],
-                    "last_price": closes[i - 1],
-                }
-                features = await pipeline.extract(
-                    symbol=symbol, market=market, price_data=price_data,
-                )
-                all_features.append(features)
-
-            if len(all_features) < 50:
-                return ApiResponse(success=False, data=None, error={"message": "Not enough feature samples"})
-
-            validator = WalkForwardValidator()
-            result = await validator.validate_model(
-                market=market,
-                model_name=model_name,
-                feature_sequence=all_features,
-                closes=closes,
-                num_windows=num_windows,
-            )
-
-            if not result.success or result.value is None:
-                return ApiResponse(success=False, data=None, error={"message": safe_error_detail(result.error, default_message="Validation failed")})
-
-            return ApiResponse(
-                success=True,
-                data={
-                    **result.value.to_dict(),
-                    "symbol": symbol,
-                    "generated_at": utc_now_naive().isoformat(),
-                },
-            )
+        return ApiResponse(success=True, data=await run_signal_walk_forward(params))
 
     except Exception as e:
         logger.exception("Walk-forward endpoint failed")
         return ApiResponse(success=False, data=None, error={"message": safe_error_message(e)})
+
+
+@router.get("/jobs/{job_id}", summary="Get signal-insights job status")
+async def get_signal_insights_job(
+    job_id: str = Path(..., min_length=1, max_length=50),
+    session: Any = Depends(get_db_session),
+    context: TenantContext = Depends(get_tenant_context),
+) -> ApiResponse[dict[str, Any]]:
+    from sqlalchemy import select
+
+    row = (
+        await session.execute(
+            select(JobRunModel).where(
+                JobRunModel.id == job_id,
+                JobRunModel.owner_id == context.subject_id,
+                JobRunModel.tenant_id == context.tenant_id,
+                JobRunModel.job_type.in_(("SignalInsightsBacktestJob", "SignalInsightsWalkForwardJob")),
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Signal-insights job not found")
+    import json
+
+    try:
+        result = json.loads(row.result or "{}")
+    except (TypeError, ValueError):
+        result = {}
+    return ApiResponse(
+        success=True,
+        data={
+            "job_id": row.id,
+            "job_type": row.job_type,
+            "status": row.status or "unknown",
+            "progress_pct": row.progress_pct,
+            "result": result,
+            "error": row.error_message,
+        },
+    )
+
+
+@router.post("/jobs/{job_id}/cancel", summary="Cancel signal-insights job")
+async def cancel_signal_insights_job(
+    job_id: str = Path(..., min_length=1, max_length=50),
+    session: Any = Depends(get_db_session),
+    context: TenantContext = Depends(get_tenant_context),
+) -> ApiResponse[dict[str, Any]]:
+    from sqlalchemy import select
+
+    row = (
+        await session.execute(
+            select(JobRunModel).where(
+                JobRunModel.id == job_id,
+                JobRunModel.owner_id == context.subject_id,
+                JobRunModel.tenant_id == context.tenant_id,
+                JobRunModel.job_type.in_(("SignalInsightsBacktestJob", "SignalInsightsWalkForwardJob")),
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Signal-insights job not found")
+    if row.status not in ("pending", "running"):
+        return ApiResponse(success=True, data={"job_id": job_id, "status": row.status, "cancelled": False})
+    if not await request_cancel(job_id):
+        raise HTTPException(status_code=503, detail="Cancellation store unavailable")
+    return ApiResponse(success=True, data={"job_id": job_id, "status": "cancellation_requested", "cancelled": True})
 
 
 @router.get("/ensemble", summary="Ensemble optimization",
@@ -321,8 +322,12 @@ async def get_confidence_scoring(
         return ApiResponse(success=False, data=None, error={"message": safe_error_message(e)})
 
 
-@router.post("/retrain", summary="Trigger model retrain",
-             description="Trigger auto-retrain for a market or all markets")
+@router.post(
+    "/retrain",
+    summary="Trigger model retrain",
+    description="Trigger auto-retrain for a market or all markets",
+    dependencies=[Depends(require_roles("admin"))],
+)
 async def trigger_retrain(
     market: str = Query("all", description="Market to retrain or 'all'"),
     force: bool = Query(False, description="Force retrain regardless of accuracy"),

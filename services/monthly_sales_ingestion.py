@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 import httpx
+from sqlalchemy import func
 
 from core.database import AsyncSession, CursorResult, Table, pg_insert, select
 from core.logging import get_logger
@@ -116,16 +117,14 @@ def _parse_workbook(content: bytes, period: tuple[int, int]) -> list[MonthlySale
             if not name or _PRODUCT_ROW_SKIP.search(name) or len(cells) < 2:
                 continue
             # سلول‌های عددی متوالی: [مبلغ فروش، تناژ/مقدار، نرخ فروش، ...]
-            nums: list[float] = []
-            for c in cells[1:6]:
-                v = _normalize_number(c)
-                if v is not None:
-                    nums.append(v)
-            if not nums:
+            # Preserve the column positions in the supported workbook layout.
+            # A blank/invalid cell is unknown, not a cue to shift the next metric.
+            sales_amount, sales_volume, unit_price = (
+                _normalize_number(cells[index]) if index < len(cells) else None
+                for index in (1, 2, 3)
+            )
+            if sales_amount is None and sales_volume is None and unit_price is None:
                 continue
-            sales_amount = nums[0] if nums else None
-            sales_volume = nums[1] if len(nums) > 1 else None
-            unit_price = nums[2] if len(nums) > 2 else None
             rows_out.append(
                 MonthlySalesRow(
                     product_name=name[:200],
@@ -165,23 +164,16 @@ class MonthlySalesIngestionService:
 
     # ── منبع اطلاعیه‌ها ──────────────────────────────────────────────────────
 
-    async def _fetch_pending_announcements(self, limit: int) -> list:
+    async def _fetch_pending_announcements(self, limit: int, *, symbol: str | None = None) -> list:
         """اطلاعیه‌های ماهانه با لینک اکسل که هنوز import نشده‌اند."""
         m = self._model()
+        query = select(m.id, m.symbol, m.title, m.link_excel, m.link).where(
+            self._title_filter(), self._excel_link_filter(),
+        )
+        if symbol is not None:
+            query = query.where(func.upper(m.symbol) == symbol)
         rows = (
-            await self.session.execute(
-                select(
-                    m.id,
-                    m.symbol,
-                    m.title,
-                    m.link_excel,
-                    m.link,
-                )
-                .where(self._title_filter())
-                .where(self._excel_link_filter())
-                .order_by(m.date_publish.desc())
-                .limit(limit)
-            )
+            await self.session.execute(query.order_by(m.date_publish.desc(), m.id.desc()).limit(limit))
         ).fetchall()
         return list(rows)
 
@@ -209,8 +201,12 @@ class MonthlySalesIngestionService:
 
     async def run(self, *, limit: int = 100, symbol: str | None = None) -> MonthlySalesSummary:
         summary = MonthlySalesSummary()
+        if symbol is not None:
+            symbol = symbol.strip().upper()
+            if not symbol:
+                return summary
         try:
-            rows = await self._fetch_pending_announcements(limit)
+            rows = await self._fetch_pending_announcements(limit, symbol=symbol)
         except Exception as exc:
             logger.error("monthly-sales fetch announcements failed: %s", exc)
             summary.errors += 1
@@ -219,7 +215,7 @@ class MonthlySalesIngestionService:
         client = await self._get_client()
         for row in rows:
             ann_id, ann_symbol, title, link_excel, link = row
-            if symbol and ann_symbol and ann_symbol.upper() != symbol.upper():
+            if symbol is not None and (not ann_symbol or ann_symbol.upper() != symbol):
                 summary.skipped += 1
                 continue
             period = _extract_period(title or "")
@@ -258,7 +254,7 @@ class MonthlySalesIngestionService:
 
         await self.session.flush()
         # رکوردهای تاریخی فروش (ATH) — بعد از همه upsertها
-        summary.all_time_highs = await self._mark_all_time_highs()
+        summary.all_time_highs = await self._mark_all_time_highs(symbol=symbol)
         await self.session.flush()
         return summary
 
@@ -335,12 +331,14 @@ class MonthlySalesIngestionService:
                 .values(sales_mom_pct=mom_pct, sales_yoy_pct=yoy_pct)
             )
 
-    async def _mark_all_time_highs(self) -> int:
+    async def _mark_all_time_highs(self, *, symbol: str | None = None) -> int:
         """رکوردهای تاریخی: مبلغ فروش بالاتر از همه ماه‌های قبلی همان محصول."""
         from core.database import text as sa_text
+
+        symbol_clause = " AND upper(symbol) = :symbol" if symbol is not None else ""
         res = await self.session.execute(
             sa_text(
-                """
+                f"""
                 WITH ranked AS (
                     SELECT id,
                            sales_amount,
@@ -350,14 +348,14 @@ class MonthlySalesIngestionService:
                                         jalali_year DESC, jalali_month DESC
                            ) AS rnk
                     FROM stock_monthly_sales_production
-                    WHERE sales_amount IS NOT NULL
+                    WHERE sales_amount IS NOT NULL{symbol_clause}
                 )
                 UPDATE stock_monthly_sales_production m
                 SET is_all_time_high = (ranked.rnk = 1)
                 FROM ranked
                 WHERE ranked.id = m.id AND m.is_all_time_high IS DISTINCT FROM (ranked.rnk = 1)
                 """
-            )
+            ).bindparams(**({"symbol": symbol} if symbol is not None else {}))
         )
         return cast(CursorResult[Any], res).rowcount or 0
 

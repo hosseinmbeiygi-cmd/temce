@@ -1,24 +1,33 @@
 import contextlib
 import json
 import os
+import sys
 import time
+from pathlib import Path
 
 import requests
 from dotenv import load_dotenv
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
+# Direct script execution from the archive subdirectory still finds the package.
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from brsapi.legacy_guard import (
+    LegacyProviderDisabled,
+    LegacyRequestBudgetExhausted,
+    guarded_call,
+    require_live_enabled,
+)
 from core.time import now_utc
 
 load_dotenv()
 
 # کلید API
-API_KEY = os.environ.get("BRSAPI_API_KEY", "")
 BASE_URL = "https://Api.BrsApi.ir/Codal/Announcement.php"
 
 # پوشه خروجی
 OUTPUT_DIR = "codal_data"
-os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 FINAL_OUTPUT_FILE = os.path.join(OUTPUT_DIR, "all_codal_data.json")
 PROGRESS_FILE = os.path.join(OUTPUT_DIR, "progress.json")
@@ -78,15 +87,7 @@ def log_error(symbol, error_message):
 def create_session():
     """ایجاد نشست با تنظیمات Retry و Timeout"""
     session = requests.Session()
-    retries = Retry(
-        total=5,
-        backoff_factor=3,  # 3, 6, 12, 24, 48 ثانیه
-        status_forcelist=[500, 502, 503, 504],
-        allowed_methods=["GET"]
-    )
-    adapter = HTTPAdapter(max_retries=retries)
-    session.mount('http://', adapter)
-    session.mount('https://', adapter)
+    # Each retry must go through guarded_call; the Session has no transport retries.
     session.headers.update({
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
     })
@@ -97,7 +98,7 @@ def fetch_announcements(symbol, page=1, max_retries=5):
     دریافت اطلاعیه‌های یک نماد با تلاش مجدد و backoff
     """
     params = {
-        "key": API_KEY,
+        "key": require_live_enabled().api_key,
         "l18": symbol,
         "audited": "false",      # ابتدا بدون audited برای کاهش بار
         "unaudited": "false",
@@ -106,12 +107,12 @@ def fetch_announcements(symbol, page=1, max_retries=5):
         "page": page
     }
 
-    session = create_session()
     last_error = None
 
     for attempt in range(max_retries):
         try:
-            response = session.get(BASE_URL, params=params, timeout=(10, 60))  # 10s اتصال، 60s خواندن
+            with create_session() as session:
+                response = guarded_call(session.get, BASE_URL, params=params, timeout=(10, 60), allow_redirects=False)
             if response.status_code == 200:
                 data = response.json()
                 if "count_announcement" in data:
@@ -119,24 +120,24 @@ def fetch_announcements(symbol, page=1, max_retries=5):
                 else:
                     print(f"⚠️ پاسخ غیرمنتظره برای {symbol} (صفحه {page})")
                     return None
-            elif response.status_code == 429:  # Too Many Requests
-                wait = 30 * (attempt + 1)
-                print(f"⏳ محدودیت درخواست، {wait} ثانیه صبر...")
-                time.sleep(wait)
+            elif response.status_code in (401, 402, 403, 429) or 300 <= response.status_code < 400:
+                raise LegacyProviderDisabled(f"BrsApi request stopped at HTTP {response.status_code}")
             else:
                 print(f"❌ خطا در دریافت {symbol} (صفحه {page}): کد {response.status_code}")
                 time.sleep(3 * (attempt + 1))
+        except (LegacyProviderDisabled, LegacyRequestBudgetExhausted):
+            raise
         except (requests.exceptions.ConnectionError,
                 requests.exceptions.Timeout,
                 requests.exceptions.SSLError) as e:
-            last_error = e
+            last_error = type(e).__name__
             wait = 5 * (2 ** attempt)  # 5, 10, 20, 40, 80 ثانیه
-            print(f"❗ خطای اتصال برای {symbol} (تلاش {attempt+1}/{max_retries}): {e}")
+            print(f"❗ خطای اتصال برای {symbol} (تلاش {attempt+1}/{max_retries}): {last_error}")
             print(f"⏳ صبر {wait} ثانیه و تلاش مجدد...")
             time.sleep(wait)
         except Exception as e:
-            last_error = e
-            print(f"❗ خطای غیرمنتظره: {e}")
+            last_error = type(e).__name__
+            print(f"❗ خطای غیرمنتظره: {last_error}")
             time.sleep(5 * (attempt + 1))
 
     # اگر همه تلاش‌ها ناموفق بود
@@ -192,6 +193,12 @@ def fetch_all_pages(symbol):
     return all_data, total_announcements, total_pages
 
 def main():
+    try:
+        require_live_enabled()
+    except LegacyProviderDisabled as exc:
+        print(f"BrsApi skipped: {exc}")
+        return
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
     # بارگیری لیست نمادها
     all_symbols = load_symbols_from_file("symbols.txt")
     if not all_symbols:
@@ -253,6 +260,10 @@ def main():
             all_processed.add(symbol)
             save_progress(list(all_processed))
 
+        except (LegacyProviderDisabled, LegacyRequestBudgetExhausted) as exc:
+            # No failed symbol is marked done when access or quota blocks the run.
+            print(f"BrsApi stopped: {exc}")
+            return
         except KeyboardInterrupt:
             print("\n⚠️ برنامه توسط کاربر متوقف شد. پیشرفت ذخیره شد.")
             return

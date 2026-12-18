@@ -1,9 +1,25 @@
-import asyncio
+"""Repeated initialization keeps the same pool and session factory."""
 
-from core.database import async_session_factory, engine, init_database
+import pytest
+from sqlalchemy.ext.asyncio import create_async_engine
 
-print('Before first call - engine:', engine, 'af:', async_session_factory)
-asyncio.run(init_database())
-print('After first call - engine:', engine, 'af:', async_session_factory)
-asyncio.run(init_database())
-print('After second call - engine:', engine, 'af:', async_session_factory)
+from core import database
+
+
+@pytest.mark.asyncio
+async def test_repeated_init_keeps_the_ready_pool(monkeypatch):
+    for name in ("engine", "async_session_factory", "replica_engine", "replica_session_factory"):
+        monkeypatch.setattr(database, name, None)
+    monkeypatch.setattr(database.settings, "database_url", "postgresql://test@localhost/test")
+    monkeypatch.setattr(database.settings, "database_auto_create_tables", False)
+    monkeypatch.setattr(database.settings, "database_replica_enabled", False)
+    pool = create_async_engine("sqlite+aiosqlite://")
+    monkeypatch.setattr(database, "create_async_engine", lambda *args, **kwargs: pool)
+    try:
+        await database.init_database()
+        factory = database.async_session_factory
+        await database.init_database()
+        assert database.engine is pool
+        assert factory is not None and database.async_session_factory is factory
+    finally:
+        await database.close_database()

@@ -47,6 +47,8 @@ interface LiveRow {
   price_change_pct?: number;
 }
 
+const EMPTY_LIVE_ROWS: LiveRow[] = [];
+
 const HORIZONS = [1, 3, 7, 14, 30, 90];
 
 const PREDICABLES = [
@@ -111,9 +113,9 @@ export default function PredictionsPage() {
     staleTime: 120_000,
   });
 
-  const goldList = goldQ.data ?? [];
-  const fxList = fxQ.data ?? [];
-  const commList = commoditiesQ.data ?? [];
+  const goldList = goldQ.data ?? EMPTY_LIVE_ROWS;
+  const fxList = fxQ.data ?? EMPTY_LIVE_ROWS;
+  const commList = commoditiesQ.data ?? EMPTY_LIVE_ROWS;
 
   const anchors = useMemo(() => {
     const g18 = findLive(goldList, "۱۸")?.price ?? findLive(goldList, "18")?.price ?? null;

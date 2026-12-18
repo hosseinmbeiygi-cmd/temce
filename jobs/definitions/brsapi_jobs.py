@@ -8,7 +8,7 @@ Registered triggers (in ``apps/scheduler/app.py``):
     - brsapi_all_symbols:     every 60s   — TSETMC stocks & ETFs
     - brsapi_index:           every 60s   — TSE main index
     - brsapi_index_farabours: every 60s   — Farabours index
-    - brsapi_index_selected:  every 5min  — selected indices
+    - brsapi_index_selected: every 60s   — selected indices
     - brsapi_options:         every 5min  — TSETMC option contracts
     - brsapi_ime_futures:     every 5min  — IME futures
     - brsapi_ime_options:     every 5min  — IME options
@@ -117,10 +117,8 @@ class BrsApiAllSymbolsJob(_BrsApiSyncBaseJob):
         return SymbolSnapshotModel
 
     async def execute(self, context: JobContext) -> JobResult:
-        from brsapi.config import BrsApiEndpoints as E
         from brsapi.services.sync_service import BrsApiSyncService
 
-        endpoint = E.ALL_SYMBOLS
         client = None
         try:
             from brsapi.client import get_client
@@ -129,19 +127,21 @@ class BrsApiAllSymbolsJob(_BrsApiSyncBaseJob):
             client = await get_client()
             async for session in get_session():
                 service = BrsApiSyncService(client=client)
-                report = await service.sync(
-                    endpoint=endpoint,
-                    parser=self._resolved_parser,
-                    model_class=self._resolved_model,
-                    params=self._params,
-                    session=session,
-                )
-                if report.success:
+                reports = await service.sync_all_symbols_by_types(session)
+                failed = [report for report in reports if not report.success]
+                if not failed:
                     return JobResult.success_result(
                         job_name=self._name,
-                        data={"items": report.items_count, "duration_ms": report.duration_ms},
+                        data={
+                            "items": sum(report.items_count for report in reports),
+                            "types": len(reports),
+                            "duration_ms": sum(report.duration_ms for report in reports),
+                        },
                     )
-                return JobResult.failure(report.error or "sync failed", job_name=self._name)
+                return JobResult.failure(
+                    "; ".join(report.error or "sync failed" for report in failed),
+                    job_name=self._name,
+                )
         except Exception as e:
             logger.exception("BrsApi job %s failed", self._name)
             return JobResult.failure(str(e), job_name=self._name)

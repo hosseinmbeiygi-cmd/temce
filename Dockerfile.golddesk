@@ -21,7 +21,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Python deps — install the fully pinned lock, never the loose ranges in
 # requirements.txt (the lock is what CI and every other image installs).
 COPY requirements.lock ./
-RUN pip install --no-cache-dir --no-deps -r requirements.lock
+RUN for attempt in 1 2 3; do \
+      python -m pip install --no-cache-dir --retries 10 --timeout 120 --no-deps -r requirements.lock && exit 0; \
+      echo "pip install attempt ${attempt} failed; retrying"; \
+      sleep $((attempt * 5)); \
+    done; \
+    exit 1
 
 # Runtime user — the service reacts to requests/jobs and never needs root.
 RUN addgroup --system app && adduser --system --ingroup app --home /app --disabled-password app
@@ -31,6 +36,8 @@ RUN addgroup --system app && adduser --system --ingroup app --home /app --disabl
 COPY pyproject.toml alembic.ini ./
 COPY json/*.json ./json/
 COPY apps/ ./apps/
+# apps/ and services/ import product_platform at module scope.
+COPY product_platform/ ./product_platform/
 COPY backtesting/ ./backtesting/
 COPY brsapi/ ./brsapi/
 COPY config/ ./config/

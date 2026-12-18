@@ -15,10 +15,14 @@ type MemAuth = {
 
 // Hoisted so tests can reset the mocked api store between runs (the vi.mock
 // factory closure is NOT re-executed by vi.resetModules()).
-const { hydrateSessionMock, authStoreMock } = vi.hoisted(() => {
+const { hydrateSessionMock, silentRefreshMock, authStoreMock } = vi.hoisted(() => {
   let mem: MemAuth = null;
   return {
     hydrateSessionMock: vi.fn(),
+    // refreshAccessToken delegates to the shared single-flight in api.ts; the
+    // raw fetch contract for /auth/refresh is covered by auth-session-restore
+    // and auth-401-singleflight tests against lib/api itself.
+    silentRefreshMock: vi.fn<() => Promise<{ token: string | null; definitive: boolean }>>(),
     authStoreMock: {
       get: () => (mem?.access_token ? mem : null),
       set: (data: {
@@ -44,6 +48,7 @@ const { hydrateSessionMock, authStoreMock } = vi.hoisted(() => {
 // context and the api layer observe the same session without real storage.
 vi.mock("@/lib/api", () => ({
   hydrateSession: (...args: unknown[]) => hydrateSessionMock(...args),
+  silentRefresh: () => silentRefreshMock(),
   getStoredAuth: () => authStoreMock.get(),
   storeAuth: (data: Parameters<typeof authStoreMock.set>[0]) => authStoreMock.set(data),
   clearAuth: () => authStoreMock.clear(),
@@ -68,10 +73,27 @@ const AUTHED_SESSION = {
   user: { id: "u1", username: "testuser", roles: ["user"] },
 };
 
+describe("loginFailureMessage", () => {
+  it("translates 429 to friendly Persian copy regardless of body shape", async () => {
+    const { loginFailureMessage } = await loadAuth();
+    expect(loginFailureMessage(429, "")).toContain("یک دقیقه");
+    expect(loginFailureMessage(429, JSON.stringify({ success: false, error: "Rate limit exceeded", code: "RATE_LIMIT", limit: 20 }))).toContain("یک دقیقه");
+  });
+
+  it("passes through backend messages and detail fields", async () => {
+    const { loginFailureMessage } = await loadAuth();
+    expect(loginFailureMessage(403, JSON.stringify({ error: "Account is disabled" }))).toBe("Account is disabled");
+    expect(loginFailureMessage(401, JSON.stringify({ detail: "Too many attempts. Please try again later." }))).toBe("Too many attempts. Please try again later.");
+    expect(loginFailureMessage(500, "invalid credentials")).toContain("invalid credentials");
+    expect(loginFailureMessage(500, "  ")).toBe("ورود ناموفق بود (500)");
+  });
+});
+
 describe("AuthProvider", () => {
   beforeEach(() => {
     vi.resetModules();
     hydrateSessionMock.mockReset();
+    silentRefreshMock.mockReset();
     authStoreMock.reset();
     // Default: no active session → hydration returns nothing.
     hydrateSessionMock.mockResolvedValue({ access_token: null });
@@ -303,11 +325,10 @@ describe("AuthProvider", () => {
   });
 
   describe("refreshAccessToken", () => {
-    it("returns null and logs out when the refresh endpoint rejects", async () => {
-      globalThis.fetch = vi.fn().mockResolvedValue({
-        ok: false,
-        status: 401,
-      }) as unknown as typeof fetch;
+    it("returns null and logs out when the shared refresh is definitively rejected", async () => {
+      // definitive: true = the backend evaluated the cookie and rejected it
+      // (invalid/revoked) — the session is genuinely over.
+      silentRefreshMock.mockResolvedValue({ token: null, definitive: true });
 
       const { AuthProvider, useAuth } = await loadAuth();
       const { result } = renderHook(() => useAuth(), { wrapper: wrapperFor(AuthProvider) });
@@ -321,17 +342,27 @@ describe("AuthProvider", () => {
       expect(result.current.isAuthenticated).toBe(false);
     });
 
-    it("calls /auth/refresh with credentials include and updates the access token", async () => {
-      hydrateSessionMock.mockResolvedValue(AUTHED_SESSION);
+    it("keeps the session on a transient refresh failure (no logout)", async () => {
+      // 429 rate limit / network hiccup: the cookie may still be alive, so the
+      // session must survive a failed refresh attempt.
+      silentRefreshMock.mockResolvedValue({ token: null, definitive: false });
 
-      const fetchMock = vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        json: async () => ({
-          data: { access_token: "rotated-access", user: AUTHED_SESSION.user },
-        }),
+      hydrateSessionMock.mockResolvedValue(AUTHED_SESSION);
+      const { AuthProvider, useAuth } = await loadAuth();
+      const { result } = renderHook(() => useAuth(), { wrapper: wrapperFor(AuthProvider) });
+      await waitFor(() => expect(result.current.isAuthenticated).toBe(true));
+
+      let token: string | null = null;
+      await act(async () => {
+        token = await result.current.refreshAccessToken();
       });
-      globalThis.fetch = fetchMock as unknown as typeof fetch;
+      expect(token).toBeNull();
+      expect(result.current.isAuthenticated).toBe(true);
+    });
+
+    it("takes the shared single-flight token and updates the access token", async () => {
+      hydrateSessionMock.mockResolvedValue(AUTHED_SESSION);
+      silentRefreshMock.mockResolvedValue({ token: "rotated-access", definitive: false });
 
       const { AuthProvider, useAuth } = await loadAuth();
       const { result } = renderHook(() => useAuth(), { wrapper: wrapperFor(AuthProvider) });
@@ -343,12 +374,6 @@ describe("AuthProvider", () => {
       });
       expect(token).toBe("rotated-access");
       expect(result.current.accessToken).toBe("rotated-access");
-
-      const refreshCall = fetchMock.mock.calls[0];
-      expect(refreshCall[0]).toContain("/auth/refresh");
-      expect(refreshCall[1].credentials).toBe("include");
-      // Cookie-only contract: the body must not carry the refresh token.
-      expect(JSON.stringify(refreshCall[1].body)).not.toContain("refresh_token");
     });
   });
 });

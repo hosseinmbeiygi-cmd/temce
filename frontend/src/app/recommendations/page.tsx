@@ -3,9 +3,8 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import AppLayout from "@/components/layout/AppLayout";
-import { Card, CardAction } from "@/components/ui/Card";
 import Skeleton from "@/components/Skeleton";
-import { apiGet, apiPost } from "@/lib/api";
+import { apiGet } from "@/lib/api";
 import { formatDateShamsi } from "@/lib/dates";
 import Link from "next/link";
 
@@ -110,7 +109,6 @@ function getActionIcon(action: string): string {
 // ------ Components --------------------------------------------------------------------------------------------------
 
 function ActionBadge({ action }: { action: string }) {
-  const meta = ACTION_META[action];
   return (
     <span className={`inline-flex items-center gap-1 text-xs font-bold px-2.5 py-1 rounded-lg ${getActionColor(action)}`}>
       <span>{getActionIcon(action)}</span>
@@ -135,18 +133,6 @@ function ConfidenceBar({ value }: { value: number }) {
 function ReturnBadge({ pct }: { pct: number | null | undefined }) {
   const fmt = formatPct(pct);
   return <span className={`text-sm font-bold font-mono ${fmt.color}`}>{fmt.text}</span>;
-}
-
-function UpliftSection({ current, target }: { current: number; target: number | null }) {
-  if (!target || !current) return null;
-  const uplift = ((target - current) / current) * 100;
-  return (
-    <div className="flex items-center gap-2 text-xs">
-      <span className="text-surface-500">هدف:</span>
-      <span className="font-mono font-bold text-surface-200">{formatNumber(target)}</span>
-      <span className="font-mono text-xs">({(uplift > 0 ? "+" : "") + uplift.toFixed(1)}%)</span>
-    </div>
-  );
 }
 
 // ------ Stats Card Component ----------------------------------------------------------------------------------------

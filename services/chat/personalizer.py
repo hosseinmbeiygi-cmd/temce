@@ -28,11 +28,28 @@ _WRITE_LOCK = threading.Lock()
 class ProfileStore:
     """Persistent user profile storage using JSON file."""
 
-    def __init__(self, storage_path: str = "data/user_profiles.json"):
+    def __init__(
+        self,
+        storage_path: str = "data/user_profiles.json",
+        tenant_id: str | None = None,
+    ):
         self._storage_path = storage_path
+        self._tenant_id = tenant_id
         self._profiles: dict[str, dict[str, Any]] = {}
         self._dirty = False
         self._load()
+
+    def _scope_key(self, user_id: str) -> str:
+        """Return a collision-resistant key for a tenant-owned profile.
+
+        Legacy callers without a tenant keep the historical key format.  A
+        tenant-aware store never falls back to an unscoped profile, so rows
+        created before tenant context existed fail closed rather than being
+        guessed into a tenant.
+        """
+        if self._tenant_id is None:
+            return user_id
+        return f"{self._tenant_id}\x00{user_id}"
 
     def _load(self) -> None:
         """Load profiles from disk."""
@@ -68,8 +85,9 @@ class ProfileStore:
 
     def get_profile(self, user_id: str) -> dict[str, Any]:
         """Get or create a user profile."""
-        if user_id not in self._profiles:
-            self._profiles[user_id] = {
+        scoped_user_id = self._scope_key(user_id)
+        if scoped_user_id not in self._profiles:
+            self._profiles[scoped_user_id] = {
                 "favorite_symbols": [],
                 "recent_searches": [],
                 "recent_filters": [],
@@ -85,7 +103,7 @@ class ProfileStore:
             }
             self._dirty = True
             self._save()
-        return self._profiles[user_id]
+        return self._profiles[scoped_user_id]
 
     def update_favorite_symbols(self, user_id: str, symbol: str) -> None:
         """Add a symbol to user's favorites."""

@@ -35,8 +35,6 @@ class BreakoutQualityLayer:
 
         highs_20 = [q.get("price_high", 0.0) for q in history[-20:]]
         res20 = max(highs_20) if highs_20 else h
-        support20 = min(q.get("price_low", 0.0) for q in history[-20:]) if history[-20:] else low
-
         rng = h - low
         clv = ((c - low) - (h - c)) / rng if rng else 0.0
         clv_n = (clv + 1) / 2

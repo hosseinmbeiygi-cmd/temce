@@ -22,7 +22,18 @@ from core.trading_constants import CALENDAR_DAYS_PER_YEAR as _CDAYS
 def _bs_d1(S: float, K: float, T: float, r: float, sigma: float) -> float:  # noqa: N803
     if T <= 0 or sigma <= 0 or S <= 0 or K <= 0:
         return 0.0
-    return (math.log(S / K) + (r + 0.5 * sigma**2) * T) / (sigma * math.sqrt(T))
+    denominator = sigma * math.sqrt(T)
+    # A positive T and sigma can still underflow here (for example
+    # 1e-300 * sqrt(1e-300) == 0.0).  At that scale a higher-order Greek
+    # is not numerically resolvable; returning the neutral value keeps the
+    # domain contract finite and lets the caller report a valid snapshot.
+    if not math.isfinite(denominator) or denominator <= 0:
+        return 0.0
+    numerator = math.log(S / K) + (r + 0.5 * sigma**2) * T
+    if not math.isfinite(numerator):
+        return 0.0
+    value = numerator / denominator
+    return value if math.isfinite(value) else 0.0
 
 
 def _bs_d2(d1: float, sigma: float, T: float) -> float:  # noqa: N803
@@ -39,12 +50,15 @@ def speed(S: float, K: float, T: float, r: float, sigma: float, option_type: str
         return 0.0
     import math as _m
 
+    _vol_time = sigma * _m.sqrt(T)
+    if not _m.isfinite(_vol_time) or _vol_time <= 0:
+        return 0.0
     d1 = _bs_d1(S, K, T, r, sigma)
-    _den = S * sigma * _m.sqrt(T)
+    _den = S * _vol_time
     if not _m.isfinite(_den) or _den < 1e-12:
         return 0.0
     gamma_val = stats.norm.pdf(d1) / _den
-    out = float(-gamma_val / S * (d1 / (sigma * _m.sqrt(T)) + 1))
+    out = float(-gamma_val / S * (d1 / _vol_time + 1))
     return out if _m.isfinite(out) else 0.0
 
 
@@ -59,17 +73,20 @@ def charm(S: float, K: float, T: float, r: float, sigma: float, option_type: str
     """
     if T <= 0 or sigma <= 0 or S <= 0:
         return 0.0
+    sqrt_T = math.sqrt(T)
+    vol_time = sigma * sqrt_T
+    if not math.isfinite(vol_time) or vol_time <= 0 or not math.isfinite(1 / (2 * T)):
+        return 0.0
     d1 = _bs_d1(S, K, T, r, sigma)
-    d2 = d1 - sigma * math.sqrt(T)
+    d2 = d1 - vol_time
     npdf_d1 = stats.norm.pdf(d1)
     sqrt_T = math.sqrt(T)  # noqa: N806
 
     # Result is dDelta/dT per year → divide by _CDAYS for per calendar day
     # (consistent with theta convention in pricing.py)
-    if option_type == "call":
-        return float(-(npdf_d1 * (r / (sigma * sqrt_T) - d2 / (2 * T)))) / _CDAYS
-    else:
-        return float(npdf_d1 * (r / (sigma * sqrt_T) - d2 / (2 * T))) / _CDAYS
+    value = (-(npdf_d1 * (r / vol_time - d2 / (2 * T))) if option_type == "call"
+             else npdf_d1 * (r / vol_time - d2 / (2 * T))) / _CDAYS
+    return float(value) if math.isfinite(value) else 0.0
 
 
 def vanna(S: float, K: float, T: float, r: float, sigma: float) -> float:  # noqa: N803
@@ -81,9 +98,13 @@ def vanna(S: float, K: float, T: float, r: float, sigma: float) -> float:  # noq
     """
     if T <= 0 or sigma <= 0 or S <= 0:
         return 0.0
+    vol_time = sigma * math.sqrt(T)
+    if not math.isfinite(vol_time) or vol_time <= 0:
+        return 0.0
     d1 = _bs_d1(S, K, T, r, sigma)
-    d2 = d1 - sigma * math.sqrt(T)
-    return float(-stats.norm.pdf(d1) * d2 / sigma)
+    d2 = d1 - vol_time
+    value = -stats.norm.pdf(d1) * d2 / sigma
+    return float(value) if math.isfinite(value) else 0.0
 
 
 def vomma(S: float, K: float, T: float, r: float, sigma: float) -> float:  # noqa: N803
@@ -95,12 +116,16 @@ def vomma(S: float, K: float, T: float, r: float, sigma: float) -> float:  # noq
     """
     if T <= 0 or sigma <= 0 or S <= 0:
         return 0.0
+    vol_time = sigma * math.sqrt(T)
+    if not math.isfinite(vol_time) or vol_time <= 0:
+        return 0.0
     d1 = _bs_d1(S, K, T, r, sigma)
-    d2 = d1 - sigma * math.sqrt(T)
+    d2 = d1 - vol_time
     # Use unscaled vega in the formula dVega/dSigma; the /100 form would give
     # a value 100× too small (audit OF7: measured 9878% error).
     vega_unscaled = S * stats.norm.pdf(d1) * math.sqrt(T)
-    return float(vega_unscaled * d1 * d2 / sigma)
+    value = vega_unscaled * d1 * d2 / sigma
+    return float(value) if math.isfinite(value) else 0.0
 
 
 def color(S: float, K: float, T: float, r: float, sigma: float) -> float:  # noqa: N803
@@ -113,14 +138,17 @@ def color(S: float, K: float, T: float, r: float, sigma: float) -> float:  # noq
         return 0.0
     import math as _m
 
+    _vol_time = sigma * _m.sqrt(T)
+    if not _m.isfinite(_vol_time) or _vol_time <= 0 or not _m.isfinite(1 / (2 * T)):
+        return 0.0
     d1 = _bs_d1(S, K, T, r, sigma)
-    d2 = d1 - sigma * _m.sqrt(T)
-    _den = S * sigma * _m.sqrt(T)
+    d2 = d1 - _vol_time
+    _den = S * _vol_time
     if not _m.isfinite(_den) or _den < 1e-12:
         return 0.0
     gamma_val = stats.norm.pdf(d1) / _den
     out = float(-gamma_val * (
-        r + (r - 0.5 * sigma**2) * d1 / (sigma * _m.sqrt(T))
+        r + (r - 0.5 * sigma**2) * d1 / _vol_time
         + (1 - d1 * d2) / (2 * T)
     ))
     return out if _m.isfinite(out) else 0.0
@@ -134,10 +162,14 @@ def ultima(S: float, K: float, T: float, r: float, sigma: float) -> float:  # no
     """
     if T <= 0 or sigma <= 0 or S <= 0:
         return 0.0
+    vol_time = sigma * math.sqrt(T)
+    if not math.isfinite(vol_time) or vol_time <= 0:
+        return 0.0
     d1 = _bs_d1(S, K, T, r, sigma)
-    d2 = d1 - sigma * math.sqrt(T)
+    d2 = d1 - vol_time
     vomma_val = vomma(S, K, T, r, sigma)
-    return float(vomma_val / sigma * (d1 * d2 / sigma**2 - 1 - 2 * d1 * d2 / sigma**2))
+    value = vomma_val / sigma * (d1 * d2 / sigma**2 - 1 - 2 * d1 * d2 / sigma**2)
+    return float(value) if math.isfinite(value) else 0.0
 
 
 def compute_all_higher_order_greeks(

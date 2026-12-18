@@ -212,6 +212,38 @@ class TestCSRFDoubleSubmit:
         res = client.post("/api/v1/portfolio", headers={"Authorization": "Bearer xyz"})
         assert res.status_code == 200
 
+    def test_missing_csrf_cookie_recovers_and_mints(self):
+        """Browser-restart recovery: refresh cookie present, csrf cookie lost.
+
+        The csrf cookie used to be a browser-session cookie while the refresh
+        cookie lives 30 days, so a restart left exactly this state — and the
+        old behavior rejected every unsafe request forever (login deadlock:
+        CSRF_BLOCKED with nothing but a successful login able to mint the
+        missing cookie). Now the request passes and a fresh pair is issued.
+        """
+        client = TestClient(_create_csrf_app(), raise_server_exceptions=False)
+        client.cookies.set(settings.auth_cookie_name, "refresh-abc")
+        res = client.post("/api/v1/auth/login")
+        assert res.status_code == 200
+        assert settings.csrf_cookie_name in client.cookies
+
+    def test_get_request_mints_missing_csrf_cookie(self):
+        """Any method re-pairs the cookies, so a plain page load heals the state."""
+        client = TestClient(_create_csrf_app(), raise_server_exceptions=False)
+        client.cookies.set(settings.auth_cookie_name, "refresh-abc")
+        res = client.get("/api/v1/signals")
+        assert res.status_code == 200
+        assert settings.csrf_cookie_name in client.cookies
+
+    def test_mismatched_csrf_header_still_blocked(self):
+        """A header that disagrees with an existing csrf cookie stays rejected."""
+        client = TestClient(_create_csrf_app(), raise_server_exceptions=False)
+        client.cookies.set(settings.auth_cookie_name, "refresh-abc")
+        client.cookies.set(settings.csrf_cookie_name, "real-token")
+        res = client.post("/api/v1/portfolio", headers={settings.csrf_header_name: "forged"})
+        assert res.status_code == 403
+        assert res.json()["code"] == "CSRF_BLOCKED"
+
 
 # ════════════════════════════════════════════════════════════════
 # JWT jti revocation
@@ -320,8 +352,8 @@ class TestMetricsEndpoint:
         exporter.inc("test_metric", value=5)
         exporter.disable()
         assert not exporter._enabled
-        # Stored metrics are still exported after disable (metrics are frozen,
-        # not cleared) — re-enable and reset for a clean slate.
-        assert "test_metric" in exporter.export_text()
+        # Stored metrics are retained but hidden while disabled.
+        assert exporter.export_text() == ""
         exporter.enable()
+        assert "test_metric" in exporter.export_text()
         exporter.reset()

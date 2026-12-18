@@ -36,6 +36,7 @@ class StockLiveTapeModel(Base):
     __tablename__ = "stock_live_tape"
 
     symbol: Mapped[str] = mapped_column(String(50), primary_key=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     isin: Mapped[str | None] = mapped_column(String(20))
     last_price: Mapped[float | None] = mapped_column(Double)
     close_price: Mapped[float | None] = mapped_column(Double)
@@ -78,6 +79,7 @@ class StockOrderBookL2Model(Base):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     symbol: Mapped[str] = mapped_column(String(50), nullable=False)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     isin: Mapped[str | None] = mapped_column(String(20))
     bids_json: Mapped[str] = mapped_column(Text, nullable=False)
     asks_json: Mapped[str] = mapped_column(Text, nullable=False)
@@ -97,6 +99,7 @@ class StockIndicatorsSnapshotModel(Base):
     )
 
     symbol: Mapped[str] = mapped_column(String(50), primary_key=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
     rsi_14: Mapped[float | None] = mapped_column(Double)
     rsi_divergence: Mapped[str | None] = mapped_column(String(10))  # RD+|RD-|HD+|HD-|none
@@ -140,6 +143,7 @@ class StockQuantSignalModel(TimestampMixin, Base):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     symbol: Mapped[str] = mapped_column(String(50), nullable=False)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     isin: Mapped[str | None] = mapped_column(String(20))
     signal_date: Mapped[date] = mapped_column(Date, nullable=False)
     action: Mapped[str] = mapped_column(String(20), nullable=False)
@@ -175,6 +179,7 @@ class StockNewsSentimentModel(TimestampMixin, Base):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     symbol: Mapped[str | None] = mapped_column(String(50))
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     isin: Mapped[str | None] = mapped_column(String(20))
     industry: Mapped[str | None] = mapped_column(String(100))
     title: Mapped[str] = mapped_column(String(500), nullable=False)
@@ -198,6 +203,7 @@ class StockMonthlySalesModel(TimestampMixin, Base):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     symbol: Mapped[str] = mapped_column(String(50), nullable=False)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     isin: Mapped[str | None] = mapped_column(String(20))
     jalali_year: Mapped[int] = mapped_column(Integer, nullable=False)
     jalali_month: Mapped[int] = mapped_column(Integer, nullable=False)

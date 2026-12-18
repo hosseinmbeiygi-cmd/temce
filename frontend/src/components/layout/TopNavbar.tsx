@@ -20,7 +20,7 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { NAV_CONFIG, SEARCH_SHORTCUTS, type NavGroup, type NavItem } from "@/lib/nav-config";
+import { isNavLeafAvailable, NAV_CONFIG, SEARCH_SHORTCUTS, type NavGroup, type NavItem } from "@/lib/nav-config";
 import { useTheme } from "@/hooks/useTheme";
 import { cn } from "@/lib/cn";
 // UIF-02: SEARCH_SYMBOLS mock removed — search now hits the real backend.
@@ -110,22 +110,41 @@ function MegaPanel({
               <span className="text-[11px] font-bold text-ink-3">{group.title}</span>
             </div>
             <div className="space-y-0.5">
-              {group.items.map((leaf) => (
-                <Link
-                  key={leaf.label + leaf.href}
-                  href={leaf.href}
-                  onClick={onNavigate}
-                  role="menuitem"
-                  className="group flex cursor-pointer flex-col gap-0.5 rounded-lg px-2.5 py-2 transition-colors duration-150 hover:bg-soft"
-                >
-                  <span className="text-[13px] font-medium text-ink group-hover:text-ink">
-                    {leaf.label}
+              {group.items.map((leaf) => {
+                const available = isNavLeafAvailable(leaf);
+                const content = (
+                  <>
+                    <span className="text-[13px] font-medium text-ink group-hover:text-ink">
+                      {leaf.label}
+                    </span>
+                    {leaf.desc && (
+                      <span className="text-[10.5px] text-ink-3 leading-snug">{leaf.desc}</span>
+                    )}
+                  </>
+                );
+                return available ? (
+                  <Link
+                    key={leaf.label + leaf.href}
+                    href={leaf.href}
+                    onClick={onNavigate}
+                    role="menuitem"
+                    className="group flex cursor-pointer flex-col gap-0.5 rounded-lg px-2.5 py-2 transition-colors duration-150 hover:bg-soft"
+                  >
+                    {content}
+                  </Link>
+                ) : (
+                  <span
+                    key={leaf.label + leaf.href}
+                    role="menuitem"
+                    aria-disabled="true"
+                    title="این بخش هنوز فعال نشده است"
+                    className="group flex cursor-not-allowed flex-col gap-0.5 rounded-lg px-2.5 py-2 opacity-50"
+                  >
+                    {content}
+                    <span className="text-[10px] text-ink-3">به‌زودی</span>
                   </span>
-                  {leaf.desc && (
-                    <span className="text-[10.5px] text-ink-3 leading-snug">{leaf.desc}</span>
-                  )}
-                </Link>
-              ))}
+                );
+              })}
             </div>
           </div>
         ))}
@@ -529,7 +548,7 @@ export default function TopNavbar() {
                         className="overflow-hidden"
                       >
                         <div className="grid grid-cols-2 gap-1 px-3 pb-3">
-                          {(item.groups ?? []).flatMap((g) => g.items).map((leaf) => (
+                          {(item.groups ?? []).flatMap((g) => g.items).map((leaf) => isNavLeafAvailable(leaf) ? (
                             <Link
                               key={leaf.label + leaf.href}
                               href={leaf.href}
@@ -538,6 +557,15 @@ export default function TopNavbar() {
                             >
                               {leaf.label}
                             </Link>
+                          ) : (
+                            <span
+                              key={leaf.label + leaf.href}
+                              aria-disabled="true"
+                              title="این بخش هنوز فعال نشده است"
+                              className="cursor-not-allowed rounded-lg px-2.5 py-2 text-[12px] text-brand-200/50"
+                            >
+                              {leaf.label} · به‌زودی
+                            </span>
                           ))}
                         </div>
                       </motion.div>

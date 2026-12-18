@@ -7,7 +7,21 @@ price-string parsing — pure functions, no DB / async I/O.
 
 from __future__ import annotations
 
-from services.multi_market_signal_engine import MarketSignal, _extract_price
+from collections import namedtuple
+from datetime import UTC, datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from brsapi.fund_nav_schedule import FundNavSession
+from brsapi.models.commodity import GoldCoinPriceModel
+from services.intraday_candles import resample_intraday_bars
+from services.multi_market_signal_engine import (
+    MarketSignal,
+    MultiMarketSignalEngine,
+    _extract_price,
+    _latest_per_key_select,
+)
 
 
 def _signal(**overrides):
@@ -28,6 +42,7 @@ def _signal(**overrides):
         "confidence": 0.72,
         "source": "smart_money_technical",
         "created_at": "2024-01-01T00:00:00",
+        "execution_status": "tradable",
         **overrides,
     }
     return MarketSignal(**kwargs)
@@ -76,6 +91,200 @@ class TestMarketSignalToStandard:
         sig = _signal(created_at="")
         ts = sig.to_standard()["timestamp"]
         assert ts  # non-empty ISO timestamp
+
+    def test_stock_signal_is_computed_for_every_supported_timeframe(self):
+        engine = MultiMarketSignalEngine()
+        closes = [100.0 + i * 0.5 for i in range(80)]
+        highs = [price + 1.0 for price in closes]
+        lows = [price - 1.0 for price in closes]
+        volumes = [10_000.0 + i * 50 for i in range(80)]
+
+        generated = {
+            engine.TIMEFRAMES[tf]: engine._compute_stock_signal(
+                "فولاد", "فولاد مبارکه", closes[-1], 1.0, volumes[-1], 1_000_000,
+                closes, volumes, highs, lows, tf, days,
+            )
+            for tf, days in engine.TIMEFRAMES.items()
+        }
+
+        assert set(generated) == set(engine.TIMEFRAMES.values())
+        assert all(signal is not None for signal in generated.values())
+
+    def test_intraday_signal_uses_confirmed_resampled_bars(self):
+        engine = MultiMarketSignalEngine()
+        start = datetime(2026, 12, 5, 9, 0, tzinfo=UTC)
+        rows = [
+            {
+                "timestamp": start + timedelta(minutes=2 * index),
+                "open": 100.0 + index,
+                "high": 101.0 + index,
+                "low": 99.0 + index,
+                "close": 100.5 + index,
+                "volume": 10_000 + index,
+            }
+            for index in range(60)
+        ]
+        bars = resample_intraday_bars(rows, interval_minutes=5)
+        signal = engine._compute_stock_signal(
+            "فولاد", "فولاد مبارکه", bars[-1].close, 1.0, bars[-1].volume,
+            1_000_000, [bar.close for bar in bars], [bar.volume for bar in bars],
+            [bar.high for bar in bars], [bar.low for bar in bars], "5m", 3,
+        )
+
+        assert signal is not None
+        assert len(bars) >= 14
+        assert bars[-1].confirmed_at > bars[-1].timestamp
+        signal.bar_confirmed = True
+        signal.bar_close_at = bars[-1].confirmed_at.isoformat()
+        payload = signal.to_dict()
+        assert payload["confirmation_status"] == "confirmed"
+        assert payload["bar_confirmed"] is True
+
+    def test_intraday_timeframes_are_backed_by_two_minute_feed(self):
+        assert MultiMarketSignalEngine.INTRADAY_TIMEFRAMES == {"5m": 5, "15m": 15}
+
+    @pytest.mark.asyncio
+    async def test_intraday_loader_marks_only_confirmed_bars(self):
+        engine = MultiMarketSignalEngine()
+        tehran = ZoneInfo("Asia/Tehran")
+        today = datetime.now(tehran).date()
+        CandleRow = namedtuple(
+            "CandleRow", "symbol gregorian_date time open high low close volume",
+        )
+        rows = [
+            CandleRow(
+                "فولاد", today, (datetime(2026, 12, 6, 9, 0) + timedelta(minutes=2 * index)).strftime("%H:%M:%S"),
+                100.0 + index, 101.0 + index, 99.0 + index,
+                100.5 + index, 10_000 + index,
+            )
+            for index in range(60)
+        ]
+
+        class FakeResult:
+            def fetchall(self):
+                return rows
+
+        class FakeSession:
+            async def execute(self, _statement):
+                return FakeResult()
+
+        stock = ("فولاد", "فولاد مبارکه", 160.0, 159.0, None, None, None, None,
+                 10_059, 1_000_000, None, 1.0)
+        signals = await engine._signals_stocks_intraday(FakeSession(), [stock])
+
+        assert signals
+        assert {signal.timeframe for signal in signals} == {"5m"}
+        assert all(signal.bar_confirmed for signal in signals)
+        assert all(signal.bar_close_at and "+03:30" in signal.bar_close_at for signal in signals)
+        assert all(signal.source == "intraday_candlestick_analysis" for signal in signals)
+
+
+class TestMarketSignalLifecycle:
+    def test_to_dict_rejects_flag_without_auditable_close_time(self):
+        payload = _signal(
+            bar_confirmed=True,
+            bar_close_at=None,
+        ).to_dict()
+
+        assert payload["confirmation_status"] == "pending"
+        assert payload["is_actionable"] is False
+
+    def test_to_dict_accepts_timezone_aware_close_time(self):
+        payload = _signal(
+            bar_confirmed=True,
+            bar_close_at="2026-12-04T12:30:00+03:30",
+        ).to_dict()
+
+        assert payload["confirmation_status"] == "confirmed"
+        assert payload["is_actionable"] is True
+
+
+class TestLatestMarketRows:
+    def test_latest_per_key_query_partitions_by_symbol_and_keeps_one_row(self):
+        statement = _latest_per_key_select(
+            columns=(
+                GoldCoinPriceModel.symbol,
+                GoldCoinPriceModel.price,
+                GoldCoinPriceModel.time_unix,
+            ),
+            key_column=GoldCoinPriceModel.symbol,
+            order_columns=(
+                GoldCoinPriceModel.time_unix.desc().nulls_last(),
+                GoldCoinPriceModel.id.desc(),
+            ),
+            predicate=GoldCoinPriceModel.price > 0,
+        )
+
+        sql = str(statement.compile(compile_kwargs={"literal_binds": True}))
+        assert "PARTITION BY brsapi_gold_coin_prices.symbol" in sql
+        assert "WHERE anon_1._rn <= 1" in sql
+        assert "brsapi_gold_coin_prices.price > 0" in sql
+
+
+class TestStockExecutionContext:
+    def test_order_book_and_symbol_state_are_attached_to_directional_signals(self):
+        stocks = [
+            ("فولاد", "فولاد مبارکه", 100.0, 99.0, None, None, None, None,
+             1_000, 100_000, None, 1.0, None, None, None, None,
+             100.0, 5_000, None, 0),
+            ("شستا", "سرمایه‌گذاری تأمین اجتماعی", 100.0, 99.0, None, None, None, None,
+             1_000, 100_000, None, 1.0, None, None, None, None,
+             100.0, 5_000, 101.0, 5_000),
+        ]
+        signals = [
+            _signal(symbol="فولاد", direction="buy"),
+            _signal(symbol="شستا", direction="buy"),
+        ]
+
+        MultiMarketSignalEngine._attach_execution_status(
+            signals,
+            stocks,
+            {"فولاد": "مجاز", "شستا": "مجاز"},
+        )
+
+        assert signals[0].execution_status == "locked_buy_queue"
+        assert signals[1].execution_status == "tradable"
+
+    def test_stock_universe_uses_fund_session_for_fund_sector(self):
+        signals = [
+            _signal(symbol="اهرَم"),
+            _signal(symbol="فولاد"),
+        ]
+
+        MultiMarketSignalEngine._attach_session_profiles(
+            signals,
+            {
+                "اهرَم": "صندوق‌های سرمایه‌گذاری قابل معامله",
+                "فولاد": "فلزات اساسی",
+            },
+        )
+
+        assert signals[0].market == "stock"
+        assert signals[0].session_profile == "fund"
+        assert signals[1].session_profile == "tse_equity"
+
+    def test_explicit_fund_session_overrides_stock_universe_label(self):
+        """A type-1/stock universe row may still be a fixed-income fund."""
+        signals = [_signal(symbol="ثابت-سهامی")]
+
+        MultiMarketSignalEngine._attach_session_profiles(
+            signals,
+            {"ثابت-سهامی": "سهامی"},
+            fund_sessions={"ثابت-سهامی": FundNavSession(time(12, 30), time(18, 0))},
+        )
+
+        assert signals[0].session_profile == "fund"
+
+    def test_registered_fund_type_overrides_stock_sector_label(self):
+        signals = [_signal(symbol="درآمد-ثابت")]
+
+        MultiMarketSignalEngine._attach_session_profiles(
+            signals,
+            {"درآمد-ثابت": "سهامی"},
+            fund_type_by_symbol={"درآمد-ثابت": "درآمد ثابت"},
+        )
+
+        assert signals[0].session_profile == "fund"
 
 
 class TestExtractPrice:

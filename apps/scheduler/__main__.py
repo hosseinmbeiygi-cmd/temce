@@ -4,8 +4,9 @@ import asyncio
 
 from apps.scheduler.app import SchedulerApp
 from core.config import settings
-from core.logging import get_logger
+from core.logging import get_logger, setup_logging
 
+setup_logging()
 logger = get_logger(__name__)
 
 

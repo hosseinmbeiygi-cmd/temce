@@ -2,7 +2,7 @@
 شبیه‌ساز API — بررسی سه سوال کاربر:
 
 1. آیا API بیشتر از 500 درخواست در 5 دقیقه می‌دهد؟
-2. آیا بیشتر از 10000 درخواست در یک روز می‌دهد؟
+2. آیا بیشتر از سقف روزانه درخواست می‌دهد؟
 3. آیا NAV را به غیر از صندوق (ETF) می‌گیرد؟
 
 این اسکریپت از کد واقعی RateLimiter (brsapi/rate_limiter.py) با ساعت مجازی
@@ -10,7 +10,7 @@
 
 اجرا:
     python scripts/simulate_api_limits.py
-    python scripts/simulate_api_limits.py --daily 10000 --five-min 500
+    python scripts/simulate_api_limits.py --daily 1500 --five-min 300
     python scripts/simulate_api_limits.py --format markdown
 """
 
@@ -154,7 +154,7 @@ async def test_500_in_5min(daily: int, five_min: int) -> dict:
     }
 
 
-# ── تست ۲: 10000 در یک روز ─────────────────────────────────────────────
+# ── تست ۲: سقف روزانه ──────────────────────────────────────────────────
 async def test_10000_daily(daily: int, five_min: int) -> dict:
     """سعی می‌کند 10050 درخواست در یک روز بفرستد (fail_fast=True)."""
     reset_clock()
@@ -192,8 +192,7 @@ async def test_10000_daily(daily: int, five_min: int) -> dict:
     # wall را برای per_day درست حساب کنیم: از accepted timestamps و wall شروع
     # چون همه در یک روز هستند، max_daily = len(accepted)
 
-    passed = max_daily <= daily and rejected > 0  # باید در 10000 متوقف شده باشد
-    # اگر daily=10000 و 10050 فرستادیم، باید 50 تا reject شده باشد
+    passed = max_daily <= daily and rejected > 0  # باید در سقف روزانه متوقف شده باشد
     return {
         "accepted": len(accepted),
         "rejected": rejected,
@@ -251,9 +250,9 @@ def test_nav_only_funds() -> dict:
 
 # ── اجرای کلی ─────────────────────────────────────────────────────────
 async def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="شبیه‌ساز 500/5min + 10000/day + NAV")
-    parser.add_argument("--daily", type=int, default=10000, help="سقف روزانه (پیش‌فرض 10000)")
-    parser.add_argument("--five-min", type=int, default=500, help="سقف 5 دقیقه (پیش‌فرض 500)")
+    parser = argparse.ArgumentParser(description="شبیه‌ساز 300/5min + 1500/day + NAV")
+    parser.add_argument("--daily", type=int, default=1500, help="سقف روزانه (پیش‌فرض 1500)")
+    parser.add_argument("--five-min", type=int, default=300, help="سقف 5 دقیقه (پیش‌فرض 300)")
     parser.add_argument("--format", choices=["table", "markdown"], default="table")
     args = parser.parse_args(argv)
 
@@ -266,7 +265,7 @@ async def main(argv: list[str] | None = None) -> int:
         print(f"شبیه‌ساز API | سقف تست: daily={daily:,}  5min={five_min:,}")
         print("limiter واقعی: brsapi/rate_limiter.py + ساعت مجازی (بدون درخواست واقعی)")
         print(
-            f"مقادیر production فعلی: daily=4000  5min=1000 (در .env) — این تست با daily={daily} و 5min={five_min} اجرا می‌شود"
+            f"مقادیر production فعلی: daily=1500  5min=300 (در .env) — این تست با daily={daily} و 5min={five_min} اجرا می‌شود"
         )
         print("=" * 78)
 
@@ -283,18 +282,18 @@ async def main(argv: list[str] | None = None) -> int:
         print(f"    توضیح: {r1['detail']}")
 
         # تست 2
-        print("\n[2] تست 10000 درخواست در یک روز — آیا بیشتر می‌دهد؟")
+        print("\n[2] تست عبور از سقف روزانه — آیا بیشتر می‌دهد؟")
         r2 = await test_10000_daily(daily, five_min)
         print("    درخواست ارسالی: 10050 در یک روز مجازی")
         print(f"    قبول: {r2['accepted']:,}  رد (RateLimitExhaustedError): {r2['rejected']:,}")
         print(f"    max روزانه: {r2['max_daily']}/{r2['limit_daily']}")
         print(
-            f"    نتیجه: {'✅ PASS — بیشتر از 10000 در روز نمی‌دهد (fail-fast رد می‌کند)' if r2['passed'] else '❌ FAIL'}"
+            f"    نتیجه: {'✅ PASS — بیشتر از سقف روزانه نمی‌دهد (fail-fast رد می‌کند)' if r2['passed'] else '❌ FAIL'}"
         )
         print(f"    توضیح: {r2['detail']}")
-        if daily == 10000:
+        if daily == 1500:
             print(
-                "    نکته: با سقف production فعلی (4000/day) حتی زودتر — در 4000 بلاک می‌شود، پس 10000 هرگز دیده نمی‌شود."
+                "    نکته: سقف production فعلی 1500/day است و پس از آن درخواست‌ها fail-fast رد می‌شوند."
             )
 
         # تست 3
@@ -323,12 +322,12 @@ async def main(argv: list[str] | None = None) -> int:
             print("| تست | سقف | نتیجه |")
             print("|---|---|---|")
             print(f"| 500 در 5 دقیقه | {five_min} | {'✅ PASS' if r1['passed'] else '❌ FAIL'} |")
-            print(f"| 10000 در روز | {daily} | {'✅ PASS' if r2['passed'] else '❌ FAIL'} |")
+            print(f"| سقف روزانه | {daily} | {'✅ PASS' if r2['passed'] else '❌ FAIL'} |")
             print(f"| NAV فقط صندوق | — | {'✅ PASS' if r3['passed'] else '❌ FAIL'} |")
         else:
             print(f"  500/5min:   {'✅ PASS' if r1['passed'] else '❌ FAIL'}  ({r1['max_5min']}/{five_min} در هر 5min)")
             print(
-                f"  10000/day:  {'✅ PASS' if r2['passed'] else '❌ FAIL'}  ({r2['accepted']}/{daily} قبول، {r2['rejected']} رد)"
+                f"  daily cap:  {'✅ PASS' if r2['passed'] else '❌ FAIL'}  ({r2['accepted']}/{daily} قبول، {r2['rejected']} رد)"
             )
             print(f"  NAV صندوق: {'✅ PASS' if r3['passed'] else '❌ FAIL'}  (enabled={r3['job_enabled']}, فقط صندوق)")
 

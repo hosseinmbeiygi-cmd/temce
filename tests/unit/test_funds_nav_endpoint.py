@@ -53,14 +53,22 @@ def _make_fake_session(*, scalars_rows: list[Any] | None = None, raw_rows: list[
         scalars.all.return_value = scalars_rows
         result.scalars.return_value = scalars
 
-    # result.all() must return something iterable that supports
-    # ``for sym, d, nav_issue, nav_redemption in rows:`` (i.e. a plain
-    # list of tuples) — NOT a MagicMock. We always set it: the default
-    # is an empty list so IME fallback (3-tuple) raises inside the
-    # endpoint's ``try/except`` block instead of looping a MagicMock.
     result.all.return_value = list(raw_rows) if raw_rows is not None else []
+    eligible = {str(row.symbol) for row in scalars_rows or []}
+    eligible.update(str(row[0]) for row in raw_rows or [])
 
-    session.execute.return_value = result
+    async def execute(statement):
+        sql = str(statement)
+        pairs = [(symbol, str(i + 1)) for i, symbol in enumerate(sorted(eligible))]
+        if "FROM instrument_master" in sql:
+            return [(symbol, instrument_id, "68", "6822", None) for symbol, instrument_id in pairs]
+        if "FROM funds" in sql:
+            catalog = MagicMock()
+            catalog.all.return_value = pairs
+            return catalog
+        return result
+
+    session.execute.side_effect = execute
     return session
 
 
@@ -141,6 +149,7 @@ async def test_get_fund_nav_empty_when_no_rows(app: FastAPI) -> None:
     payload = resp.json()
     assert payload["symbol"] == "UNKNOWN"
     assert payload["history"] == []
+    assert payload["status"] == "not_applicable"
     assert payload["points"] == 0
     assert payload["latest"] is None
     assert payload["oldest"] is None

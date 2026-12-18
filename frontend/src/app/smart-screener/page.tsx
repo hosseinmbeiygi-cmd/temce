@@ -8,6 +8,77 @@ import ErrorBoundary from "@/components/ErrorBoundary";
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
+type CodalFiling = { tracing_no?: unknown; published_on?: unknown; title?: unknown; category?: unknown; report_url?: unknown };
+
+const CODAL_CATEGORY_LABELS = new Map([
+  ["financial_statements", "صورت‌های مالی"],
+  ["monthly_activity", "گزارش فعالیت ماهانه"],
+  ["portfolio", "صورت وضعیت پرتفوی"],
+  ["material_disclosure", "افشای اطلاعات بااهمیت"],
+  ["assembly", "مجامع"],
+]);
+
+function codalText(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function officialCodalReportUrl(value: unknown): string | null {
+  const raw = codalText(value);
+  if (!raw) return null;
+  try {
+    const url = new URL(raw, "https://codal.ir/");
+    if (url.protocol !== "https:" || !["codal.ir", "www.codal.ir"].includes(url.hostname) ||
+      url.username || url.password || url.port || !/^\/Reports?\//i.test(url.pathname)) return null;
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+function CodalReportFilings({ data }: { data: unknown }) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const { status, filings } = data as { status?: unknown; filings?: unknown };
+  const notices = Array.isArray(filings)
+    ? filings.filter((item): item is CodalFiling => !!item && typeof item === "object" &&
+        !Array.isArray(item) && codalText(item.title) !== null)
+    : [];
+  const emptyLabel = status === "empty" || status === "no_filings" ||
+    (status === "ok" && Array.isArray(filings) && filings.length === 0)
+    ? "در بازهٔ بررسی‌شده اطلاعیه‌ای پیدا نشد."
+    : "اطلاعیه‌های کدال فعلاً قابل دریافت نیستند.";
+  return (
+    <section aria-label="اطلاعیه‌های کدال" className="mt-3 border-t border-surface-700/50 pt-2" dir="rtl">
+      <h3 className="mb-1.5 text-xs font-bold text-surface-100">اطلاعیه‌های کدال</h3>
+      {notices.length > 0 ? (
+        <ul className="space-y-2" role="list">
+          {notices.map((filing, index) => {
+            const url = officialCodalReportUrl(filing.report_url);
+            const date = codalText(filing.published_on);
+            const category = codalText(filing.category);
+            const categoryLabel = category ? CODAL_CATEGORY_LABELS.get(category) ?? category : null;
+            const tracingNo = codalText(filing.tracing_no) ??
+              (typeof filing.tracing_no === "number" && Number.isSafeInteger(filing.tracing_no) ? String(filing.tracing_no) : null);
+            return (
+              <li key={JSON.stringify([tracingNo, index])} className="text-xs leading-relaxed text-surface-300">
+                {url ? (
+                  <a className="text-primary-400 underline" href={url} target="_blank" rel="noopener noreferrer">
+                    {codalText(filing.title)}
+                  </a>
+                ) : <span>{codalText(filing.title)}</span>}
+                <div className="flex flex-wrap gap-x-2 text-[10px] text-surface-400">
+                  {date && <span>انتشار: <bdi>{date}</bdi></span>}
+                  {categoryLabel && <span>نوع: {categoryLabel}</span>}
+                  {tracingNo && <span>شمارهٔ پیگیری: <bdi>{tracingNo}</bdi></span>}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      ) : <p className="text-xs text-surface-400">{emptyLabel}</p>}
+    </section>
+  );
+}
+
 interface FilterCriterion {
   field: string;
   label: string;
@@ -51,7 +122,10 @@ interface ScreenerFilterStats {
   top_industry_count: number;
 }
 
+type ScreenerUniverse = { scope: string; scanned: number; limit: number };
+
 interface FilterResponse {
+  universe?: ScreenerUniverse;
   items: ScreenedItem[];
   total: number;
   stats: ScreenerFilterStats;
@@ -329,7 +403,7 @@ function SmartScreenerPageInner() {
         logic: filterLogic,
         sort_by: sortBy,
         sort_order: sortOrder,
-        limit: 500,
+        limit: 200,
         market: marketFilter || undefined,
         min_score: minScore / 100,
         include_details: true,
@@ -352,7 +426,7 @@ function SmartScreenerPageInner() {
       params.set("sort_by", "smc_score");
       params.set("sort_order", "desc");
       params.set("limit", String(defaultLimit));
-      const res = await apiGet<{ success: boolean; data: { items: ScreenedItem[]; total: number }; error?: { message: string } }>(
+      const res = await apiGet<{ success: boolean; data: { items: ScreenedItem[]; total: number; universe?: ScreenerUniverse }; error?: { message: string } }>(
         `/screener?${params.toString()}`
       );
       if (!res?.success) {
@@ -375,7 +449,7 @@ function SmartScreenerPageInner() {
   useEffect(() => {
     if (!isDefaultLoading && defaultLimit === 50 && defaultData && (defaultData.items?.length ?? 0) > 0) {
       const timer = setTimeout(() => {
-        setDefaultLimit(500);
+        setDefaultLimit(200);
       }, 2500);
       return () => clearTimeout(timer);
     }
@@ -383,6 +457,7 @@ function SmartScreenerPageInner() {
 
   const items = filterResponse?.items ?? defaultData?.items ?? [];
   const stats = filterResponse?.stats;
+  const universe = filterResponse?.universe ?? defaultData?.universe;
   const hasActiveFilters = filters.length > 0;
 
   // ── Chat assistant API ──
@@ -837,6 +912,22 @@ function SmartScreenerPageInner() {
                       <div className="text-xs text-surface-300 leading-relaxed whitespace-pre-wrap">
                         {msg.text}
                       </div>
+                      {msg.role === "assistant" && typeof msg.data?.ins_code === "string" &&
+                        /^[1-9][0-9]{0,19}$/.test(msg.data.ins_code) && (
+                        <div className="mt-2 flex flex-wrap gap-3 text-xs">
+                          <a className="text-primary-400 underline" target="_blank" rel="noopener noreferrer"
+                            href={`https://www.tsetmc.com/InstInfo/${msg.data.ins_code}`}>تابلوی رسمی</a>
+                          {typeof msg.data?.symbol === "string" && (
+                            <a className="text-primary-400 underline" target="_blank" rel="noopener noreferrer"
+                              href={`https://codal.ir/ReportList.aspx?Symbol=${encodeURIComponent(msg.data.symbol)}`}>جست‌وجوی اطلاعیه‌های کدال</a>
+                          )}
+                          {msg.data.ins_code === "65576885779918210" && (
+                            <a className="text-primary-400 underline" target="_blank" rel="noopener noreferrer"
+                              href="https://modirfund.ir/">سایت رسمی صندوق</a>
+                          )}
+                        </div>
+                      )}
+                      {msg.role === "assistant" && <CodalReportFilings data={msg.data?.codal} />}
                     </div>
                   </div>
                 ))}
@@ -1028,6 +1119,9 @@ function SmartScreenerPageInner() {
                 </div>
               )}
 
+              {universe?.scope === "bounded_snapshot_sample" && (
+                <p className="text-[11px] text-surface-400 mb-2">{toPersianNum(universe.scanned)} نماد از نمونهٔ موجود بررسی شد؛ این نتیجه پوشش کل بازار نیست.</p>
+              )}
               {/* Results table */}
               {items.length > 0 ? (
                 <div className="flex-1 glass-card overflow-hidden flex flex-col">

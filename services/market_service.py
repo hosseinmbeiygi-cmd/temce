@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import math
+import re
+from datetime import date, time, timedelta
 from typing import Any
 
 import numpy as np
@@ -7,6 +10,7 @@ import numpy as np
 from core.database import AsyncSession
 from core.logging import get_logger
 from core.result import Result
+from core.time.market_dates import parse_market_date
 from domain.market_data.quote import Quote
 from repositories.instrument_repository import InstrumentRepository
 from repositories.quote_repository import QuoteRepository
@@ -240,18 +244,67 @@ class MarketService:
             # be indistinguishable from "no trades in range" (audit API-02).
             raise
 
+    @staticmethod
+    def _normalize_history(
+        rows: list[dict[str, Any]], start: date, end: date
+    ) -> list[dict[str, Any]]:
+        # In historical_daily the old Gregorian column can contain fetch dates.
+        # Use the raw exchange date. Normalize both calendars before comparing.
+        selected: dict[date, dict[str, Any]] = {}
+        conflicts: set[date] = set()
+        price_fields = (
+            "price_first", "price_max", "price_min", "price_close", "price_last",
+            "trade_volume", "trade_count", "trade_value",
+        )
+        for row in rows:
+            raw = row.get("date") or row.get("shamsi_date") or row.get("trade_date")
+            parsed = parse_market_date(raw)
+            if parsed is None or not start <= parsed.gregorian_date <= end:
+                continue
+            trade_day = parsed.gregorian_date
+            previous = selected.get(trade_day)
+            source_id = row.get("ins_id") or row.get("instrument_id")
+            if previous is not None:
+                prior_id = previous.get("ins_id") or previous.get("instrument_id")
+                if (source_id and prior_id and source_id != prior_id) or any(
+                    previous.get(k) != row.get(k) for k in price_fields
+                ):
+                    conflicts.add(trade_day)
+                continue
+            selected[trade_day] = dict(
+                row, date=trade_day.isoformat(), gregorian_date=trade_day.isoformat(),
+                shamsi_date=parsed.shamsi_date
+            )
+        return [selected[day] for day in sorted(selected, reverse=True) if day not in conflicts]
+
+    async def _load_brsapi_history_range(self, symbol: str, start: date, end: date):
+        if callable(getattr(type(self._brsapi), "get_historical_daily_range", None)):
+            return await self._brsapi.get_historical_daily_range(symbol, start, end, limit=500)
+        return await self._brsapi.get_historical_daily(symbol, limit=500)
+
+    @staticmethod
+    def _history_bounds(start: str, end: str):
+        a, b = parse_market_date(start), parse_market_date(end)
+        if not a or not b or a.gregorian_date > b.gregorian_date:
+            return None
+        return a.gregorian_date, b.gregorian_date
+
     async def get_historical_quotes(
         self,
         symbol: str,
         start_date: str,
         end_date: str,
     ) -> Result[list[dict[str, Any]]]:
+        bounds = self._history_bounds(start_date, end_date)
+        if bounds is None:
+            return Result.fail("invalid historical date range")
+        start, end = bounds
         errors: list[str] = []
-        # ── Step 1: Try BrsApiQueryService (BrsApi historical daily table) ──
+        # Try the local BrsApi daily history before any live fallback.
         if self._brsapi:
             try:
-                data = await self._brsapi.get_historical_daily(symbol, limit=500)
-                filtered = [d for d in data if d.get("date", "") >= start_date and d.get("date", "") <= end_date]
+                data = await self._load_brsapi_history_range(symbol, start, end)
+                filtered = self._normalize_history(data, start, end)
                 if filtered:
                     return Result.ok(filtered)
             except Exception as exc:
@@ -259,7 +312,7 @@ class MarketService:
                 errors.append(f"brsapi: {exc}")
         # ── Step 2: Try core quotes table (QuoteModel) ──
         try:
-            records = await self._get_historical_from_quotes_table(symbol, start_date, end_date, limit=500)
+            records = await self._get_historical_from_quotes_table(symbol, start.isoformat(), end.isoformat(), limit=500)
             if records:
                 return Result.ok(records)
         except Exception as exc:
@@ -270,7 +323,7 @@ class MarketService:
             try:
                 live_data = await self._fetch_live_history(symbol, limit=500)
                 if live_data:
-                    filtered = [d for d in live_data if d.get("date", "") >= start_date and d.get("date", "") <= end_date]
+                    filtered = self._normalize_history(live_data, start, end)
                     if filtered:
                         return Result.ok(filtered)
             except Exception as exc:
@@ -287,12 +340,16 @@ class MarketService:
         end_date: str,
         timeframe: str = "1d",
     ) -> Result[list[dict[str, Any]]]:
+        bounds = self._history_bounds(start_date, end_date)
+        if bounds is None:
+            return Result.fail("invalid historical date range")
+        start, end = bounds
         errors: list[str] = []
-        # ── Step 1: Try BrsApiQueryService (BrsApi historical daily table) ──
+        # Try the local BrsApi daily history before any live fallback.
         if self._brsapi:
             try:
-                raw = await self._brsapi.get_historical_daily(symbol, limit=500)
-                filtered = [d for d in raw if d.get("date", "") >= start_date and d.get("date", "") <= end_date]
+                raw = await self._load_brsapi_history_range(symbol, start, end)
+                filtered = self._normalize_history(raw, start, end)
                 ohlcv = [self._to_ohlcv(d) for d in filtered]
                 if ohlcv:
                     return Result.ok(ohlcv)
@@ -301,7 +358,7 @@ class MarketService:
                 errors.append(f"brsapi: {exc}")
         # ── Step 2: Try core quotes table (QuoteModel) ──
         try:
-            records = await self._get_historical_from_quotes_table(symbol, start_date, end_date, limit=500)
+            records = await self._get_historical_from_quotes_table(symbol, start.isoformat(), end.isoformat(), limit=500)
             if records:
                 ohlcv = [self._to_ohlcv(r) for r in records]
                 if ohlcv:
@@ -314,7 +371,7 @@ class MarketService:
             try:
                 live_data = await self._fetch_live_history(symbol, limit=500)
                 if live_data:
-                    filtered = [d for d in live_data if d.get("date", "") >= start_date and d.get("date", "") <= end_date]
+                    filtered = self._normalize_history(live_data, start, end)
                     ohlcv = [self._to_ohlcv(d) for d in filtered]
                     if ohlcv:
                         return Result.ok(ohlcv)
@@ -350,42 +407,74 @@ class MarketService:
                 ``3`` adjusted daily (default).
             limit: Maximum number of bars (newest kept).
 
-        Returns bars oldest-first with a **Gregorian** ``date`` (ISO) plus the
-        optional intraday ``time`` so the front-end chart can plot both daily
-        and realtime series. Falls back to :meth:`get_ohlcv` (daily history)
-        when the candlestick table has no rows for the symbol.
+        Returns bars oldest-first with a Gregorian ISO date, and a market
+        time for intraday bars. Only unadjusted daily requests may fall back
+        to generic daily history. Missing typed data is an empty success;
+        rejected or unreadable typed data is not.
         """
         if self._brsapi:
             try:
                 raw = await self._brsapi.get_candlesticks(
                     symbol, candle_type=candle_type, limit=limit
                 )
-                if raw:
-                    bars = [self._candle_to_ohlcv(c) for c in raw]
-                    # newest-first from the query → chronological for charts
-                    bars.reverse()
-                    return Result.ok(bars)
             except Exception:
                 logger.exception("Failed to fetch candlesticks for %s", symbol)
-        # Fallback: daily OHLCV history (existing behavior)
-        from datetime import date, timedelta
+                if candle_type != "2":
+                    return Result.fail("Unable to read candles for the requested series")
+            else:
+                if raw:
+                    try:
+                        bars = [self._candle_to_ohlcv(c, candle_type) for c in raw]
+                    except ValueError:
+                        logger.warning("Invalid candlestick series for %s (type %s)", symbol, candle_type)
+                        if candle_type != "2":
+                            return Result.fail("Invalid candles for the requested series")
+                    else:
+                        # Preserve the query's newest-first selection for chart display.
+                        bars.reverse()
+                        return Result.ok(bars)
+        if candle_type != "2":
+            return Result.ok([])
 
-        end = date.today().isoformat()
-        start = (date.today() - timedelta(days=limit * 3)).isoformat()
-        return await self.get_ohlcv(symbol, start, end)
+        # Only the unadjusted chart may use generic daily history.
+        end = date.today()
+        start = end - timedelta(days=limit * 3)
+        return await self.get_ohlcv(symbol, start.isoformat(), end.isoformat())
 
     @staticmethod
-    def _candle_to_ohlcv(c: dict[str, Any]) -> dict[str, Any]:
-        """Map a brsapi_candlesticks row to a chart-friendly OHLCV bar."""
+    def _candle_to_ohlcv(c: dict[str, Any], candle_type: str) -> dict[str, Any]:
+        """Reject mismatched, missing or invalid chart data rather than filling it."""
+        if not isinstance(c, dict) or str(c.get("candle_type")) != candle_type:
+            raise ValueError("candle type does not match request")
+        market_date = parse_market_date(c.get("gregorian_date") or c.get("date"))
+        if market_date is None:
+            raise ValueError("invalid market date")
+
+        market_time = c.get("time")
+        if candle_type == "1":
+            if not isinstance(market_time, str) or not re.fullmatch(
+                r"[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?", market_time
+            ):
+                raise ValueError("intraday candle is missing a valid time")
+            parts = [int(part) for part in market_time.split(":")]
+            time(*parts)  # Reject values outside the clock's hour/minute/second ranges.
+
+        numbers = {field: c.get(field) for field in ("open", "high", "low", "close", "volume")}
+        if any(
+            isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+            for value in numbers.values()
+        ):
+            raise ValueError("missing or non-finite OHLCV")
+        lowest = min(numbers["open"], numbers["close"])
+        highest = max(numbers["open"], numbers["close"])
+        if not 0 < numbers["low"] <= lowest <= highest <= numbers["high"] or numbers["volume"] < 0:
+            raise ValueError("inconsistent OHLCV")
+
         return {
-            "date": c.get("gregorian_date") or c.get("date"),
-            "time": c.get("time"),
+            "date": market_date.gregorian_date.isoformat(),
+            "time": market_time if candle_type == "1" else None,
             "shamsi_date": c.get("shamsi_date"),
-            "open": c.get("open"),
-            "high": c.get("high"),
-            "low": c.get("low"),
-            "close": c.get("close"),
-            "volume": c.get("volume"),
+            **numbers,
         }
 
     async def calculate_indicator(

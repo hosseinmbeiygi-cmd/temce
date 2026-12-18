@@ -156,6 +156,26 @@ def resolve_artifact_root(explicit: str | None = None) -> Path:
     return configured
 
 
+def owner_artifact_root(
+    base_dir: Path,
+    owner_id: str | None,
+    tenant_id: str | None = None,
+) -> Path:
+    """Return the filesystem namespace for one owner within one tenant.
+
+    Owner identifiers are deliberately hashed before becoming path components:
+    this prevents path traversal and avoids writing a user identifier into the
+    artifact directory layout.  ``None`` means the public/system namespace.
+    When both identifiers are present, their combined digest is used so the
+    same user in two tenants cannot read or overwrite the other tenant's files.
+    """
+    if owner_id is None:
+        return base_dir
+    scope = f"{tenant_id}\x00{owner_id}" if tenant_id else owner_id
+    namespace = hashlib.sha256(scope.encode("utf-8")).hexdigest()[:32]
+    return safe_resolve(base_dir, f"_tenants/{namespace}")
+
+
 def _collect_library_versions() -> dict[str, str]:
     versions: dict[str, str] = {}
     for lib in ("sklearn", "xgboost", "lightgbm", "catboost", "torch"):
@@ -168,9 +188,41 @@ def _collect_library_versions() -> dict[str, str]:
 
 
 class ArtifactManager:
-    def __init__(self, base_dir: str | None = None) -> None:
-        self.base_dir = resolve_artifact_root(base_dir)
+    def __init__(
+        self,
+        base_dir: str | None = None,
+        owner_id: str | None = None,
+        tenant_id: str | None = None,
+        allow_public_fallback: bool = True,
+    ) -> None:
+        self._public_base_dir = resolve_artifact_root(base_dir)
+        self.owner_id = owner_id
+        self.tenant_id = tenant_id
+        self.allow_public_fallback = allow_public_fallback
+        self.base_dir = owner_artifact_root(self._public_base_dir, owner_id, tenant_id)
         self.base_dir.mkdir(parents=True, exist_ok=True)
+
+    def is_allowed_artifact_path(self, path: str | Path) -> bool:
+        """Return whether *path* belongs to this owner or public namespace.
+
+        A tenant may read the public/system tree, but never another tenant's
+        hashed namespace.  The explicit check for ``_tenants`` is important
+        because every tenant directory is physically below the public root.
+        """
+        candidate = Path(path).resolve()
+        if self.owner_id is None:
+            # The process-wide/system loader retains its legacy registry
+            # contract; its artifact paths are trusted deployment inputs.
+            return True
+        if candidate.is_relative_to(self.base_dir.resolve()):
+            return True
+        if not self.allow_public_fallback:
+            return False
+        try:
+            relative = candidate.relative_to(self._public_base_dir.resolve())
+        except ValueError:
+            return False
+        return bool(relative.parts) and relative.parts[0] != "_tenants"
 
     def _model_path(self, model_id: str, version: str) -> Path:
         return safe_resolve(self.base_dir, f"{model_id}/{version}")
@@ -216,8 +268,12 @@ class ArtifactManager:
         return str(path)
 
     def load_model(self, model_id: str, version: str = "latest") -> tuple[Any, ModelArtifactMeta]:
-        model_dir = self.base_dir / model_id
-        if not model_dir.is_dir():
+        model_dirs = [self.base_dir]
+        if self.owner_id is not None and self.allow_public_fallback:
+            model_dirs.append(self._public_base_dir)
+
+        model_dir = next((root / model_id for root in model_dirs if (root / model_id).is_dir()), None)
+        if model_dir is None:
             raise FileNotFoundError(f"No artifact directory for model {model_id} under {self.base_dir}")
 
         if version == "latest":
@@ -293,15 +349,32 @@ class ArtifactManager:
         )
 
     def list_models(self) -> list[str]:
-        return [p.name for p in self.base_dir.iterdir() if p.is_dir()]
+        names: set[str] = set()
+        roots = [self.base_dir]
+        if self.owner_id is not None and self.allow_public_fallback:
+            roots.append(self._public_base_dir)
+        for root in roots:
+            names.update(p.name for p in root.iterdir() if p.is_dir() and p.name != "_tenants")
+        return sorted(names)
 
     def list_versions(self, model_id: str) -> list[str]:
-        model_dir = self.base_dir / model_id
-        if not model_dir.exists():
-            return []
-        return sorted([p.name for p in model_dir.iterdir() if p.is_dir()])
+        versions: set[str] = set()
+        roots = [self.base_dir]
+        if self.owner_id is not None and self.allow_public_fallback:
+            roots.append(self._public_base_dir)
+        for root in roots:
+            model_dir = root / model_id
+            if model_dir.exists():
+                versions.update(p.name for p in model_dir.iterdir() if p.is_dir())
+        return sorted(versions)
 
     def latest_version(self, model_id: str) -> str | None:
         """Version the loader would pick for *model_id* (``latest_path.txt`` aware)."""
-        model_dir = self.base_dir / model_id
-        return latest_version(model_dir) if model_dir.is_dir() else None
+        roots = [self.base_dir]
+        if self.owner_id is not None and self.allow_public_fallback:
+            roots.append(self._public_base_dir)
+        for root in roots:
+            model_dir = root / model_id
+            if model_dir.is_dir():
+                return latest_version(model_dir)
+        return None

@@ -177,14 +177,20 @@ def normalize_date(raw: Any) -> date | None:
 
 def validate_nav_record(rec: dict[str, Any]) -> RecordVerdict:
     """NAV صدور/ابطال باید مثبت و در محدوده منطقی باشد."""
+    from brsapi.nav_policy import is_valid_nav_price
+
     for key in ("nav_issue", "nav_redemption"):
         v = rec.get(key)
         if v is None:
             continue
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return RecordVerdict(False, f"{key} is not a valid NAV price", "nav_invalid_value")
         if v <= 0:
-            return RecordVerdict(False, f"{key} must be positive, got {v}", "nav_non_positive")
-        if v > MAX_SANE_NAV:
-            return RecordVerdict(False, f"{key} exceeds sane maximum: {v}", "nav_out_of_range")
+            return RecordVerdict(False, f"{key} must be positive", "nav_non_positive")
+        if not is_valid_nav_price(v):
+            return RecordVerdict(False, f"{key} exceeds the sane maximum or is non-finite", "nav_out_of_range")
+    if all(rec.get(key) is None for key in ("nav_issue", "nav_redemption")):
+        return RecordVerdict(False, "no published NAV value", "nav_value_missing")
     if rec.get("nav_date") is None:
         return RecordVerdict(False, "nav_date missing or unparseable", "nav_date_invalid")
     return RecordVerdict(True)
@@ -252,7 +258,13 @@ class FundApiAdapter:
 
             self.client = await get_client()
         try:
-            result = await self.client.fetch(endpoint, params=params)
+            if endpoint.path.casefold() == "/tsetmc/nav.php":
+                session = self.db_session
+                if session is None and self.sync_service is not None:
+                    session = self.sync_service._session
+                result = await self.client.fetch(endpoint, params=params, nav_session=session)
+            else:
+                result = await self.client.fetch(endpoint, params=params)
         except Exception as exc:  # noqa: BLE001 — پرووایدر نباید API را بشکند
             logger.warning("FundApiAdapter raw fetch failed: %s", type(exc).__name__)
             return None
@@ -338,10 +350,17 @@ class FundApiAdapter:
     async def fetch_nav(self, symbol: str, ins_id: str | None = None) -> dict[str, Any] | None:
         """NAV لحظه‌ای یک صندوق → مدل داخلی استاندارد یا None."""
         from brsapi.config import BrsApiEndpoints
+        from brsapi.nav_policy import provider_nav_allowed
         from brsapi.parsers.errors import BrsApiParseError
         from brsapi.parsers.tsetmc import TsetmcParser
 
-        raw = await self._raw_fetch(BrsApiEndpoints.NAV, {"l18": symbol})
+        session = self.db_session
+        if session is None and self.sync_service is not None:
+            session = self.sync_service._session
+        if not await provider_nav_allowed(symbol, session):
+            return None
+
+        raw = await self._raw_fetch(BrsApiEndpoints.NAV, {"l18": symbol.strip()})
         if raw is None:
             return None
         try:

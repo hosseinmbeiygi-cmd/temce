@@ -227,7 +227,22 @@ class ReplayEngine:
                         adv = max(state.volume, 1_000_000)
                         fill = self.microstructure.impact_model.apply_to_fill(fill, adv)
                 fills.append(fill)
-                await self.portfolio.update_fill(fill)
+                if not await self.portfolio.update_fill(fill):
+                    fills.pop()
+
+        # Keep NAV and exposure synchronized with the latest observable market
+        # price.  Previously ReplayEngine only updated MarketEngine, so the
+        # portfolio marked positions at their entry price indefinitely.
+        if event.event_type == EventType.TRADE:
+            price = float(event.payload.get("price", 0.0) or 0.0)
+            if price > 0:
+                self.portfolio.mark_to_market_sync({event.instrument_id: price})
+        elif event.event_type == EventType.QUOTE:
+            bid = float(event.payload.get("bid", 0.0) or 0.0)
+            ask = float(event.payload.get("ask", 0.0) or 0.0)
+            quote_price = (bid + ask) / 2 if bid > 0 and ask > 0 else max(bid, ask)
+            if quote_price > 0:
+                self.portfolio.mark_to_market_sync({event.instrument_id: quote_price})
 
         return fills
 

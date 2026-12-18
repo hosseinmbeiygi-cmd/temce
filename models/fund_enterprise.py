@@ -23,6 +23,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     Double,
+    ForeignKey,
     Index,
     Integer,
     SmallInteger,
@@ -44,6 +45,7 @@ class FundCapabilityModel(TimestampMixin, Base):
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     fund_id: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
     isin: Mapped[str | None] = mapped_column(String(20))
     has_nav: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
@@ -65,6 +67,11 @@ class FundNavHistoryModel(TimestampMixin, Base):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     fund_id: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    # Nullable for legacy NAV rows; writers may populate only an exact
+    # provider-resolved instrument_master identity.
+    instrument_id: Mapped[str | None] = mapped_column(
+        String(50), ForeignKey("instrument_master.id"), nullable=True, index=True
+    )
     isin: Mapped[str | None] = mapped_column(String(20))
     nav_date: Mapped[date] = mapped_column(Date, nullable=False)
     nav_date_greg: Mapped[date | None] = mapped_column(Date)
@@ -86,6 +93,7 @@ class FundPortfolioReportModel(TimestampMixin, Base):
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     fund_id: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
     isin: Mapped[str | None] = mapped_column(String(20))
     period_end_date: Mapped[date] = mapped_column(Date, nullable=False)
@@ -115,6 +123,7 @@ class FundHoldingModel(TimestampMixin, Base):
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     fund_id: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
     report_id: Mapped[int | None] = mapped_column(BigInteger)
     period_end_date: Mapped[date] = mapped_column(Date, nullable=False)
@@ -163,6 +172,7 @@ class FundMarketQuoteCacheModel(TimestampMixin, Base):
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     fund_id: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
     symbol: Mapped[str | None] = mapped_column(String(50), index=True)
     last_price: Mapped[float | None] = mapped_column(Double)
@@ -214,6 +224,7 @@ class FundIngestionQuarantineModel(TimestampMixin, Base):
     __tablename__ = "fund_ingestion_quarantine"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     source_endpoint: Mapped[str | None] = mapped_column(String(100))
     fund_id: Mapped[str | None] = mapped_column(String(50), index=True)
     isin: Mapped[str | None] = mapped_column(String(20))
@@ -241,6 +252,7 @@ class FundSymbolAliasModel(TimestampMixin, Base):
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     fund_id: Mapped[str] = mapped_column(String(50), nullable=False)
     symbol: Mapped[str] = mapped_column(String(80), nullable=False)
     isin: Mapped[str | None] = mapped_column(String(20))

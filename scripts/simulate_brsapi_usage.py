@@ -9,8 +9,8 @@ API key is never touched.
 
 Why a simulator?
   The real limiter enforces three layers for every request:
-    1. Global daily limit   (default 4,000 / Tehran calendar day)
-    2. Global 5-min window  (default 1,000 / sliding 300s)
+    1. Global daily limit   (default 1,500 / Tehran calendar day)
+    2. Global 5-min window  (default 300 / sliding 300s)
     3. Per-category token bucket (tsetmc=60/min, codal=12, ime=12, ...)
   A full trading day + nightly backfills = thousands of requests. Running
   that against the live API would burn the budget in minutes and could get
@@ -22,9 +22,9 @@ Scenarios (run all by default):
   sweep           1 request for EVERY endpoint in BrsApiEndpoints catalog
   realtime-day    the real scheduler job schedule for one Tehran trading day
   backlog-sync    the exact run_backlog_sync.py plan (real-legal + symbol
-                  details + candlesticks ≈ 3,999 requests)
+                  details + candlesticks up to the configured daily budget)
   nightly         ALL full-market backfills at full daily caps on one day
-                  (demand ≈ 6,000 — intentionally OVER budget → verifies the
+                  (demand above the 1,500 budget — intentionally OVER budget → verifies the
                   fail-fast protection rejects instead of exceeding)
   concurrent      realtime-day + backlog-sync running at the same time
                   (stress the sliding 5-min window under concurrency)
@@ -70,7 +70,6 @@ import contextlib
 import os
 import random
 import sys
-import time as _real_time
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -95,12 +94,12 @@ TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 
 
 class VirtualClock:
-    """Fake monotonic clock + fake wall clock.
+    """Fake limiter monotonic clock + fake wall clock.
 
-    The real ``RateLimiter`` reads ``time.monotonic()`` (5-min window, token
-    buckets) and ``datetime.now(TEHRAN_TZ)`` (daily reset). We substitute
-    both with this clock and replace ``asyncio.sleep`` so every "wait" just
-    advances virtual time instantly.
+    Only the limiter's clock is virtualized.  Python's process-wide
+    ``time.monotonic`` remains real because asyncio uses it for scheduling;
+    replacing it would make the event loop believe its timers are far in the
+    future after a virtual wait.
     """
 
     def __init__(self, wall_start: datetime | None = None) -> None:
@@ -122,7 +121,7 @@ class _VirtualDateTime:
 
 
 _clock = VirtualClock()
-_orig_monotonic = _real_time.monotonic
+_orig_limiter_monotonic = _rl._monotonic
 _orig_datetime = _rl.datetime
 _orig_sleep = asyncio.sleep
 _patched = False
@@ -133,7 +132,7 @@ def _install_clock() -> None:
     global _patched
     if _patched:
         return
-    _real_time.monotonic = lambda: _clock.mono  # type: ignore[assignment]
+    _rl._monotonic = lambda: _clock.mono
     _rl.datetime = _VirtualDateTime  # type: ignore[assignment]
 
     async def _virtual_sleep(delay: float, result: Any = None) -> Any:
@@ -153,7 +152,7 @@ def _restore_clock() -> None:
     global _patched
     if not _patched:
         return
-    _real_time.monotonic = _orig_monotonic  # type: ignore[assignment]
+    _rl._monotonic = _orig_limiter_monotonic
     _rl.datetime = _orig_datetime  # type: ignore[assignment]
     asyncio.sleep = _orig_sleep  # type: ignore[assignment]
     _patched = False
@@ -557,7 +556,7 @@ async def workload_nightly(
 ) -> None:
     # Full-cap demand on one day ≈ 3000 (candles) + 1000 (shareholders)
     # + 500 (history price) + 500 (real-legal) + 1000 (symbols) = 6,000.
-    # Intentionally exceeds the 4,000 daily budget → exercises fail-fast.
+    # Intentionally exceeds the 1,500 daily budget → exercises fail-fast.
     await _backfill(
         limiter, rec,
         category="tsetmc", endpoint="/Tsetmc/Candlestick.php",
@@ -955,7 +954,7 @@ async def main(argv: list[str] | None = None) -> int:
                         help="Run one scenario by name (default: all)")
     parser.add_argument("--list", action="store_true", help="List scenarios and exit")
     parser.add_argument("--limits", type=str, default=None,
-                        help="Override limits, e.g. daily=5000,5min=2000")
+                        help="Override limits, e.g. daily=1500,5min=300")
     parser.add_argument("--format", choices=["table", "markdown"], default="table")
     parser.add_argument("--seed", type=int, default=42, help="Fuzz random seed")
     args = parser.parse_args(argv)

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Generator
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Any, Generator
+from typing import Annotated, Any
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # Anchor the env file to the repository, not the process CWD: services started
@@ -82,10 +83,19 @@ class Settings(BaseSettings):
     server_port: int = 8000
     workers: int = 1
 
+    enable_local_tsetmc_backfill: bool = Field(default=False, alias="TEMCE_ENABLE_LOCAL_TSETMC_BACKFILL")
+    api_eager_warmup: bool = Field(default=False, alias="API_EAGER_WARMUP")
     database_url: str = Field(default="postgresql+asyncpg://market:market@localhost:5432/market", alias="DATABASE_URL")
     database_replica_url: str | None = Field(default=None, alias="DATABASE_REPLICA_URL")
     database_pool_size: int = 20
     database_max_overflow: int = 30
+    # Seconds a request waits for a pooled connection before failing instead
+    # of queueing forever under saturation.
+    database_pool_timeout: float = Field(default=30.0, ge=1.0)
+    # Recycle connections periodically so a pooler/failover that silently
+    # drops idle backends cannot hand out dead sockets (pre-ping also covers
+    # this, but recycling bounds the age of long-lived connections).
+    database_pool_recycle: int = Field(default=1800, ge=60)
     database_echo: bool = False
     # If true, read-only endpoints (screener, analytics, funds overview) use replica
     database_replica_enabled: bool = Field(default=False, alias="DATABASE_REPLICA_ENABLED")
@@ -105,6 +115,15 @@ class Settings(BaseSettings):
     # latest-per-symbol query is expensive; this keeps the /funds endpoints
     # snappy while staying within a few sync intervals.
     fund_cache_ttl_seconds: float = Field(default=120.0, ge=1.0)
+    # Signal generation runs on a two-minute scheduler cadence.  A bounded
+    # timeout prevents a slow market-data/ML pass from overlapping the next
+    # cycle; timeout is fail-closed and can be tuned per deployment.
+    signal_generation_timeout_seconds: float = Field(
+        default=105.0,
+        ge=5.0,
+        le=600.0,
+        alias="SIGNAL_GENERATION_TIMEOUT_SECONDS",
+    )
     # Smart Screener V2 per-IP rate limit. The endpoint hits expensive
     # scoring pipelines; the cap prevents a single client from monopolising
     # the worker pool.
@@ -115,7 +134,7 @@ class Settings(BaseSettings):
     # ``NoDecode`` keeps the raw string so the validator can accept a JSON
     # list, a single quoted origin, or a comma-separated list.
     cors_origins: Annotated[list[str], NoDecode] = Field(
-        default=["http://localhost:3000"], alias="CORS_ORIGINS"
+        default=["http://localhost:3000", "http://127.0.0.1:3000"], alias="CORS_ORIGINS"
     )
 
     # Proxy addresses (IPs or CIDRs) whose X-Forwarded-For is trusted for rate
@@ -133,11 +152,19 @@ class Settings(BaseSettings):
     # SEC-08b: controls whether the public /auth/register endpoint accepts new
     # users. Default True for backward-compat in development; production
     # docker-compose sets this to false (admin creates users via management panel).
+    google_client_id: str = Field(default="", alias="GOOGLE_CLIENT_ID")
+    google_client_secret: SecretStr = Field(default=SecretStr(""), alias="GOOGLE_CLIENT_SECRET")
+    google_redirect_uri: str = Field(default="", alias="GOOGLE_REDIRECT_URI")
     registration_open: bool = Field(default=True, alias="REGISTRATION_OPEN")
 
     secret_key: str = Field(default="change-me-in-production", alias="SECRET_KEY")
     # Explicit, auditable auth bypass (API-008). Never inferred from ENV.
     auth_disabled: bool = Field(default=False, alias="AUTH_DISABLED")
+    # Private-first operation keeps authentication and tenant identity intact,
+    # while allowing the explicitly selected private operator to exercise all
+    # product capabilities without a plan or usage counter. It is disabled by
+    # default and must not be enabled for staging/production deployments.
+    private_mode: bool = Field(default=False, alias="PRIVATE_MODE")
     # FE-06 migration. None = environment default: the legacy ?token= handshake
     # is rejected in production/staging and accepted only in development.
     # There is no removal date — the production default is already off.
@@ -211,7 +238,14 @@ class Settings(BaseSettings):
             "/api/v1/ml/evaluate": 5,
             # ── Portfolios & Alerts ──
             "/api/v1/portfolios": 30,
-            "/api/v1/alerts": 30,
+            "/api/v1/alerts": 120,
+            "/api/v1/alerts/monitors": 120,
+            "/api/v1/alerts/engine/health": 120,
+            "/api/v1/alerts/engine/portfolio": 120,
+            "/api/v1/alerts/engine/settings": 120,
+            "/api/v1/alerts/engine/notifications": 120,
+            "/api/v1/symbols/search": 120,
+            "/api/v1/symbols/sectors": 120,
             "/api/v1/watchlist": 60,
             # ── Screener ──
             "/api/v1/screener-v2": 20,
@@ -226,7 +260,10 @@ class Settings(BaseSettings):
             "/api/v1/data-import": 5,
             "/api/v1/data-import/sync": 2,
             # ── Auth (strict) ──
-            "/api/v1/auth/login": 10,
+            # login 20/min: every browser request shares one proxy IP in this
+            # single-user deployment, so 10/min locked the owner out during
+            # any testing burst; brute-force stays capped and bcrypt-bound.
+            "/api/v1/auth/login": 20,
             "/api/v1/auth/register": 5,
             "/api/v1/auth/change-password": 5,
             "/api/v1/auth/refresh": 30,
@@ -374,6 +411,8 @@ class Settings(BaseSettings):
     # Telegram notifications (optional)
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
+    # Bale messenger notifications (optional) — Bot API at tapi.bale.ai
+    bale_bot_token: str = ""
 
     # ── Corporate-action price adjustment for indicators (audit §2) ─────
     # When true, the indicator layer (nightly stock_indicators_snapshot
@@ -496,6 +535,8 @@ class Settings(BaseSettings):
             errors.append("SECRET_KEY must be changed from default in production")
         if self.auth_disabled:
             errors.append("AUTH_DISABLED must be false in production/staging")
+        if self.private_mode:
+            errors.append("PRIVATE_MODE must be false in production/staging")
         if self.cors_origins == ["*"]:
             errors.append("CORS_ORIGINS must be restricted in production")
         if self.database_url.startswith("sqlite"):
@@ -551,6 +592,27 @@ def get_settings() -> Settings:
 
 
 settings = get_settings()
+
+
+def should_start_embedded_scheduler(
+    environment: str,
+    disable_value: str | None,
+    enable_value: str | None,
+) -> bool:
+    """Decide whether the API process should own APScheduler jobs.
+
+    Development and test API processes share an event loop with HTTP traffic.
+    Running sync jobs there can starve requests while a database is busy, so
+    the embedded scheduler is opt-in in those environments. Explicit disable
+    wins over enable to keep production deployment flags fail-safe.
+    """
+
+    truthy = {"1", "true", "yes", "on"}
+    if disable_value is not None:
+        return disable_value.strip().lower() not in truthy
+    if enable_value is not None:
+        return enable_value.strip().lower() in truthy
+    return environment.strip().lower() not in {"development", "test"}
 
 
 @contextmanager

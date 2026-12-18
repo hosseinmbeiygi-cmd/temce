@@ -46,8 +46,8 @@ brsapi/
 | `BRSAPI_PROXY_URL` | — | پروکسی (اختیاری) |
 | `BRSAPI_RAW_PAYLOAD_SINK_ENABLED` | `false` | ذخیره پاسخ‌های خام برای ممیزی |
 | `BRSAPI_MAX_RAW_PAYLOAD_AGE_DAYS` | `30` | نگهداری پاسخ‌های خام |
-| `BRSAPI_GLOBAL_DAILY_LIMIT` | `10000` | سقف روزانه همه endpoint ها |
-| `BRSAPI_GLOBAL_5MIN_LIMIT` | `500` | سقف پنج‌دقیقه‌ای (پکیج AIO) |
+| `BRSAPI_GLOBAL_DAILY_LIMIT` | `5000` | Shared paid-attempt cap per Tehran day; use a lower setting if the plan requires it |
+| `BRSAPI_GLOBAL_5MIN_LIMIT` | `1000` | Hard cap in a rolling five-minute window, shared by workers |
 | `BRSAPI_BUDGET_REDIS_PREFIX` | `brsapi:budget` | پیشوند کلیدهای Redis گاورنر بودجه |
 | `BRSAPI_BUDGET_STATE_FILE` | (خالی) | فایل JSON حالت گاورنر وقتی Redis در دسترس نیست |
 | `BRSAPI_BUDGET_BLOCK_COOLDOWN_SECONDS` | `900` | مدت رد همه تماس‌ها پس از 302 (ضد مسدودی مجدد) |
@@ -56,8 +56,9 @@ brsapi/
 | `BRSAPI_RATE_LIMIT_IME` | `12` | نرخ دسته ime |
 | `BRSAPI_RATE_LIMIT_COMMODITY` | `1` | نرخ دسته commodity |
 | `BRSAPI_RATE_LIMIT_CRYPTO` | `1` | نرخ دسته crypto |
+| `BRSAPI_ALL_SYMBOLS_REQUEST_TYPES` | `1,2,3,4,5` | پنج گروه AllSymbols که در batch دریافت می‌شوند |
 | `BRSAPI_ONLY_DURING_MARKET_HOURS` | `true` | فقط در ساعات بازار |
-| `BRSAPI_MARKET_OPEN` / `MARKET_CLOSE` | `08:30` / `15:30` | ساعات بازار |
+| `BRSAPI_MARKET_OPEN` / `MARKET_CLOSE` | `08:45` / `12:30` | پنجره‌ی دریافت بازار تهران؛ تصمیم‌گیری قطعی از ۰۹:۰۰ |
 
 ### تعریف endpoint ها (`BrsApiEndpoints`)
 
@@ -118,8 +119,8 @@ await close_client()
 
 سه لایه برای **هر** درخواست اعمال می‌شود:
 
-1. **سقف روزانه** — ۱۰,۰۰۰ درخواست/روز (زمان تهران، ریست نیمه‌شب)
-2. **پنجره ۵ دقیقه‌ای** — حداکثر ۵۰۰ درخواست در هر پنجره لغزان
+1. **سقف روزانه** — ۵,۰۰۰ درخواست/روز (زمان تهران، ریست نیمه‌شب)
+2. **پنجره ۵ دقیقه‌ای** — حداکثر ۱,۰۰۰ درخواست در هر پنجره لغزان
 3. **سطل توکن (Token Bucket)** — مستقل برای هر دسته (`tsetmc`، `codal`, ...)
 
 ```python
@@ -142,8 +143,8 @@ limiter.status()   # گزارش لحظه‌ای برای داشبورد
 
 `BrsApiBudgetGovernor` این شکاف را با شمارنده‌های **پایدار و اشتراکی** می‌بندد:
 
-1. **شمارنده روزانه پایدار** — Redis `INCRBY` (اتمیک بین فرایندها) کلیدشده با تاریخ شمسی-تهران + TTL تا نیمه‌شب؛ اگر Redis در دسترس نبود، فایل JSON (`json/brsapi/budget_state.json`) و سپس حافظه.
-2. **پنجره ۵ دقیقه‌ای اشتراکی** — Redis Sorted Set از زمان‌مهرهای درخواست‌ها (پنجره لغزان prune‌شده) مشترک بین همه فرایندها.
+1. **شمارنده روزانه پایدار** — Redis `INCRBY` (اتمیک بین فرایندها) کلیدشده با تاریخ شمسی-تهران + TTL تا نیمه‌شب؛ سقف سخت پیش‌فرض ۵۰۰۰ تلاش AIO است. اگر Redis در دسترس نبود، فایل JSON (`json/brsapi/budget_state.json`) و سپس حافظه.
+2. **پنجره ۵ دقیقه‌ای اشتراکی** — حداکثر ۱۰۰۰ تلاش در پنجرهٔ لغزان؛ Redis Sorted Set از زمان‌مهرهای درخواست‌ها (پنجره لغزان prune‌شده) مشترک بین همه فرایندها.
 3. **حالت مسدودی ۳۰۲** — ریدایرکت ۳۰۲ به فایل حجیم (سیگنال «بیش از سقف» سمت سرور) یک cooldown فعال می‌کند که طی آن **هر** تماس زنده سریع رد می‌شود؛ فقط بعد از اتمام cooldown و پاسخ ۲۰۰ پاک می‌شود.
 
 ```python
@@ -224,7 +225,8 @@ await governor.stats()             # گزارش مانیتورینگ (مصرف +
 
 `BrsApiSyncJob` + `BrsApiJobRegistry`:
 
-- تعریف جاب‌های cron: `brsapi_all_symbols` (هر ۲ دقیقه)، `brsapi_index`، `brsapi_options`، `brsapi_ime_*`، `brsapi_gold_currency`، `brsapi_codal` و ...
+- تعریف جاب‌های cron: `brsapi_all_symbols` (هر دقیقه در پنجره‌ی ۰۸:۴۵ تا پایان بازار تهران)، سه جاب شاخص `brsapi_index`/`brsapi_index_farabours`/`brsapi_index_selected` (هر دقیقه)، `brsapi_options`، `brsapi_ime_*`، `brsapi_gold_currency`، `brsapi_codal` و ...
+- اولین دریافت روزانه‌ی `AllSymbols` در پیش‌گشایش از ۰۸:۴۵ به وقت `Asia/Tehran` انجام می‌شود؛ گیت تقویم/ساعت بازار از دریافت در تعطیلات یا پس از پایان جلسه جلوگیری می‌کند، اما گیت تصمیم/هشدار تا ۰۹:۰۰ بسته می‌ماند. نتیجه در همان مسیر snapshot/upsert پایگاه‌داده ثبت می‌شود.
 - جاب‌های نیازمند نماد (`history_*`) به‌صورت on-demand با `_get_pro_symbols(session, max_symbols)` فعال می‌شوند
 - `toggle_job()` — فعال/غیرفعال کردن جاب در حال اجرا
 - `run_job_now()` — اجرای فوری
@@ -237,8 +239,8 @@ await governor.stats()             # گزارش مانیتورینگ (مصرف +
 ## 🧪 تست‌ها
 
 ```bash
-python -m pytest tests/test_brsapi_manual.py tests/test_brsapi_job_registry.py -q
-python -m pytest tests/unit/services/test_fund_service_update_brsapi.py -q
+python -m pytest tests/unit/test_brsapi_registry_schedule_invariants.py tests/unit/test_brsapi_quota.py -q
+python -m pytest tests/unit/test_brsapi_budget_governor.py -q
 python brsapi/tests/test_tsetmc_symbols_integration.py   # تست زنده (نیاز به کلید API + DB)
 ```
 
@@ -269,3 +271,47 @@ EOF
 ```
 
 > 📌 برای استفاده از `fetch(endpoint)`، `BrsApiEndpoints` را از `brsapi.config` ایمپورت کنید.
+
+
+## Codal v2 in TEMCE
+
+The Codal page has separate provider results and saved database results. Use the
+provider search to combine an exact symbol, a company name fragment, a title
+fragment and optional Jalali date bounds. Bounds are sent as YYYY-MM-DD and can
+use the sent, published or title date; the default is the sent date. The UI reads
+one page at a time (up to 20 notices) and stops at the provider's page count.
+A search with no matches is not a provider error, and an out-of-range page
+does not mean that there are no matches. Missing dates and links are optional.
+
+The server uses the existing BRSAPI_API_KEY setting. Do not put a key in the UI,
+source code, logs, support messages or example links. The 5,000-attempt program
+cap is shared across the governed BrsApi client and includes retries. Endpoint
+limits, provider-reported Codal limits and cooldowns still apply. The cap does
+not increase the allowance granted by BrsApi. A scheduled archive with a separate
+explicit request ledger must retain that ledger; never reset it on retry.
+
+A database row can hold an official document URL even if its contents have not
+been downloaded. Official Codal document download runs separately; no host
+fallback or automatic redirects to a different service are used.
+
+### Transport safety and package accounting
+
+BrsApi's plan limit is 1,000 attempts in any rolling five minutes, with a
+provider minimum interval of 50 ms between requests. TEMCE uses a shared
+350 ms spacing between outbound grants (about 857 in five minutes at a steady
+pace). It counts each actual retry and stops rather than
+retrying on HTTP 429; any instructed Retry-After is respected. Never run an
+ungoverned legacy collector or use another network route to evade a hold.
+TEMCE tracks AllSymbols, Index and Commodity separately from the paid daily
+counter. All three still use shared transport pacing, the rolling window and
+provider cooldowns. Commodity has a separate 1,500-attempt ceiling per Tehran
+day; other endpoint accounting is unchanged. These are local counters and do
+not override the provider limits or establish what a specific key is billed.
+Previously recorded attempts are not reset or retroactively reclassified.
+
+For a split intraday refresh, assign each symbol/session to just one source.
+Use a verified local archive first. Before spending BrsApi quota, check
+whether that symbol/session already has usable official TSETMC data. Preserve
+source labels and separate raw archives; never merge rows from competing
+snapshots merely to fill a missing count. Quarantine disagreements and verify
+a session against authoritative totals before importing it.

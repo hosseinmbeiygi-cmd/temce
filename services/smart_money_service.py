@@ -40,6 +40,128 @@ class SmartMoneyService:
         )
         return Result.ok(result)
 
+    async def analyze_many(self, symbols: list[str]) -> dict[str, Result[dict[str, Any]]]:
+        """Analyze stock symbols with three bounded batch reads.
+
+        The single-symbol API remains available for callers that need it, but
+        the orchestrator must not open a database session and issue three
+        queries per symbol.  This path deliberately returns a failed result
+        for symbols without a current snapshot; callers can keep their
+        existing fail-closed behavior without fabricating scores.
+        """
+        unique_symbols = list(dict.fromkeys(symbol for symbol in symbols if symbol))
+        if not unique_symbols:
+            return {}
+
+        if not self._session:
+            return {
+                symbol: Result.fail("No database session available for Smart Money analysis")
+                for symbol in unique_symbols
+            }
+
+        from core.database import text
+
+        placeholders = ", ".join(f":sym_{idx}" for idx in range(len(unique_symbols)))
+        requested_values = ", ".join(f"(:sym_{idx})" for idx in range(len(unique_symbols)))
+        params = {f"sym_{idx}": symbol for idx, symbol in enumerate(unique_symbols)}
+        try:
+            snapshot_result = await self._session.execute(
+                text(f"""
+                    SELECT DISTINCT ON (symbol) *
+                    FROM mv_latest_brsapi_symbol_snapshot
+                    WHERE symbol IN ({placeholders})
+                    ORDER BY symbol, created_at DESC, id DESC
+                """),
+                params,
+            )
+            snapshot_rows = [dict(row) for row in snapshot_result.mappings().all()]
+
+            history_result = await self._session.execute(
+                text(f"""
+                    SELECT h.symbol, h.date, h.price_first AS price_open,
+                           h.price_close, h.price_max AS price_high,
+                           h.price_min AS price_low, h.price_last,
+                           h.trade_volume AS volume, h.trade_value AS value,
+                           h.trade_count
+                    FROM (VALUES {requested_values}) AS requested(symbol)
+                    CROSS JOIN LATERAL (
+                        SELECT h.symbol, h.date, h.price_first, h.price_close,
+                               h.price_max, h.price_min, h.price_last,
+                               h.trade_volume, h.trade_value, h.trade_count
+                        FROM brsapi_historical_daily h
+                        WHERE h.symbol = requested.symbol
+                        ORDER BY h.date DESC, h.id DESC
+                        LIMIT :history_limit
+                    ) h
+                """),
+                {**params, "history_limit": 60},
+            )
+            history_rows = [dict(row) for row in history_result.mappings().all()]
+
+            real_legal_result = await self._session.execute(
+                text(f"""
+                    SELECT rl.symbol, rl.date, rl.buy_real_volume,
+                           rl.sell_real_volume, rl.buy_real_count,
+                           rl.sell_real_count, rl.buy_legal_volume,
+                           rl.sell_legal_volume, rl.buy_legal_count,
+                           rl.sell_legal_count
+                    FROM (VALUES {requested_values}) AS requested(symbol)
+                    CROSS JOIN LATERAL (
+                        SELECT rl.symbol, rl.date, rl.buy_real_volume,
+                               rl.sell_real_volume, rl.buy_real_count,
+                               rl.sell_real_count, rl.buy_legal_volume,
+                               rl.sell_legal_volume, rl.buy_legal_count,
+                               rl.sell_legal_count
+                        FROM brsapi_historical_real_legal rl
+                        WHERE rl.symbol = requested.symbol
+                        ORDER BY rl.date DESC, rl.id DESC
+                        LIMIT :history_limit
+                    ) rl
+                """),
+                {**params, "history_limit": 60},
+            )
+            real_legal_rows = [dict(row) for row in real_legal_result.mappings().all()]
+        except Exception:
+            logger.exception("Batch Smart Money data read failed for %d symbols", len(unique_symbols))
+            return {
+                symbol: Result.fail("Batch Smart Money data read failed")
+                for symbol in unique_symbols
+            }
+
+        history_by_symbol: dict[str, list[dict[str, Any]]] = {}
+        for row in history_rows:
+            history_by_symbol.setdefault(str(row.get("symbol", "")), []).append(row)
+        real_legal_by_symbol: dict[str, list[dict[str, Any]]] = {}
+        for row in real_legal_rows:
+            real_legal_by_symbol.setdefault(str(row.get("symbol", "")), []).append(row)
+
+        snapshots_by_symbol = {str(row.get("symbol", "")): row for row in snapshot_rows}
+        analyses: dict[str, Result[dict[str, Any]]] = {}
+        for symbol in unique_symbols:
+            snapshot = snapshots_by_symbol.get(symbol)
+            if not snapshot:
+                analyses[symbol] = Result.fail(
+                    f"Symbol {symbol} not found in database — no snapshot data available"
+                )
+                continue
+
+            history = self._enrich_history_rows(
+                history_by_symbol.get(symbol, []),
+                real_legal_by_symbol.get(symbol, []),
+            )
+            result = self._engine.analyze(
+                quote=self._build_quote_from_snapshot(snapshot),
+                history=history,
+            )
+            analyses[symbol] = Result.ok(result)
+
+        logger.info(
+            "Smart Money batch analysis completed for %d/%d symbols",
+            sum(1 for value in analyses.values() if value.success),
+            len(unique_symbols),
+        )
+        return analyses
+
     async def _get_quote_from_snapshot(self, symbol: str) -> dict[str, Any] | None:
         """Build engine quote from brsapi_symbol_snapshots."""
         if self._brsapi:
@@ -158,43 +280,52 @@ class SmartMoneyService:
             rl_result = await self._session.execute(rl_q, {"sym": symbol, "lim": limit})
             rl_by_date = {dict(row._mapping)["date"]: dict(row._mapping) for row in rl_result.fetchall()}
 
-            enriched = []
-            for row in rows:
-                dt = row.get("date", "")
-                rl = rl_by_date.get(dt, {})
-                close = float(row.get("price_close") or 0)
-                high = float(row.get("price_high") or close)
-                low = float(row.get("price_low") or close)
-
-                buy_real_vol = int(rl.get("buy_real_volume") or 0)
-                sell_real_vol = int(rl.get("sell_real_volume") or 0)
-                buy_real_cnt = int(rl.get("buy_real_count") or 0)
-                sell_real_cnt = int(rl.get("sell_real_count") or 0)
-                buy_legal_vol = int(rl.get("buy_legal_volume") or 0)
-                sell_legal_vol = int(rl.get("sell_legal_volume") or 0)
-                buy_legal_cnt = int(rl.get("buy_legal_count") or 0)
-                sell_legal_cnt = int(rl.get("sell_legal_count") or 0)
-
-                total_buy_vol = buy_real_vol + buy_legal_vol
-                total_sell_vol = sell_real_vol + sell_legal_vol
-                total_buy_cnt = buy_real_cnt + buy_legal_cnt
-                total_sell_cnt = sell_real_cnt + sell_legal_cnt
-
-                avg_buy = (total_buy_vol / total_buy_cnt) if total_buy_cnt > 0 else 0.0
-                avg_sell = (total_sell_vol / total_sell_cnt) if total_sell_cnt > 0 else 0.0
-                avg_price = (high + low + close) / 3.0 if (high + low + close) else close or 1.0
-
-                enriched.append({
-                    **row,
-                    "avg_buy": avg_buy,
-                    "avg_sell": avg_sell,
-                    "real_buy_value": buy_real_vol * avg_price,
-                    "real_sell_value": sell_real_vol * avg_price,
-                    "real_buy_count": buy_real_cnt,
-                    "real_sell_count": sell_real_cnt,
-                })
-
-            return enriched
+            return self._enrich_history_rows(rows, list(rl_by_date.values()))
         except Exception:
             logger.exception("Failed to fetch history for %s", symbol)
             return []
+
+    @staticmethod
+    def _enrich_history_rows(
+        rows: list[dict[str, Any]],
+        real_legal_rows: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Attach real/legal metrics to daily rows without inventing values."""
+        rl_by_date = {row.get("date"): row for row in real_legal_rows}
+        enriched = []
+        for row in rows:
+            dt = row.get("date", "")
+            rl = rl_by_date.get(dt, {})
+            close = float(row.get("price_close") or 0)
+            high = float(row.get("price_high") or close)
+            low = float(row.get("price_low") or close)
+
+            buy_real_vol = int(rl.get("buy_real_volume") or 0)
+            sell_real_vol = int(rl.get("sell_real_volume") or 0)
+            buy_real_cnt = int(rl.get("buy_real_count") or 0)
+            sell_real_cnt = int(rl.get("sell_real_count") or 0)
+            buy_legal_vol = int(rl.get("buy_legal_volume") or 0)
+            sell_legal_vol = int(rl.get("sell_legal_volume") or 0)
+            buy_legal_cnt = int(rl.get("buy_legal_count") or 0)
+            sell_legal_cnt = int(rl.get("sell_legal_count") or 0)
+
+            total_buy_vol = buy_real_vol + buy_legal_vol
+            total_sell_vol = sell_real_vol + sell_legal_vol
+            total_buy_cnt = buy_real_cnt + buy_legal_cnt
+            total_sell_cnt = sell_real_cnt + sell_legal_cnt
+
+            avg_buy = (total_buy_vol / total_buy_cnt) if total_buy_cnt > 0 else 0.0
+            avg_sell = (total_sell_vol / total_sell_cnt) if total_sell_cnt > 0 else 0.0
+            avg_price = (high + low + close) / 3.0 if (high + low + close) else close or 1.0
+
+            enriched.append({
+                **row,
+                "avg_buy": avg_buy,
+                "avg_sell": avg_sell,
+                "real_buy_value": buy_real_vol * avg_price,
+                "real_sell_value": sell_real_vol * avg_price,
+                "real_buy_count": buy_real_cnt,
+                "real_sell_count": sell_real_cnt,
+            })
+
+        return enriched

@@ -62,7 +62,7 @@ const groups = [...new Set(sidebarItems.map((i) => i.group))];
 
 function CodeBlock({ children, lang = "python" }: { children: string; lang?: string }) {
   return (
-    <pre className="bg-surface-900 border border-surface-700 rounded-lg p-4 text-xs font-mono text-surface-300 overflow-x-auto my-3" dir="ltr">
+    <pre data-language={lang} className="bg-surface-900 border border-surface-700 rounded-lg p-4 text-xs font-mono text-surface-300 overflow-x-auto my-3" dir="ltr">
       <code>{children}</code>
     </pre>
   );

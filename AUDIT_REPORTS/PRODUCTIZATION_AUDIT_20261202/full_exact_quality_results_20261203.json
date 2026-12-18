@@ -1,0 +1,66 @@
+{
+  "generated_at": "2026-12-03",
+  "source": "full_exact_quality_aggregate_v2.txt",
+  "tables": {
+    "brsapi_symbol_snapshots": {
+      "rows_exact": 3571150,
+      "missing_symbol": 0,
+      "missing_gregorian_date": 0,
+      "missing_fetched_at": 0,
+      "missing_price_last": 0,
+      "negative_price": 0,
+      "invalid_price_range": 0,
+      "negative_volume": 0,
+      "negative_value": 0,
+      "negative_trade_count": 0,
+      "optional_zero_price_fields": 403426
+    },
+    "brsapi_historical_daily": {
+      "rows_exact": 6005816,
+      "missing_symbol": 0,
+      "missing_gregorian_date": 0,
+      "missing_source_date": 0,
+      "negative_price": 0,
+      "invalid_price_range": 0,
+      "negative_volume": 0,
+      "negative_value": 0,
+      "negative_trade_count": 0,
+      "optional_zero_price_fields": 68
+    },
+    "quotes": {
+      "rows_exact_before_cleanup": 3439616,
+      "rows_removed_after_quarantine": 5,
+      "rows_exact_after_cleanup": 3439611,
+      "missing_symbol_before_cleanup": 5,
+      "missing_date_before_cleanup": 5,
+      "missing_symbol_after_cleanup": 0,
+      "missing_date_after_cleanup": 0,
+      "negative_price": 0,
+      "invalid_price_range": 0,
+      "negative_volume": 0,
+      "negative_value": 0,
+      "negative_trade_count": 0,
+      "optional_zero_price_fields": 1465320
+    },
+    "trades": {
+      "rows_exact": 14851701,
+      "missing_symbol": 0,
+      "missing_date": 0,
+      "negative_price": 0,
+      "zero_price": 0,
+      "negative_volume": 0,
+      "negative_value": 0,
+      "side_null": 14851701,
+      "side_null_interpretation": "optional_for_tsetmc_trade_feed"
+    },
+    "brsapi_intraday_trades": {
+      "physical_status": "empty",
+      "exact_aggregate": "not_claimed"
+    }
+  },
+  "notes": [
+    "Zero optional OHLC fields were not rewritten without source truth.",
+    "The five unusable quote rows were recorded in market_data_quality_events before removal.",
+    "Migration 0138 applied successfully after cleanup and validates quote/trade identity and numeric constraints."
+  ]
+}

@@ -7,6 +7,8 @@ existed, so both error branches of ``backtest_signals`` raised
 
 from __future__ import annotations
 
+import pytest
+
 import core.database as database
 from core.result import Result
 from services.signal_backtest_engine import SignalBacktestEngine
@@ -46,3 +48,22 @@ async def test_empty_signal_list_still_needs_the_session(monkeypatch) -> None:
 
     assert result.success is False
     assert result.error == "No database session available"
+
+
+async def test_cooperative_cancellation_is_not_converted_to_failed_result(monkeypatch) -> None:
+    from services.signal_insights_execution import SignalInsightsCancelled
+
+    class _Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+    monkeypatch.setattr(database, "async_session_factory", lambda: _Session())
+
+    async def cancelled() -> bool:
+        return True
+
+    with pytest.raises(SignalInsightsCancelled):
+        await SignalBacktestEngine().backtest_signals([_SIGNAL], cancel_check=cancelled)

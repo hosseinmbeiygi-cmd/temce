@@ -5,14 +5,13 @@ from __future__ import annotations
 import pytest
 
 from ingestion.quotas import (
-    DAILY_LIMIT_ENV,
-    FIVE_MIN_LIMIT_ENV,
     INGESTION_QUOTA_PROFILE,
     IngestionQuotaTracker,
     QuotaExceededError,
     QuotaProfile,
     QuotaSnapshot,
     assess_active_profile,
+    build_ingestion_governor,
 )
 
 
@@ -33,8 +32,8 @@ def _stats(*, used: int = 100, blocked: bool = False) -> dict:
         "governor": {"backend": "redis", "initialized": True},
         "global": {
             "daily_count": used,
-            "daily_limit": 10_000,
-            "daily_remaining": max(0, 10_000 - used),
+            "daily_limit": 5_000,
+            "daily_remaining": max(0, 5_000 - used),
             "5min_count": 5,
             "5min_limit": 300,
         },
@@ -52,21 +51,21 @@ def test_profile_rejects_invalid_limits() -> None:
 
 
 def test_ingestion_profile_matches_requested_plan() -> None:
-    assert INGESTION_QUOTA_PROFILE.five_min_limit == 300
-    assert INGESTION_QUOTA_PROFILE.daily_limit == 10_000
+    assert INGESTION_QUOTA_PROFILE.five_min_limit == 1000
+    assert INGESTION_QUOTA_PROFILE.daily_limit == 5_000
 
 
 def test_snapshot_math_from_governor_stats() -> None:
-    snapshot = QuotaSnapshot.from_governor_stats(_stats(used=9_900), INGESTION_QUOTA_PROFILE)
-    assert snapshot.daily_remaining == 100
+    snapshot = QuotaSnapshot.from_governor_stats(_stats(used=4_990), INGESTION_QUOTA_PROFILE)
+    assert snapshot.daily_remaining == 10
     assert snapshot.five_min_remaining == 295
-    assert snapshot.daily_used_pct == 99.0
+    assert snapshot.daily_used_pct == 99.8
     assert snapshot.exhausted is False
     assert snapshot.backend == "redis"
 
 
 def test_snapshot_marks_exhausted() -> None:
-    snapshot = QuotaSnapshot.from_governor_stats(_stats(used=10_000), INGESTION_QUOTA_PROFILE)
+    snapshot = QuotaSnapshot.from_governor_stats(_stats(used=5_000), INGESTION_QUOTA_PROFILE)
     assert snapshot.exhausted is True
     assert snapshot.daily_remaining == 0
 
@@ -80,7 +79,7 @@ async def test_tracker_has_headroom_and_ensure() -> None:
 
 async def test_tracker_rejects_when_exhausted() -> None:
     tracker = IngestionQuotaTracker(
-        FakeGovernor(_stats(used=10_000)),
+        FakeGovernor(_stats(used=5_000)),
         profile=INGESTION_QUOTA_PROFILE,
     )
     assert await tracker.has_headroom() is False
@@ -104,12 +103,41 @@ async def test_tracker_forwards_block_signal() -> None:
     assert governor.block_locations == ["http://heavy/file.zip"]
 
 
-def test_assessment_reports_env_fix_for_drift() -> None:
+def test_default_assessment_matches_shared_settings() -> None:
     assessment = assess_active_profile(INGESTION_QUOTA_PROFILE)
-    assert assessment.recommended_env == {
-        DAILY_LIMIT_ENV: "10000",
-        FIVE_MIN_LIMIT_ENV: "300",
-    }
-    if not assessment.matched:
-        assert assessment.drift
-        assert any(DAILY_LIMIT_ENV in item or FIVE_MIN_LIMIT_ENV in item for item in assessment.drift)
+    assert assessment.recommended_env == {}
+    assert assessment.matched is True
+    assert assessment.drift == ()
+
+
+async def test_default_follows_lower_active_caps_without_recommending_a_raise(monkeypatch) -> None:
+    from brsapi.config import settings
+
+    monkeypatch.setattr(settings, "global_daily_limit", 1200)
+    monkeypatch.setattr(settings, "global_5min_limit", 50)
+    assessment = assess_active_profile()
+    assert assessment.matched is True
+    assert assessment.recommended_env == {}
+    governor = build_ingestion_governor(persist=False)
+    assert await governor.available_daily() == 1200
+    assert (await governor.stats())["global"]["5min_limit"] == 50
+
+
+async def test_explicit_custom_profile_remains_tighter(monkeypatch) -> None:
+    from brsapi.config import settings
+
+    monkeypatch.setattr(settings, "global_daily_limit", 5000)
+    monkeypatch.setattr(settings, "global_5min_limit", 300)
+    profile = QuotaProfile(daily_limit=2000, five_min_limit=150, label="custom")
+    governor = build_ingestion_governor(profile, persist=False)
+    assert await governor.available_daily() == 2000
+    assert (await governor.stats())["global"]["5min_limit"] == 150
+    assert assess_active_profile(profile).matched is True
+
+
+async def test_custom_profile_cannot_exceed_absolute_ceiling() -> None:
+    profile = QuotaProfile(daily_limit=20_000, five_min_limit=9000)
+    governor = build_ingestion_governor(profile, persist=False)
+    assert await governor.available_daily() <= 5000
+    assert (await governor.stats())["global"]["5min_limit"] <= 1000
+    assert assess_active_profile(profile).recommended_env == {}

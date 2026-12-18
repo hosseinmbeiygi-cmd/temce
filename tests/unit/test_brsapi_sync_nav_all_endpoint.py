@@ -54,6 +54,7 @@ def _report(**overrides: object) -> SyncReport:
         "skipped_symbols": [],
         "no_data_symbols": [],
         "normalized_symbols": [],
+        "not_applicable_symbols": [],
     }
     defaults.update(overrides)
     return SyncReport(**defaults)  # type: ignore[arg-type]
@@ -137,6 +138,7 @@ async def test_response_serializes_sync_report_fields() -> None:
         "skipped_symbols",
         "no_data_symbols",
         "normalized_symbols",
+        "not_applicable_symbols",
     }
     assert data["endpoint"] == "/Tsetmc/Nav.php"
     assert data["items_count"] == 3
@@ -145,6 +147,7 @@ async def test_response_serializes_sync_report_fields() -> None:
     assert data["skipped_symbols"] == []
     assert data["no_data_symbols"] == []
     assert data["normalized_symbols"] == []
+    assert data["not_applicable_symbols"] == []
 
 
 @pytest.mark.asyncio

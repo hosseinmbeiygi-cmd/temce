@@ -67,8 +67,11 @@ class IngestionConfig(BaseSettings):
     redis_url: str = Field(default="redis://localhost:6379/0")
 
     scheduler_interval_seconds: int = Field(default=15, ge=1, le=3600)
-    market_open: str = Field(default="08:30")
-    market_close: str = Field(default="15:30")
+    # Tehran TSE/IFB ingestion window: pre-open starts at 08:45 and the
+    # continuous session closes at 12:30.  Signal decisions use their own
+    # stricter 09:00 gate in ``jobs.market_hours``.
+    market_open: str = Field(default="08:45")
+    market_close: str = Field(default="12:30")
     market_timezone: str = Field(default="Asia/Tehran")
 
     dedup_window_minutes: int = Field(default=60, ge=1)
