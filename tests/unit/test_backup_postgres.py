@@ -22,8 +22,9 @@ def test_resolve_backup_path_rejects_escape(tmp_path, monkeypatch) -> None:
     safe = backup._resolve_backup_path("market_backup.dump")
 
     assert safe == (tmp_path / "market_backup.dump").resolve()
-    with pytest.raises(ValueError, match="outside backup directory"):
-        backup._resolve_backup_path("..\\outside.dump")
+    for unsafe_name in ("..\\outside.dump", "../outside.dump", "nested/market_backup.dump", "C:\\outside.dump"):
+        with pytest.raises(ValueError, match="outside backup directory"):
+            backup._resolve_backup_path(unsafe_name)
 
 
 def test_restore_requires_explicit_isolated_target(monkeypatch) -> None:

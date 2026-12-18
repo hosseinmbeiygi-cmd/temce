@@ -22,7 +22,7 @@ import os
 import subprocess
 import sys
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from urllib.parse import unquote, urlsplit
 
 BACKUP_DIR = Path(os.getenv("BACKUP_DIR", "./backups"))
@@ -51,10 +51,19 @@ def _parse_pg_url(url: str) -> dict[str, str]:
 
 
 def _resolve_backup_path(fname: str) -> Path:
-    """Resolve a backup filename while preventing path traversal."""
+    """Resolve a backup filename while preventing cross-platform path traversal."""
+    if (
+        not fname
+        or fname in {".", ".."}
+        or "\x00" in fname
+        or Path(fname).name != fname
+        or PureWindowsPath(fname).name != fname
+    ):
+        raise ValueError("backup path is outside backup directory")
+
     root = BACKUP_DIR.resolve()
     candidate = (root / fname).resolve()
-    if Path(fname).is_absolute() or candidate.parent != root:
+    if candidate.parent != root:
         raise ValueError("backup path is outside backup directory")
     return candidate
 
