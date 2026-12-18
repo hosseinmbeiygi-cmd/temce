@@ -25,8 +25,8 @@ def _make_session(rows: list[tuple[str]]) -> MagicMock:
     return session
 
 
-def _updater() -> BrsApiFullUpdater:
-    return BrsApiFullUpdater(client=MagicMock(), dry_run=True)
+def _updater(*, dry_run: bool = True) -> BrsApiFullUpdater:
+    return BrsApiFullUpdater(client=MagicMock(), dry_run=dry_run)
 
 
 # ── get_fund_symbols ────────────────────────────────────────────────────────
@@ -60,10 +60,13 @@ async def test_get_fund_symbols_keeps_symbol_without_plain_twin():
 @pytest.mark.asyncio
 async def test_run_nav_uses_fund_symbols_only():
     """``run(tables={"nav"})`` requests NAV for funds, never for all symbols."""
-    updater = _updater()
+    updater = _updater(dry_run=False)
     universe = ["فولاد", "خودرو", "شپنا"]
     funds = ["آتش", "ابتکار"]
     captured: dict[str, list[str]] = {}
+    session = MagicMock()
+    session.flush = AsyncMock()
+    session.commit = AsyncMock()
 
     async def _fake_sync_for_symbols(self, session, symbols, endpoint, *args, **kwargs):
         if endpoint is not None and getattr(endpoint, "path", "") == "/Tsetmc/Nav.php":
@@ -71,6 +74,10 @@ async def test_run_nav_uses_fund_symbols_only():
         return []
 
     with (
+        patch(
+            "scripts.brsapi_full_update.ensure_tables_exist",
+            new=AsyncMock(),
+        ),
         patch(
             "scripts.brsapi_full_update.get_all_symbols",
             new=AsyncMock(return_value=universe),
@@ -83,7 +90,7 @@ async def test_run_nav_uses_fund_symbols_only():
             BrsApiFullUpdater, "_sync_for_symbols", new=_fake_sync_for_symbols
         ),
     ):
-        await updater.run(MagicMock(), tables={"nav"})
+        await updater.run(session, tables={"nav"})
 
     assert captured["nav"] == funds
     for stock in universe:
