@@ -20,7 +20,7 @@ PINS = {
     "0138_quote_trade_quality_constraints": "7e66076df30b1be51fffc91325e3f1fd3a224aaf6768de0ec1f9d2c77262b20c",
     "0139_brsapi_snapshot_sector_id_integer": "37d948ff79231f308a4d0600a9acf67535f330319c38b8a7e6710effc31779fa",
     "0194_instrument_scope_columns": "c418f1d6633df20f0b0681bffb427fab5e7a590e1595064ea9030b8bbf99ea62",
-    HEAD: "79333adaacf92b5c5927b89a99b8cee7bc1cb0a637d85a02b0730f12171d046d",
+    HEAD: "a4ad7e3b55cdca74c4a22d0f40b6c185af4d28f88ab7c1fc673eb9115b7b251d",
 }
 FRESH = (("upgrade", HEAD), ("downgrade", "0194_instrument_scope_columns"), ("upgrade", HEAD))
 # Alembic IDs are short for these historical revisions; the hash keys are file stems.

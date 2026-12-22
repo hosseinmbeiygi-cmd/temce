@@ -2,7 +2,19 @@ from __future__ import annotations
 
 import pytest
 
+from repositories.quote_repository import QuoteRepository
 from services.quote_service import QuoteService
+
+
+@pytest.fixture(autouse=True)
+def clear_shared_quote_store():
+    """Prevent this module's in-memory integration tests leaking quote rows."""
+    repository = QuoteRepository()
+    repository._mem.clear()
+    try:
+        yield
+    finally:
+        repository._mem.clear()
 
 
 @pytest.mark.asyncio
